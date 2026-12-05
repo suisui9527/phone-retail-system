@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # 手机零售销售系统 — 阿里云轻量应用服务器一键部署脚本
+# DEPLOY_SCRIPT_VERSION=jsdelivr-fetch-v1
 # 用法（在服务器上以 root 运行）：
 #   bash deploy.sh
 # 幂等：重复运行会拉取最新代码、重新构建、重新迁移、重启服务，不会丢数据。
 set -euo pipefail
+cd /tmp
 
 APP_DIR=/opt/phone-retail
 REPO=https://github.com/suisui9527/phone-retail-system.git
@@ -61,20 +63,114 @@ fi
 set -a; . "$ENV_FILE"; set +a
 
 echo "== 4/8 拉取代码 =="
+# 代码获取：优先用 jsDelivr 逐文件拉取（GitHub 直连在该服务器上会被重置）
+fetch_code_jsdelivr() {
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    mkdir -p "$APP_DIR/$(dirname "$f")"
+    if ! curl -fsSL --max-time 30 "https://cdn.jsdelivr.net/gh/suisui9527/phone-retail-system@main/$f" -o "$APP_DIR/$f"; then
+      curl -fsSL --max-time 30 "https://mirror.ghproxy.com/https://raw.githubusercontent.com/suisui9527/phone-retail-system/main/$f" -o "$APP_DIR/$f" || { echo "下载失败: $f"; return 1; }
+    fi
+  done <<'MANIFEST'
+.env.example
+.gitignore
+ENDPOINTS-aftersales.md
+ENDPOINTS-assets.md
+ENDPOINTS-carrier.md
+ENDPOINTS-distribution.md
+ENDPOINTS-finance.md
+ENDPOINTS-inventory-ext.md
+ENDPOINTS-marketing.md
+ENDPOINTS-member-ext.md
+ENDPOINTS-ops.md
+ENDPOINTS-purchase.md
+ENDPOINTS-recycle.md
+ENDPOINTS-reports.md
+ENDPOINTS-subsidy.md
+README.md
+SPEC-artifact-v26.md
+client/index.html
+client/package-lock.json
+client/package.json
+client/src/App.tsx
+client/src/api.ts
+client/src/components/ui.tsx
+client/src/index.css
+client/src/lib/safeStorage.ts
+client/src/main.tsx
+client/src/pages/Aftersales.tsx
+client/src/pages/Assets.tsx
+client/src/pages/Auth.tsx
+client/src/pages/Carrier.tsx
+client/src/pages/Dashboard.tsx
+client/src/pages/Distribution.tsx
+client/src/pages/Finance.tsx
+client/src/pages/Inventory.tsx
+client/src/pages/Manage.tsx
+client/src/pages/Marketing.tsx
+client/src/pages/Members.tsx
+client/src/pages/Ops.tsx
+client/src/pages/Orders.tsx
+client/src/pages/Platform.tsx
+client/src/pages/Pos.tsx
+client/src/pages/Products.tsx
+client/src/pages/Recycle.tsx
+client/src/pages/Reports.tsx
+client/src/pages/Subsidy.tsx
+client/src/pages/Workbench.tsx
+client/src/pages/modShared.tsx
+client/src/vite-env.d.ts
+client/tsconfig.json
+client/vite.config.ts
+deploy.sh
+drizzle.config.ts
+drizzle/0001_initial.sql
+drizzle/0002_v26_modules.sql
+drizzle/meta/0002_snapshot.json
+drizzle/meta/_journal.json
+package-lock.json
+package.json
+render.yaml
+server/src/auth.ts
+server/src/db/index.ts
+server/src/db/schema.ts
+server/src/index.ts
+server/src/routes.ts
+server/src/routes/aftersales.ts
+server/src/routes/assets.ts
+server/src/routes/carrier.ts
+server/src/routes/common.ts
+server/src/routes/distribution.ts
+server/src/routes/finance.ts
+server/src/routes/inventory-ext.ts
+server/src/routes/marketing.ts
+server/src/routes/member-ext.ts
+server/src/routes/ops.ts
+server/src/routes/purchase.ts
+server/src/routes/recycle.ts
+server/src/routes/reports.ts
+server/src/routes/subsidy.ts
+server/tsconfig.json
+MANIFEST
+}
+[ -f "$ENV_FILE" ] && cp "$ENV_FILE" /tmp/phone-retail-env.bak
 if [ -d "$APP_DIR/.git" ]; then
   git -C "$APP_DIR" pull --ff-only || echo "git pull 失败（网络），沿用本地代码继续"
 else
-  [ -f "$ENV_FILE" ] && cp "$ENV_FILE" /tmp/phone-retail-env.bak
   [ -d "$APP_DIR" ] && rm -rf "$APP_DIR"
-  if ! git clone "$REPO" "$APP_DIR"; then
-    echo "GitHub 克隆失败，改用国内镜像源"
-    git clone "https://gitclone.com/github.com/suisui9527/phone-retail-system.git" "$APP_DIR" \
-      || git clone "https://mirror.ghproxy.com/https://github.com/suisui9527/phone-retail-system.git" "$APP_DIR"
+  mkdir -p "$APP_DIR"
+  if ! fetch_code_jsdelivr; then
+    echo "jsDelivr 拉取失败，改试 git clone"
+    rm -rf "$APP_DIR"
+    git clone "$REPO" "$APP_DIR" \
+      || git clone "https://gitclone.com/github.com/suisui9527/phone-retail-system.git" "$APP_DIR" \
+      || git clone "https://mirror.ghproxy.com/https://github.com/suisui9527/phone-retail-system.git" "$APP_DIR" \
+      || { echo "代码拉取全部失败"; exit 1; }
   fi
   [ -f /tmp/phone-retail-env.bak ] && cp /tmp/phone-retail-env.bak "$ENV_FILE"
   set -a; . "$ENV_FILE"; set +a
 fi
-echo "代码版本：$(git -C "$APP_DIR" rev-parse --short HEAD)"
+echo "代码就绪：$(find "$APP_DIR" -type f | wc -l) 个文件"
 
 echo "== 5/8 安装依赖并构建 =="
 export NODE_OPTIONS=--max-old-space-size=512
