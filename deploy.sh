@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 手机零售销售系统 — 阿里云轻量应用服务器一键部署脚本
-# DEPLOY_SCRIPT_VERSION=jsdelivr-fetch-v1
+# DEPLOY_SCRIPT_VERSION=jsdelivr-fetch-v2
 # 用法（在服务器上以 root 运行）：
 #   bash deploy.sh
 # 幂等：重复运行会拉取最新代码、重新构建、重新迁移、重启服务，不会丢数据。
@@ -24,7 +24,14 @@ echo "swap ok: $(free -m | awk '/Swap/{print $2}') MB"
 
 echo "== 2/8 安装基础软件（Node 20 / PostgreSQL / nginx / git） =="
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
+# Ubuntu 自动更新可能正占用 dpkg 锁：apt 失败就等 20 秒重试，最多 10 分钟
+APT_OK=0
+for i in $(seq 1 30); do
+  if apt-get update -y; then APT_OK=1; break; fi
+  echo "apt 被占用，20 秒后重试（$i/30）..."
+  sleep 20
+done
+[ "$APT_OK" = "1" ] || { echo "apt-get update 多次重试仍失败"; exit 1; }
 apt-get install -y curl git nginx postgresql postgresql-contrib ca-certificates xz-utils
 if ! command -v node >/dev/null || [ "$(node -v | cut -d. -f1 | tr -d v)" != "20" ]; then
   curl -fsSL https://deb.nodesource.com/setup_20.x | bash - || true
@@ -154,7 +161,9 @@ server/tsconfig.json
 MANIFEST
 }
 [ -f "$ENV_FILE" ] && cp "$ENV_FILE" /tmp/phone-retail-env.bak
-if [ -d "$APP_DIR/.git" ]; then
+if [ -f "$APP_DIR/package.json" ] && [ -f "$APP_DIR/server/src/index.ts" ] && [ -f "$APP_DIR/client/package.json" ]; then
+  echo "代码已存在且完整，跳过拉取"
+elif [ -d "$APP_DIR/.git" ]; then
   git -C "$APP_DIR" pull --ff-only || echo "git pull 失败（网络），沿用本地代码继续"
 else
   [ -d "$APP_DIR" ] && rm -rf "$APP_DIR"
