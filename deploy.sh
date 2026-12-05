@@ -23,11 +23,18 @@ echo "swap ok: $(free -m | awk '/Swap/{print $2}') MB"
 echo "== 2/8 安装基础软件（Node 20 / PostgreSQL / nginx / git） =="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y curl git nginx postgresql postgresql-contrib ca-certificates
+apt-get install -y curl git nginx postgresql postgresql-contrib ca-certificates xz-utils
 if ! command -v node >/dev/null || [ "$(node -v | cut -d. -f1 | tr -d v)" != "20" ]; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-  apt-get install -y nodejs
+  curl -fsSL https://deb.nodesource.com/setup_20.x | bash - || true
+  apt-get install -y nodejs || true
 fi
+if ! command -v node >/dev/null; then
+  echo "NodeSource 不可达，改用 npmmirror 的 Node 二进制包"
+  curl -fsSL https://npmmirror.com/mirrors/node/v20.18.1/node-v20.18.1-linux-x64.tar.xz -o /tmp/node.tar.xz
+  tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+fi
+# 国内 npm 镜像（GitHub/npmjs 在部分国内服务器上会被重置连接）
+npm config set registry https://registry.npmmirror.com
 echo "node $(node -v) / npm $(npm -v) / psql $(psql --version)"
 
 echo "== 3/8 数据库（本地 PostgreSQL） =="
@@ -55,11 +62,15 @@ set -a; . "$ENV_FILE"; set +a
 
 echo "== 4/8 拉取代码 =="
 if [ -d "$APP_DIR/.git" ]; then
-  git -C "$APP_DIR" pull --ff-only
+  git -C "$APP_DIR" pull --ff-only || echo "git pull 失败（网络），沿用本地代码继续"
 else
   [ -f "$ENV_FILE" ] && cp "$ENV_FILE" /tmp/phone-retail-env.bak
   [ -d "$APP_DIR" ] && rm -rf "$APP_DIR"
-  git clone "$REPO" "$APP_DIR"
+  if ! git clone "$REPO" "$APP_DIR"; then
+    echo "GitHub 克隆失败，改用 OSS 备份包"
+    curl -fsSL https://likor-website.oss-cn-shenzhen.aliyuncs.com/deploy/phone-retail-system.tar.gz -o /tmp/prs.tar.gz
+    mkdir -p "$APP_DIR" && tar -xzf /tmp/prs.tar.gz -C "$APP_DIR"
+  fi
   [ -f /tmp/phone-retail-env.bak ] && cp /tmp/phone-retail-env.bak "$ENV_FILE"
   set -a; . "$ENV_FILE"; set +a
 fi
