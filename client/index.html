@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>手机零售销售系统</title>
+    <style>
+      html, body { margin: 0; padding: 0; }
+      #boot {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #333;
+        background: #fff;
+      }
+      #boot .spin {
+        width: 36px; height: 36px;
+        border: 3px solid #eee;
+        border-top-color: #c8102e;
+        border-radius: 50%;
+        animation: bootspin 0.9s linear infinite;
+      }
+      @keyframes bootspin { to { transform: rotate(360deg); } }
+      #boot .msg { font-size: 15px; color: #666; }
+      #boot .retry { display: none; flex-direction: column; align-items: center; gap: 12px; }
+      #boot .retry p { margin: 0; font-size: 15px; color: #333; text-align: center; line-height: 1.6; }
+      #boot .retry button {
+        padding: 10px 28px;
+        font-size: 15px;
+        color: #fff;
+        background: #c8102e;
+        border: none;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      #boot.timed-out .spin, #boot.timed-out .msg { display: none; }
+      #boot.timed-out .retry { display: flex; }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div id="boot">
+        <div class="spin"></div>
+        <div class="msg">正在打开系统…</div>
+        <div class="retry">
+          <p>系统加载时间过长，请检查网络后重试。</p>
+          <button type="button" onclick="location.reload()">重新打开</button>
+        </div>
+      </div>
+    </div>
+    <script>
+      // 看门狗：8 秒后若 React 仍未挂载，显示重试提示，不许无限转圈。
+      setTimeout(function () {
+        var boot = document.getElementById('boot');
+        if (boot && !window.__appMounted) boot.classList.add('timed-out');
+      }, 8000);
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

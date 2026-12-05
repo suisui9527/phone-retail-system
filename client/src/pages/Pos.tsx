@@ -1,0 +1,560 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import api, {
+  asArray,
+  fmtMoney,
+  MEMBER_TIERS,
+  PAY_METHODS,
+  type Member,
+  type Product,
+  type StockRow,
+  type Store,
+} from '../api';
+import { Empty, Modal } from '../components/ui';
+
+interface CartLine {
+  key: string;
+  productId: string;
+  name: string;
+  spec?: string;
+  price: number;
+  qty: number;
+  serial?: string;
+  serialManaged: boolean;
+}
+
+function isSerialManaged(p: Product): boolean {
+  return p.serialManaged === true || p.hasSerial === true;
+}
+function unitPrice(p: Product): number {
+  return typeof p.retailPrice === 'number' ? p.retailPrice : typeof p.price === 'number' ? p.price : 0;
+}
+function isActive(p: Product): boolean {
+  if (typeof p.active === 'boolean') return p.active;
+  if (typeof p.status === 'string') return p.status !== 'disabled' && p.status !== '停用';
+  return true;
+}
+
+export default function PosPage(props: {
+  stores: Store[];
+  storeId: string;
+  onStoreChange: (id: string) => void;
+  toast: (m: string) => void;
+}) {
+  const { stores, storeId, onStoreChange, toast } = props;
+  const [search, setSearch] = useState('');
+  const [products, setProducts] = useState<Product[]>([]);
+  const [stockRows, setStockRows] = useState<StockRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [serialPicker, setSerialPicker] = useState<Product | null>(null);
+
+  const [memberPhone, setMemberPhone] = useState('');
+  const [member, setMember] = useState<Member | null>(null);
+  const [memberMsg, setMemberMsg] = useState('');
+  const [showRegister, setShowRegister] = useState(false);
+  const [regName, setRegName] = useState('');
+  const [regTier, setRegTier] = useState<string>(MEMBER_TIERS[0]);
+
+  const [discount, setDiscount] = useState('');
+  const [pointsUsed, setPointsUsed] = useState('');
+  const [payMethod, setPayMethod] = useState<string>('微信');
+
+  const [checkingOut, setCheckingOut] = useState(false);
+  const [success, setSuccess] = useState<{ orderNo: string; pointsEarned: number; total: number } | null>(null);
+
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const activeStoreId = storeId === 'all' ? '' : storeId;
+  const activeStore = stores.find((s) => s.id === activeStoreId);
+
+  const loadProducts = useCallback(async (q: string) => {
+    setLoading(true);
+    setError('');
+    try {
+      const list = asArray<Product>(await api.products(q));
+      setProducts(list.filter(isActive));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '商品加载失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadStock = useCallback(async (sid: string) => {
+    if (!sid) {
+      setStockRows([]);
+      return;
+    }
+    try {
+      setStockRows(asArray<StockRow>(await api.stock(sid)));
+    } catch {
+      setStockRows([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProducts('');
+  }, [loadProducts]);
+  useEffect(() => {
+    void loadStock(activeStoreId);
+  }, [activeStoreId, loadStock]);
+
+  const onSearchChange = (v: string) => {
+    setSearch(v);
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    searchTimer.current = setTimeout(() => void loadProducts(v.trim()), 300);
+  };
+
+  const stockByProduct = useMemo(() => {
+    const map = new Map<string, StockRow>();
+    for (const r of stockRows) map.set(r.productId, r);
+    return map;
+  }, [stockRows]);
+
+  const availableSerials = useCallback(
+    (productId: string): string[] => {
+      const row = stockByProduct.get(productId);
+      const all = row?.serials || [];
+      const used = new Set(cart.filter((c) => c.productId === productId && c.serial).map((c) => c.serial!));
+      return all.filter((s) => !used.has(s));
+    },
+    [stockByProduct, cart],
+  );
+
+  const addProduct = (p: Product) => {
+    if (!activeStoreId) {
+      toast('请先选择一家门店');
+      return;
+    }
+    if (isSerialManaged(p)) {
+      setSerialPicker(p);
+      return;
+    }
+    setCart((prev) => {
+      const idx = prev.findIndex((c) => c.productId === p.id && !c.serial);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], qty: next[idx].qty + 1 };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          key: `${p.id}-${Date.now()}`,
+          productId: p.id,
+          name: p.name,
+          spec: p.spec,
+          price: unitPrice(p),
+          qty: 1,
+          serialManaged: false,
+        },
+      ];
+    });
+  };
+
+  const pickSerial = (p: Product, serial: string) => {
+    setCart((prev) => [
+      ...prev,
+      {
+        key: `${p.id}-${serial}`,
+        productId: p.id,
+        name: p.name,
+        spec: p.spec,
+        price: unitPrice(p),
+        qty: 1,
+        serial,
+        serialManaged: true,
+      },
+    ]);
+    setSerialPicker(null);
+  };
+
+  const updateQty = (key: string, delta: number) => {
+    setCart((prev) =>
+      prev
+        .map((c) => (c.key === key ? { ...c, qty: c.qty + delta } : c))
+        .filter((c) => c.qty > 0),
+    );
+  };
+  const updatePrice = (key: string, price: number) => {
+    setCart((prev) => prev.map((c) => (c.key === key ? { ...c, price } : c)));
+  };
+  const removeLine = (key: string) => setCart((prev) => prev.filter((c) => c.key !== key));
+
+  const subtotal = cart.reduce((s, c) => s + c.price * c.qty, 0);
+  const discountNum = Math.max(0, Number(discount) || 0);
+  const pointsNum = Math.max(0, Math.floor(Number(pointsUsed) || 0));
+  const pointsOff = Math.floor(pointsNum / 100);
+  const total = Math.max(0, subtotal - discountNum - pointsOff);
+
+  const lookupMember = async () => {
+    const phone = memberPhone.trim();
+    if (!phone) {
+      setMemberMsg('请先填写会员手机号');
+      return;
+    }
+    setMemberMsg('查询中…');
+    try {
+      const m = await api.memberByPhone(phone);
+      setMember(m);
+      setMemberMsg('');
+      setShowRegister(false);
+    } catch (e) {
+      setMember(null);
+      setMemberMsg(e instanceof Error ? e.message : '未找到该会员');
+      setShowRegister(true);
+    }
+  };
+
+  const registerMember = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!regName.trim()) {
+      setMemberMsg('请填写会员姓名');
+      return;
+    }
+    try {
+      const m = await api.createMember({ name: regName.trim(), phone: memberPhone.trim(), tier: regTier });
+      setMember(m);
+      setShowRegister(false);
+      setMemberMsg('');
+      toast('会员登记成功');
+    } catch (err) {
+      setMemberMsg(err instanceof Error ? err.message : '登记失败');
+    }
+  };
+
+  const checkout = async () => {
+    if (!activeStoreId) {
+      toast('请先选择一家门店');
+      return;
+    }
+    if (cart.length === 0) {
+      toast('购物车是空的，请先加入商品');
+      return;
+    }
+    if (pointsNum > 0 && !member) {
+      toast('使用积分抵现需先挂会员');
+      return;
+    }
+    if (member && pointsNum > (member.points || 0)) {
+      toast(`该会员仅有 ${member.points || 0} 积分`);
+      return;
+    }
+    setCheckingOut(true);
+    try {
+      const res = await api.checkout({
+        storeId: activeStoreId,
+        items: cart.map((c) => ({
+          productId: c.productId,
+          qty: c.qty,
+          price: c.price,
+          ...(c.serial ? { serial: c.serial } : {}),
+        })),
+        ...(member ? { memberPhone: member.phone } : {}),
+        ...(discountNum > 0 ? { discount: discountNum } : {}),
+        ...(pointsNum > 0 ? { pointsUsed: pointsNum } : {}),
+        payMethod,
+      });
+      setSuccess({ orderNo: res.orderNo, pointsEarned: res.pointsEarned ?? 0, total: res.total ?? total });
+      setCart([]);
+      setDiscount('');
+      setPointsUsed('');
+      setPayMethod('微信');
+      void loadStock(activeStoreId);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '结算失败');
+    } finally {
+      setCheckingOut(false);
+    }
+  };
+
+  const continueBilling = () => {
+    setSuccess(null);
+    setMember(null);
+    setMemberPhone('');
+    setMemberMsg('');
+  };
+
+  return (
+    <div>
+      <h1 className="page-title">收银</h1>
+      <p className="page-sub">
+        {activeStore ? `当前门店：${activeStore.name}` : '请先选择一家门店进行收银'}
+      </p>
+
+      {!activeStore && (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="field">
+            <label htmlFor="pos-store">选择收银门店</label>
+            <select
+              id="pos-store"
+              className="select"
+              value=""
+              onChange={(e) => onStoreChange(e.target.value)}
+            >
+              <option value="" disabled>
+                请选择门店
+              </option>
+              {stores.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          {stores.length === 0 && <Empty text="暂无门店，请先在「管理」中新增门店。" />}
+        </div>
+      )}
+
+      {error && <div className="error-box">{error}</div>}
+
+      <div className="pos-layout">
+        <div>
+          <div className="toolbar">
+            <input
+              className="input"
+              style={{ maxWidth: 360 }}
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder="搜索商品：名称 / 规格 / 品牌 / 条码"
+            />
+          </div>
+          {loading ? (
+            <div className="empty">正在加载商品…</div>
+          ) : products.length === 0 ? (
+            <Empty text="暂无商品，请先在「商品」中新增，或换个关键词试试。" />
+          ) : (
+            <div className="product-grid">
+              {products.map((p) => {
+                const row = stockByProduct.get(p.id);
+                const serial = isSerialManaged(p);
+                const inStock = serial ? (row?.serials?.length ?? 0) : (row?.qty ?? null);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="product-card"
+                    onClick={() => addProduct(p)}
+                    disabled={!activeStoreId}
+                  >
+                    <span className="name">{p.name}</span>
+                    <span className="spec">
+                      {[p.spec, p.brand].filter(Boolean).join(' · ') || '—'}
+                    </span>
+                    <span className="spec">{serial ? '串号管理' : p.category || ''}</span>
+                    <span className="price">{fmtMoney(unitPrice(p))}</span>
+                    <span className="spec">
+                      {inStock === null ? '库存未知' : serial ? `在库 ${inStock} 台` : `在库 ${inStock} 件`}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="cart">
+          <h3 style={{ marginBottom: 10 }}>购物车</h3>
+          {cart.length === 0 ? (
+            <Empty text="购物车是空的，点击左侧商品加入。" />
+          ) : (
+            cart.map((c) => (
+              <div className="cart-item" key={c.key}>
+                <div className="row1">
+                  <span className="bold">
+                    {c.name}
+                    {c.serial && <span className="muted small"> · IMEI {c.serial}</span>}
+                  </span>
+                  <span className="bold">{fmtMoney(c.price * c.qty)}</span>
+                </div>
+                {c.spec && <div className="muted small">{c.spec}</div>}
+                <div className="row2">
+                  {c.serialManaged ? (
+                    <span className="muted small">串号商品 × 1</span>
+                  ) : (
+                    <span className="qty-ctl">
+                      <button type="button" onClick={() => updateQty(c.key, -1)} aria-label="减少数量">
+                        −
+                      </button>
+                      <span>{c.qty}</span>
+                      <button type="button" onClick={() => updateQty(c.key, 1)} aria-label="增加数量">
+                        +
+                      </button>
+                    </span>
+                  )}
+                  <input
+                    className="price-input"
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={c.price}
+                    onChange={(e) => updatePrice(c.key, Number(e.target.value) || 0)}
+                    aria-label="单价"
+                  />
+                  <span className="muted small">元</span>
+                  <button className="btn btn-sm btn-ghost red" type="button" onClick={() => removeLine(c.key)}>
+                    移除
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+
+          <div style={{ marginTop: 14 }}>
+            <div className="field">
+              <label htmlFor="pos-member-phone">会员手机号</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  id="pos-member-phone"
+                  className="input"
+                  value={memberPhone}
+                  onChange={(e) => {
+                    setMemberPhone(e.target.value);
+                    setMember(null);
+                    setMemberMsg('');
+                    setShowRegister(false);
+                  }}
+                  placeholder="输入会员手机号"
+                  inputMode="tel"
+                />
+                <button className="btn" type="button" onClick={() => void lookupMember()}>
+                  查会员
+                </button>
+              </div>
+              {memberMsg && <span className="small red">{memberMsg}</span>}
+              {member && (
+                <span className="small">
+                  已挂会员：{member.name}（{member.tier || '普通会员'}）· 积分 {member.points || 0} · 余额{' '}
+                  {fmtMoney(member.balance)}
+                </span>
+              )}
+            </div>
+
+            {showRegister && (
+              <form onSubmit={registerMember} className="card" style={{ padding: 12, marginBottom: 12 }}>
+                <div className="bold" style={{ marginBottom: 8 }}>未找到该会员，当场登记</div>
+                <div className="field">
+                  <label htmlFor="pos-reg-name">姓名</label>
+                  <input id="pos-reg-name" className="input" value={regName} onChange={(e) => setRegName(e.target.value)} placeholder="会员姓名" />
+                </div>
+                <div className="field">
+                  <label htmlFor="pos-reg-tier">等级</label>
+                  <select id="pos-reg-tier" className="select" value={regTier} onChange={(e) => setRegTier(e.target.value)}>
+                    {MEMBER_TIERS.map((t) => (
+                      <option key={t} value={t}>{t}</option>
+                    ))}
+                  </select>
+                </div>
+                <button className="btn btn-red btn-sm" type="submit">登记并挂单</button>
+              </form>
+            )}
+
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="pos-discount">整单优惠（元）</label>
+                <input
+                  id="pos-discount"
+                  className="input"
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={discount}
+                  onChange={(e) => setDiscount(e.target.value)}
+                  placeholder="0"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="pos-points">积分抵现（100 积分 = ¥1）</label>
+                <input
+                  id="pos-points"
+                  className="input"
+                  type="number"
+                  min={0}
+                  step={100}
+                  value={pointsUsed}
+                  onChange={(e) => setPointsUsed(e.target.value)}
+                  placeholder="0"
+                  disabled={!member}
+                />
+              </div>
+            </div>
+            {pointsNum > 0 && <p className="small muted">本次抵现 {fmtMoney(pointsOff)}（使用 {pointsNum} 积分）</p>}
+
+            <div className="field">
+              <label>支付方式</label>
+              <div className="pay-methods">
+                {PAY_METHODS.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={payMethod === m ? 'active' : ''}
+                    onClick={() => setPayMethod(m)}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', margin: '6px 0 12px' }}>
+              <span className="muted">小计 {fmtMoney(subtotal)}</span>
+              <span className="bold" style={{ fontSize: 16 }}>
+                应收 {fmtMoney(total)}
+              </span>
+            </div>
+            <button
+              className="checkout-btn"
+              type="button"
+              onClick={() => void checkout()}
+              disabled={checkingOut || cart.length === 0 || !activeStoreId}
+            >
+              {checkingOut ? '结算中…' : `收款 ${fmtMoney(total)}`}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {serialPicker && (
+        <Modal title={`选择串号 — ${serialPicker.name}`} onClose={() => setSerialPicker(null)}>
+          {(() => {
+            const list = availableSerials(serialPicker.id);
+            if (list.length === 0) {
+              return <Empty text="该商品在本店暂无在库串号。" />;
+            }
+            return (
+              <div className="serial-list">
+                {list.map((s) => (
+                  <div className="serial-item" key={s}>
+                    <span style={{ wordBreak: 'break-all' }}>IMEI {s}</span>
+                    <button className="btn btn-sm btn-red" type="button" onClick={() => pickSerial(serialPicker, s)}>
+                      选择
+                    </button>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+        </Modal>
+      )}
+
+      {success && (
+        <Modal title="收款成功" onClose={continueBilling}>
+          <div className="success-box">
+            <div className="big">✓ 结算完成</div>
+            <div className="order-no">单号：{success.orderNo}</div>
+            <p className="muted" style={{ lineHeight: 1.7 }}>
+              本次积分 +{success.pointsEarned}（消费 1 元积 1 分）
+              <br />
+              实收 {fmtMoney(success.total)}
+            </p>
+            <button className="btn btn-red btn-block" type="button" onClick={continueBilling}>
+              继续开单
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

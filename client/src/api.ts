@@ -1,0 +1,357 @@
+/**
+ * api.ts — 后端 API 契约的唯一入口。
+ * 基础：同源 /api，JSON，cookie 会话（fetch 统一 credentials: 'include'）。
+ * 所有接口失败返回 {error: '中文原因'}，前端原样展示 error 文本。
+ */
+
+export type Role = 'super_admin' | 'tenant_admin';
+
+export interface AuthUser {
+  username: string;
+  role: Role;
+  tenantId?: string;
+  tenantName?: string;
+  viewingTenantId?: string | null;
+}
+
+export interface AuthState {
+  initialized: boolean;
+  loggedIn: boolean;
+  user?: AuthUser;
+}
+
+export interface Tenant {
+  id: string;
+  name: string;
+  contact?: string;
+  phone?: string;
+  createdAt?: string;
+  [key: string]: unknown;
+}
+
+export interface PlatformStats {
+  tenantCount?: number;
+  storeCount?: number;
+  totalSales?: number;
+  monthSales?: number;
+  todaySales?: number;
+  totalOrders?: number;
+  memberCount?: number;
+  [key: string]: unknown;
+}
+
+export interface Store {
+  id: string;
+  name: string;
+  address?: string;
+  phone?: string;
+  tenantId?: string;
+  status?: string;
+  active?: boolean;
+  [key: string]: unknown;
+}
+
+export interface Staff {
+  id: string;
+  name: string;
+  role?: string;
+  storeId?: string;
+  storeName?: string;
+  phone?: string;
+  status?: string;
+  active?: boolean;
+  [key: string]: unknown;
+}
+
+export interface Product {
+  id: string;
+  name: string;
+  spec?: string;
+  barcode?: string;
+  brand?: string;
+  category?: string;
+  costPrice?: number;
+  price?: number;
+  retailPrice?: number;
+  serialManaged?: boolean;
+  hasSerial?: boolean;
+  status?: string;
+  active?: boolean;
+  [key: string]: unknown;
+}
+
+export interface Member {
+  id: string;
+  name: string;
+  phone: string;
+  tier?: string;
+  points?: number;
+  balance?: number;
+  totalSpent?: number;
+  [key: string]: unknown;
+}
+
+export interface OrderItem {
+  productId?: string;
+  productName?: string;
+  spec?: string;
+  qty: number;
+  price: number;
+  serial?: string;
+  [key: string]: unknown;
+}
+
+export interface Order {
+  id: string;
+  orderNo?: string;
+  storeId?: string;
+  storeName?: string;
+  total?: number;
+  amount?: number;
+  status?: string;
+  payMethod?: string;
+  createdAt?: string;
+  items?: OrderItem[];
+  memberName?: string;
+  memberPhone?: string;
+  [key: string]: unknown;
+}
+
+export interface Purchase {
+  id: string;
+  storeId?: string;
+  storeName?: string;
+  supplier?: string;
+  remark?: string;
+  totalCost?: number;
+  createdAt?: string;
+  items?: { productId?: string; productName?: string; qty: number; costPrice: number; serials?: string[] }[];
+  [key: string]: unknown;
+}
+
+export interface StockRow {
+  productId: string;
+  productName?: string;
+  spec?: string;
+  storeId?: string;
+  storeName?: string;
+  qty: number;
+  serials?: string[];
+  [key: string]: unknown;
+}
+
+export interface Movement {
+  id: string;
+  type?: string;
+  productName?: string;
+  storeName?: string;
+  qty?: number;
+  serial?: string;
+  createdAt?: string;
+  remark?: string;
+  [key: string]: unknown;
+}
+
+export interface DashboardData {
+  todaySales: number;
+  todayOrders: number;
+  monthSales: number;
+  stockValue: number;
+  inStockUnits: number;
+  onSaleProducts: number;
+  memberCount: number;
+  lowStock: { productName: string; storeName: string; qty: number }[];
+}
+
+export interface ImportResult {
+  success: number;
+  failed: number;
+  errors: { row: number; reason: string }[];
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, {
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...(init.headers || {}) },
+    ...init,
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : typeof data === 'string' && data
+          ? data
+          : `请求失败（${res.status}）`;
+    throw new ApiError(msg, res.status);
+  }
+  return data as T;
+}
+
+const get = <T,>(path: string) => request<T>(path);
+const post = <T,>(path: string, body?: unknown) =>
+  request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+const patch = <T,>(path: string, body: unknown) =>
+  request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+
+/** 数组型接口的容错：后端可能直接返回数组，也可能包在 {data/list/items} 里。 */
+export function asArray<T>(v: unknown): T[] {
+  if (Array.isArray(v)) return v as T[];
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    for (const k of ['data', 'list', 'items', 'rows']) {
+      if (Array.isArray(o[k])) return o[k] as T[];
+    }
+  }
+  return [];
+}
+
+export const api = {
+  // ---- 认证 ----
+  authState: () => get<AuthState>('/api/auth/state'),
+  setup: (username: string, password: string) =>
+    post<AuthState>('/api/auth/setup', { username, password }),
+  login: (username: string, password: string) =>
+    post<AuthState>('/api/auth/login', { username, password }),
+  logout: () => post<void>('/api/auth/logout'),
+  changePassword: (oldPassword: string, newPassword: string) =>
+    post<{ ok: boolean }>('/api/auth/change-password', { oldPassword, newPassword }),
+
+  // ---- 超管平台 ----
+  platformStats: () => get<PlatformStats>('/api/platform/stats'),
+  tenants: () => get<Tenant[]>('/api/tenants'),
+  createTenant: (body: {
+    name: string;
+    contact: string;
+    phone: string;
+    firstStoreName: string;
+    adminUsername: string;
+    adminPassword: string;
+  }) => post<Tenant>('/api/tenants', body),
+  resetTenantAdmin: (tenantId: string, password: string) =>
+    post<void>(`/api/tenants/${tenantId}/reset-admin`, { password }),
+  viewTenant: (tenantId: string) => post<AuthState>('/api/platform/view-tenant', { tenantId }),
+  exitView: () => post<AuthState>('/api/platform/exit-view'),
+
+  // ---- 概览 ----
+  dashboard: (storeId: string) => get<DashboardData>(`/api/dashboard?storeId=${encodeURIComponent(storeId)}`),
+
+  // ---- 门店 / 员工 / 商品 / 会员 ----
+  stores: () => get<Store[]>('/api/stores'),
+  createStore: (body: { name: string; address?: string; phone?: string }) =>
+    post<Store>('/api/stores', body),
+  updateStore: (id: string, body: Partial<Store>) => patch<Store>(`/api/stores/${id}`, body),
+  staff: () => get<Staff[]>('/api/staff'),
+  createStaff: (body: { name: string; role: string; storeId?: string; phone?: string }) =>
+    post<Staff>('/api/staff', body),
+  updateStaff: (id: string, body: Partial<Staff>) => patch<Staff>(`/api/staff/${id}`, body),
+  products: (search = '') =>
+    get<Product[]>(`/api/products${search ? `?search=${encodeURIComponent(search)}` : ''}`),
+  createProduct: (body: {
+    name: string;
+    spec?: string;
+    barcode?: string;
+    brand?: string;
+    category: string;
+    costPrice: number;
+    retailPrice: number;
+    serialManaged: boolean;
+  }) => post<Product>('/api/products', body),
+  updateProduct: (id: string, body: Partial<Product>) => patch<Product>(`/api/products/${id}`, body),
+  members: (search = '') =>
+    get<Member[]>(`/api/members${search ? `?search=${encodeURIComponent(search)}` : ''}`),
+  createMember: (body: { name: string; phone: string; tier: string }) =>
+    post<Member>('/api/members', body),
+  updateMember: (id: string, body: Partial<Member>) => patch<Member>(`/api/members/${id}`, body),
+  rechargeMember: (id: string, amount: number) =>
+    post<Member>(`/api/members/${id}/recharge`, { amount }),
+  memberByPhone: (phone: string) => get<Member>(`/api/members/by-phone/${encodeURIComponent(phone)}`),
+
+  // ---- 订单 / 采购 / 库存 ----
+  orders: (storeId = 'all') => get<Order[]>(`/api/orders?storeId=${encodeURIComponent(storeId)}`),
+  checkout: (body: {
+    storeId: string;
+    items: { productId: string; qty: number; price: number; serial?: string }[];
+    memberPhone?: string;
+    discount?: number;
+    pointsUsed?: number;
+    payMethod: string;
+  }) => post<{ orderNo: string; pointsEarned: number; total: number }>('/api/orders/checkout', body),
+  voidOrder: (id: string) => post<void>(`/api/orders/${id}/void`),
+  purchases: (storeId = 'all') =>
+    get<Purchase[]>(`/api/purchases?storeId=${encodeURIComponent(storeId)}`),
+  createPurchase: (body: {
+    storeId: string;
+    supplier: string;
+    remark?: string;
+    items: { productId: string; qty: number; costPrice: number; serials: string[] }[];
+  }) => post<Purchase>('/api/purchases', body),
+  stock: (storeId = 'all') => get<StockRow[]>(`/api/stock?storeId=${encodeURIComponent(storeId)}`),
+  transfer: (body: { fromStoreId: string; toStoreId: string; productId: string; qty: number; serial?: string }) =>
+    post<void>('/api/transfers', body),
+  stocktake: (body: { storeId: string; productId: string; qty: number }) =>
+    post<void>('/api/stocktake', body),
+  movements: (storeId = 'all', productId = '') =>
+    get<Movement[]>(
+      `/api/movements?storeId=${encodeURIComponent(storeId)}${productId ? `&productId=${encodeURIComponent(productId)}` : ''}`,
+    ),
+
+  // ---- 导入 ----
+  importCsv: (type: 'products' | 'members' | 'stock', body: { storeId?: string; csv: string }) =>
+    post<ImportResult>(`/api/import/${type}`, body),
+  importTemplate: async (type: 'products' | 'members' | 'stock'): Promise<string> => {
+    const res = await fetch(`/api/import/templates/${type}`, { credentials: 'include' });
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `下载模板失败（${res.status}）`;
+      try {
+        const j = JSON.parse(text);
+        if (j && typeof j.error === 'string') msg = j.error;
+      } catch {
+        if (text) msg = text;
+      }
+      throw new ApiError(msg, res.status);
+    }
+    return res.text();
+  },
+};
+
+export const PAY_METHODS = ['现金', '微信', '支付宝', '银行卡', '会员余额', '其他'] as const;
+export type PayMethod = (typeof PAY_METHODS)[number];
+
+export const MEMBER_TIERS = ['普通会员', '银卡会员', '金卡会员', '钻石会员'] as const;
+export const PRODUCT_CATEGORIES = ['手机', '平板', '配件', '穿戴设备', '服务', '其他'] as const;
+
+/** 积分规则：消费 1 元积 1 分；100 积分抵 1 元。 */
+export const POINTS_PER_YUAN = 1;
+export const POINTS_PER_YUAN_OFF = 100;
+
+/** 金额格式化：¥1,234.56 */
+export function fmtMoney(n: number | undefined | null): string {
+  const v = typeof n === 'number' && Number.isFinite(n) ? n : 0;
+  return '¥' + v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+export function fmtInt(n: number | undefined | null): string {
+  const v = typeof n === 'number' && Number.isFinite(n) ? n : 0;
+  return v.toLocaleString('zh-CN');
+}
+
+export default api;

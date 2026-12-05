@@ -1,0 +1,178 @@
+import { useEffect, useState } from 'react';
+import api, { asArray, type AuthUser, type Store } from '../api';
+import { safeStorage } from '../lib/safeStorage';
+import { useToast } from '../components/ui';
+import DashboardPage from './Dashboard';
+import PosPage from './Pos';
+import InventoryPage from './Inventory';
+import ProductsPage from './Products';
+import MembersPage from './Members';
+import OrdersPage from './Orders';
+import ManagePage from './Manage';
+
+export type MainTab = 'dashboard' | 'pos' | 'inventory' | 'products' | 'members' | 'orders' | 'manage';
+
+const TABS: { key: MainTab; label: string; icon: string }[] = [
+  { key: 'dashboard', label: '概览', icon: '▦' },
+  { key: 'pos', label: '收银', icon: '¥' },
+  { key: 'inventory', label: '库存', icon: '▤' },
+  { key: 'products', label: '商品', icon: '▣' },
+  { key: 'members', label: '会员', icon: '◉' },
+  { key: 'orders', label: '订单', icon: '☰' },
+  { key: 'manage', label: '管理', icon: '⚙' },
+];
+
+const STORE_KEY = 'pr-selected-store';
+
+export default function Workbench(props: {
+  user: AuthUser;
+  viewingTenant: string | null;
+  onLogout: () => void;
+  onExitView: () => Promise<void>;
+}) {
+  const [tab, setTab] = useState<MainTab>('pos');
+  const [stores, setStores] = useState<Store[]>([]);
+  const [storeId, setStoreId] = useState<string>(() => safeStorage.get(STORE_KEY) || 'all');
+  const [storesError, setStoresError] = useState('');
+  const { toast, node: toastNode } = useToast();
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .stores()
+      .then((s) => {
+        if (!alive) return;
+        const list = asArray<Store>(s);
+        setStores(list);
+        // 之前选中的门店不存在时，回落到全部
+        setStoreId((cur) => {
+          if (cur === 'all') return cur;
+          if (list.some((x) => x.id === cur)) return cur;
+          return 'all';
+        });
+      })
+      .catch((e: unknown) => {
+        if (alive) setStoresError(e instanceof Error ? e.message : '门店列表加载失败');
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const changeStore = (id: string) => {
+    setStoreId(id);
+    safeStorage.set(STORE_KEY, id);
+  };
+
+  const tenantName = props.user.tenantName || '商户';
+  const currentStoreName =
+    storeId === 'all' ? '全部' : stores.find((s) => s.id === storeId)?.name || '全部';
+
+  return (
+    <div className="workbench">
+      {props.viewingTenant && (
+        <div className="view-banner">
+          <span>超级管理员视角 · 正在查看 {tenantName} 商户</span>
+          <div className="spacer" />
+          <button
+            className="btn btn-sm btn-dark"
+            type="button"
+            onClick={() => void props.onExitView()}
+          >
+            返回平台
+          </button>
+        </div>
+      )}
+
+      <header className="topbar">
+        <div className="brand">
+          手机零售<span className="dot"> · </span>销售系统
+        </div>
+        <select
+          className="select top-select"
+          value={tenantName}
+          aria-label="商户"
+          onChange={() => undefined}
+          title="当前商户"
+        >
+          <option value={tenantName}>{tenantName}</option>
+        </select>
+        <select
+          className="select top-select"
+          value={storeId}
+          aria-label="门店"
+          onChange={(e) => changeStore(e.target.value)}
+        >
+          <option value="all">全部</option>
+          {stores.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+        <div className="spacer" />
+        <span className="muted small">{props.user.username}</span>
+        <button className="btn btn-sm" type="button" onClick={props.onLogout}>
+          退出
+        </button>
+      </header>
+
+      {storesError && (
+        <div style={{ padding: '10px 16px 0' }}>
+          <div className="error-box">{storesError}</div>
+        </div>
+      )}
+
+      <nav className="desktop-nav">
+        {TABS.map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            className={tab === t.key ? 'active' : ''}
+            onClick={() => setTab(t.key)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </nav>
+
+      <main className="page">
+        {tab === 'dashboard' && <DashboardPage storeId={storeId} toast={toast} />}
+        {tab === 'pos' && (
+          <PosPage stores={stores} storeId={storeId} onStoreChange={changeStore} toast={toast} />
+        )}
+        {tab === 'inventory' && (
+          <InventoryPage stores={stores} storeId={storeId} toast={toast} />
+        )}
+        {tab === 'products' && <ProductsPage />}
+        {tab === 'members' && <MembersPage />}
+        {tab === 'orders' && <OrdersPage storeId={storeId} toast={toast} />}
+        {tab === 'manage' && (
+          <ManagePage
+            stores={stores}
+            onStoresChange={(list) => setStores(list)}
+            toast={toast}
+            currentStoreName={currentStoreName}
+          />
+        )}
+      </main>
+
+      <nav className="bottom-nav" aria-label="主菜单">
+        <div className="row">
+          {TABS.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              className={tab === t.key ? 'active' : ''}
+              onClick={() => setTab(t.key)}
+            >
+              <span className="ic">{t.icon}</span>
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </nav>
+      {toastNode}
+    </div>
+  );
+}

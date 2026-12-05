@@ -1,0 +1,376 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import api, { asArray, fmtInt, fmtMoney, type AuthUser, type PlatformStats, type Tenant } from '../api';
+import { Empty, Modal, useToast } from '../components/ui';
+
+type Tab = 'tenants' | 'create' | 'stats' | 'account';
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : '操作失败，请重试';
+}
+
+export default function PlatformShell(props: {
+  user: AuthUser;
+  onLogout: () => void;
+  onAuthChange: () => Promise<void>;
+}) {
+  const [tab, setTab] = useState<Tab>('tenants');
+  const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [stats, setStats] = useState<PlatformStats | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [resetTenant, setResetTenant] = useState<Tenant | null>(null);
+  const [resetPassword, setResetPassword] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [oldPassword, setOldPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [cpError, setCpError] = useState('');
+  const [cpBusy, setCpBusy] = useState(false);
+  const { toast, node: toastNode } = useToast();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const [t, s] = await Promise.all([api.tenants(), api.platformStats()]);
+      setTenants(asArray<Tenant>(t));
+      setStats(s);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const enterTenant = async (tenant: Tenant) => {
+    try {
+      await api.viewTenant(tenant.id);
+      await props.onAuthChange();
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  };
+
+  const doChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!oldPassword || !newPassword) {
+      setCpError('请填写原密码和新密码');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setCpError('两次输入的新密码不一致');
+      return;
+    }
+    if (newPassword.length < 6) {
+      setCpError('新密码至少 6 位');
+      return;
+    }
+    setCpBusy(true);
+    setCpError('');
+    try {
+      await api.changePassword(oldPassword, newPassword);
+      toast('超级管理员密码已修改');
+      setOldPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (err) {
+      setCpError(errMsg(err));
+    } finally {
+      setCpBusy(false);
+    }
+  };
+
+  const doResetAdmin = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!resetTenant) return;
+    if (!resetPassword) {
+      setError('请输入新密码');
+      return;
+    }
+    setResetBusy(true);
+    try {
+      await api.resetTenantAdmin(resetTenant.id, resetPassword);
+      toast(`已重置「${resetTenant.name}」的管理员密码`);
+      setResetTenant(null);
+      setResetPassword('');
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  return (
+    <div className="admin-shell">
+      <div className="topbar">
+        <div className="brand">
+          平台管理 <span className="accent">· 超级管理员</span>
+        </div>
+        <div className="spacer" />
+        <span className="muted">{props.user.username}</span>
+        <button className="btn btn-sm" type="button" onClick={props.onLogout}>
+          退出登录
+        </button>
+      </div>
+
+      <nav className="nav">
+        <button type="button" className={tab === 'tenants' ? 'active' : ''} onClick={() => setTab('tenants')}>
+          商户管理
+        </button>
+        <button type="button" className={tab === 'create' ? 'active' : ''} onClick={() => setTab('create')}>
+          开通新商户
+        </button>
+        <button type="button" className={tab === 'stats' ? 'active' : ''} onClick={() => setTab('stats')}>
+          全平台数据
+        </button>
+        <button type="button" className={tab === 'account' ? 'active' : ''} onClick={() => setTab('account')}>
+          账号设置
+        </button>
+      </nav>
+
+      <div className="content">
+        {error && <div className="error-box">{error}</div>}
+        {loading && <div className="empty">正在加载…</div>}
+
+        {!loading && tab === 'tenants' && (
+          <>
+            <div className="toolbar">
+              <h2 style={{ fontSize: 18 }}>商户列表</h2>
+              <div className="spacer" />
+              <button className="btn btn-red" type="button" onClick={() => setTab('create')}>
+                开通新商户
+              </button>
+            </div>
+            {tenants.length === 0 ? (
+              <Empty text="暂无商户，请先开通新商户。" />
+            ) : (
+              <div className="table-wrap">
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th>商户名称</th>
+                      <th>联系人</th>
+                      <th>电话</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tenants.map((t) => (
+                      <tr key={t.id}>
+                        <td className="bold">{t.name}</td>
+                        <td>{t.contact || '—'}</td>
+                        <td>{t.phone || '—'}</td>
+                        <td>
+                          <button className="btn btn-sm btn-red" type="button" onClick={() => void enterTenant(t)}>
+                            进入商户
+                          </button>{' '}
+                          <button className="btn btn-sm" type="button" onClick={() => setResetTenant(t)}>
+                            重置管理员密码
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+
+        {!loading && tab === 'create' && <CreateTenantForm onCreated={() => { void load(); setTab('tenants'); }} />}
+
+        {!loading && tab === 'stats' && (
+          <>
+            <h2 style={{ fontSize: 18, marginBottom: 14 }}>全平台数据</h2>
+            {!stats ? (
+              <Empty text="暂无统计数据。" />
+            ) : (
+              <div className="stat-grid">
+                <StatCard label="商户总数" value={fmtInt(stats.tenantCount)} />
+                <StatCard label="门店总数" value={fmtInt(stats.storeCount)} />
+                <StatCard label="会员总数" value={fmtInt(stats.memberCount)} />
+                <StatCard label="今日销售额" value={fmtMoney(stats.todaySales)} />
+                <StatCard label="本月销售额" value={fmtMoney(stats.monthSales)} />
+                <StatCard label="累计销售额" value={fmtMoney(stats.totalSales)} />
+                <StatCard label="累计订单数" value={fmtInt(stats.totalOrders)} />
+              </div>
+            )}
+            <p className="muted small" style={{ marginTop: 14 }}>
+              统计口径以后端 /api/platform/stats 返回为准。
+            </p>
+          </>
+        )}
+
+        {!loading && tab === 'account' && (
+          <div className="card" style={{ maxWidth: 520 }}>
+            <h3 style={{ marginBottom: 10 }}>账号设置</h3>
+            <p className="muted" style={{ lineHeight: 1.7, margin: '0 0 12px' }}>
+              当前登录账号：{props.user.username}（超级管理员）
+            </p>
+            <form onSubmit={doChangePassword}>
+              {cpError && <div className="error-box">{cpError}</div>}
+              <div className="field">
+                <label htmlFor="cp-old">原密码</label>
+                <input
+                  id="cp-old"
+                  className="input"
+                  type="password"
+                  value={oldPassword}
+                  onChange={(e) => setOldPassword(e.target.value)}
+                  autoComplete="current-password"
+                  placeholder="请输入当前密码"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="cp-new">新密码</label>
+                <input
+                  id="cp-new"
+                  className="input"
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="新密码（至少 6 位）"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="cp-confirm">确认新密码</label>
+                <input
+                  id="cp-confirm"
+                  className="input"
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="再次输入新密码"
+                />
+              </div>
+              <div className="form-actions">
+                <button className="btn btn-red" type="submit" disabled={cpBusy}>
+                  {cpBusy ? '修改中…' : '修改密码'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </div>
+
+      {resetTenant && (
+        <Modal title={`重置管理员密码 — ${resetTenant.name}`} onClose={() => setResetTenant(null)}>
+          <form onSubmit={doResetAdmin}>
+            <div className="field">
+              <label htmlFor="reset-pwd">新密码</label>
+              <input
+                id="reset-pwd"
+                className="input"
+                type="password"
+                value={resetPassword}
+                onChange={(e) => setResetPassword(e.target.value)}
+                autoComplete="new-password"
+                placeholder="请输入商户管理员的新密码"
+              />
+            </div>
+            <div className="form-actions">
+              <button className="btn" type="button" onClick={() => setResetTenant(null)}>
+                取消
+              </button>
+              <button className="btn btn-red" type="submit" disabled={resetBusy}>
+                {resetBusy ? '重置中…' : '确认重置'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {toastNode}
+    </div>
+  );
+}
+
+function StatCard(props: { label: string; value: string }) {
+  return (
+    <div className="stat-card">
+      <div className="label">{props.label}</div>
+      <div className="value">{props.value}</div>
+    </div>
+  );
+}
+
+function CreateTenantForm(props: { onCreated: () => void }) {
+  const [name, setName] = useState('');
+  const [contact, setContact] = useState('');
+  const [phone, setPhone] = useState('');
+  const [firstStoreName, setFirstStoreName] = useState('');
+  const [adminUsername, setAdminUsername] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !firstStoreName.trim() || !adminUsername.trim() || !adminPassword) {
+      setError('请填写商户名称、首家门店名称、管理员账号和密码');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.createTenant({
+        name: name.trim(),
+        contact: contact.trim(),
+        phone: phone.trim(),
+        firstStoreName: firstStoreName.trim(),
+        adminUsername: adminUsername.trim(),
+        adminPassword,
+      });
+      props.onCreated();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card" style={{ maxWidth: 640 }}>
+      <h3 style={{ marginBottom: 14 }}>开通新商户</h3>
+      {error && <div className="error-box">{error}</div>}
+      <form onSubmit={submit}>
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="ct-name">商户名称 *</label>
+            <input id="ct-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：XX手机城" />
+          </div>
+          <div className="field">
+            <label htmlFor="ct-contact">联系人</label>
+            <input id="ct-contact" className="input" value={contact} onChange={(e) => setContact(e.target.value)} placeholder="联系人姓名" />
+          </div>
+          <div className="field">
+            <label htmlFor="ct-phone">联系电话</label>
+            <input id="ct-phone" className="input" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="手机号" />
+          </div>
+          <div className="field">
+            <label htmlFor="ct-store">首家门店名称 *</label>
+            <input id="ct-store" className="input" value={firstStoreName} onChange={(e) => setFirstStoreName(e.target.value)} placeholder="如：总店" />
+          </div>
+          <div className="field">
+            <label htmlFor="ct-admin">商户管理员账号 *</label>
+            <input id="ct-admin" className="input" value={adminUsername} onChange={(e) => setAdminUsername(e.target.value)} autoComplete="username" placeholder="商户管理员登录账号" />
+          </div>
+          <div className="field">
+            <label htmlFor="ct-pwd">商户管理员密码 *</label>
+            <input id="ct-pwd" className="input" type="password" value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} autoComplete="new-password" placeholder="初始密码" />
+          </div>
+        </div>
+        <div className="form-actions">
+          <button className="btn btn-red" type="submit" disabled={busy}>
+            {busy ? '开通中…' : '开通商户'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

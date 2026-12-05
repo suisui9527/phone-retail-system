@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: phone-retail
+    env: node
+    plan: free
+    # Render 默认 NODE_ENV=production 时 npm install 会跳过 devDependencies，
+    # 但构建需要 typescript / vite（都在 devDependencies 里），所以必须显式装上。
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: phone-retail-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: PORT
+        value: "10000"
+databases:
+  - name: phone-retail-db
+    plan: free
