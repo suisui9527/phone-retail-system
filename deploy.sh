@@ -57,9 +57,10 @@ echo "== 4/8 拉取代码 =="
 if [ -d "$APP_DIR/.git" ]; then
   git -C "$APP_DIR" pull --ff-only
 else
-  [ -d "$APP_DIR" ] && [ -n "$(ls -A "$APP_DIR" 2>/dev/null | grep -v '^\.env$')" ] && mv "$APP_DIR" "${APP_DIR}.bak.$(date +%s)"
+  [ -f "$ENV_FILE" ] && cp "$ENV_FILE" /tmp/phone-retail-env.bak
+  [ -d "$APP_DIR" ] && rm -rf "$APP_DIR"
   git clone "$REPO" "$APP_DIR"
-  [ -f "${APP_DIR}.bak."*/.env ] && cp "${APP_DIR}".bak.*/.env "$ENV_FILE" 2>/dev/null || true
+  [ -f /tmp/phone-retail-env.bak ] && cp /tmp/phone-retail-env.bak "$ENV_FILE"
   set -a; . "$ENV_FILE"; set +a
 fi
 echo "代码版本：$(git -C "$APP_DIR" rev-parse --short HEAD)"
