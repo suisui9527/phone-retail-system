@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import api, { asArray, fmtInt, fmtMoney, type AuthUser, type PlatformStats, type Tenant } from '../api';
+import api, { apiRaw, asArray, fmtInt, fmtMoney, type AuthUser, type PlatformStats, type Tenant } from '../api';
 import { Empty, Modal, useToast } from '../components/ui';
 
 type Tab = 'tenants' | 'create' | 'stats' | 'account';
@@ -202,6 +202,7 @@ export default function PlatformShell(props: {
             <p className="muted small" style={{ marginTop: 14 }}>
               统计口径以后端 /api/platform/stats 返回为准。
             </p>
+            <ModuleStatsSection />
           </>
         )}
 
@@ -296,6 +297,146 @@ function StatCard(props: { label: string; value: string }) {
       <div className="label">{props.label}</div>
       <div className="value">{props.value}</div>
     </div>
+  );
+}
+
+/* ---------------- 各模块平台汇总 ---------------- */
+
+const MODULE_STATS: { key: string; label: string; url: string }[] = [
+  { key: 'finance', label: '财务', url: '/api/finance/get-platform-fin-stats' },
+  { key: 'reports', label: '报表', url: '/api/reports/get-platform-report-stats' },
+  { key: 'recycle', label: '回收', url: '/api/recycle/platform-recycle-stats' },
+  { key: 'carrier', label: '运营商', url: '/api/carrier/get-platform-carrier-stats' },
+  { key: 'distribution', label: '分销', url: '/api/distribution/get-platform-dist-stats' },
+  { key: 'marketing', label: '营销', url: '/api/marketing/get-platform-marketing-stats' },
+  { key: 'subsidy', label: '国补', url: '/api/subsidy/get-platform-subsidy-stats' },
+  { key: 'assets', label: '资产', url: '/api/assets/get-platform-asset-stats' },
+  { key: 'ops', label: '运营', url: '/api/ops/get-platform-ops-stats' },
+  { key: 'aftersales', label: '售后', url: '/api/aftersales/platform-after-sales-stats' },
+];
+
+type R = Record<string, unknown>;
+
+function statLabel(key: string): string {
+  return key
+    .replace(/_cents$/, '（元）')
+    .replace(/_yuan$/i, '（元）')
+    .replace(/_/g, ' ')
+    .replace(/([a-z])([A-Z])/g, '$1 $2');
+}
+
+function isMoneyKey(key: string): boolean {
+  return /cents|yuan|amount|money|balance|sales|income|cost|refund|payout|price|value|fee|revenue|deposit/i.test(key);
+}
+
+function topNumericEntries(data: R): [string, number][] {
+  return Object.entries(data).filter(
+    ([k, v]) =>
+      typeof v === 'number' &&
+      !['tenants', 'byStore', 'by_store'].includes(k) &&
+      !/id$/i.test(k),
+  ) as [string, number][];
+}
+
+function ModuleStatsSection() {
+  const [data, setData] = useState<Record<string, R | null>>({});
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const results = await Promise.all(
+        MODULE_STATS.map(async (m) => {
+          try {
+            const res = await apiRaw.get<R>(m.url);
+            return [m.key, res] as const;
+          } catch {
+            return [m.key, null] as const;
+          }
+        }),
+      );
+      if (!alive) return;
+      setData(Object.fromEntries(results));
+      setLoading(false);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  if (loading) return <div className="empty">正在加载各模块平台数据…</div>;
+
+  return (
+    <>
+      <h2 style={{ fontSize: 18, margin: '24px 0 14px' }}>各模块平台汇总</h2>
+      {MODULE_STATS.map((m) => {
+        const d = data[m.key];
+        if (!d) return null;
+        const top = topNumericEntries(d);
+        const tenantsRaw = d.tenants ?? d.byStore ?? d.by_store;
+        const tenants: R[] = Array.isArray(tenantsRaw) ? (tenantsRaw as R[]) : [];
+        const tenantNumKeys = Array.from(
+          new Set(
+            tenants.flatMap((t) =>
+              Object.entries(t)
+                .filter(([k, v]) => typeof v === 'number' && !/id$/i.test(k))
+                .map(([k]) => k),
+            ),
+          ),
+        );
+        return (
+          <div key={m.key} style={{ marginBottom: 22 }}>
+            <h3 style={{ margin: '0 0 10px', fontSize: 15 }}>{m.label}（全平台）</h3>
+            {top.length === 0 && tenants.length === 0 ? (
+              <Empty text="暂无统计数据。" />
+            ) : (
+              <>
+                {top.length > 0 && (
+                  <div className="stat-grid">
+                    {top.map(([k, v]) => (
+                      <StatCard key={k} label={statLabel(k)} value={isMoneyKey(k) ? fmtMoney(v) : fmtInt(v)} />
+                    ))}
+                  </div>
+                )}
+                {tenants.length > 0 && (
+                  <div className="table-wrap" style={{ marginTop: 10 }}>
+                    <table className="tbl">
+                      <thead>
+                        <tr>
+                          <th>商户</th>
+                          {tenantNumKeys.map((k) => (
+                            <th key={k} className="num">{statLabel(k)}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tenants.map((t, i) => (
+                          <tr key={String(t.id ?? t.tenantId ?? i)}>
+                            <td className="bold">
+                              {String(t.tenantName ?? t.tenant_name ?? t.name ?? t.storeName ?? '—')}
+                            </td>
+                            {tenantNumKeys.map((k) => (
+                              <td key={k} className="num">
+                                {typeof t[k] === 'number'
+                                  ? isMoneyKey(k)
+                                    ? fmtMoney(t[k] as number)
+                                    : fmtInt(t[k] as number)
+                                  : '—'}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        );
+      })}
+      <p className="muted small">各模块接口单独请求，某个模块接口失败时跳过该模块，不影响其他模块展示。</p>
+    </>
   );
 }
 

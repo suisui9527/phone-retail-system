@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import api, { asArray, fmtMoney, type Order } from '../api';
 import { Empty, Modal, useToast } from '../components/ui';
 
@@ -9,7 +9,21 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
   const [expanded, setExpanded] = useState<string | null>(null);
   const [voiding, setVoiding] = useState<Order | null>(null);
   const [busy, setBusy] = useState(false);
+  const [staffFilter, setStaffFilter] = useState('all');
   const { toast, node: toastNode } = useToast();
+
+  const staffOptions = useMemo(
+    () =>
+      Array.from(
+        new Map(
+          list
+            .filter((o) => o.staffName)
+            .map((o) => [o.staffName as string, { staffName: o.staffName as string, staffCode: o.staffCode }]),
+        ).values(),
+      ).sort((a, b) => a.staffName.localeCompare(b.staffName, 'zh-CN')),
+    [list],
+  );
+  const visibleList = staffFilter === 'all' ? list : list.filter((o) => o.staffName === staffFilter);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -57,9 +71,30 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
       <h1 className="page-title">订单</h1>
       <p className="page-sub">{props.storeId === 'all' ? '全部' : '当前门店'} · 点击单号展开明细</p>
       {error && <div className="error-box">{error}</div>}
+      <div className="toolbar">
+        <label className="muted small" htmlFor="orders-staff">按店员筛选</label>
+        <select
+          id="orders-staff"
+          className="select"
+          style={{ maxWidth: 180 }}
+          value={staffFilter}
+          onChange={(e) => setStaffFilter(e.target.value)}
+        >
+          <option value="all">全部店员</option>
+          {staffOptions.map((s) => (
+            <option key={s.staffName} value={s.staffName}>
+              {s.staffName}
+              {s.staffCode ? `（${s.staffCode}）` : ''}
+            </option>
+          ))}
+        </select>
+        {staffFilter !== 'all' && (
+          <span className="small muted">共 {visibleList.length} 单</span>
+        )}
+      </div>
       {loading ? (
         <div className="empty">正在加载订单…</div>
-      ) : list.length === 0 ? (
+      ) : visibleList.length === 0 ? (
         <Empty text="暂无订单。" />
       ) : (
         <div className="table-wrap">
@@ -70,6 +105,7 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
                 <th>时间</th>
                 <th>门店</th>
                 <th>会员</th>
+                <th>店员</th>
                 <th>支付方式</th>
                 <th className="num">金额</th>
                 <th>状态</th>
@@ -77,7 +113,7 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
               </tr>
             </thead>
             <tbody>
-              {list.map((o, i) => {
+              {visibleList.map((o, i) => {
                 const open = expanded === o.id;
                 const no = o.orderNo || o.id;
                 return (
@@ -95,6 +131,10 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
                       <td>{o.createdAt || '—'}</td>
                       <td>{o.storeName || '—'}</td>
                       <td>{o.memberName || o.memberPhone || '—'}</td>
+                      <td>
+                        {o.staffName || '—'}
+                        {o.staffCode ? <span className="muted small">（{o.staffCode}）</span> : ''}
+                      </td>
                       <td>{o.payMethod || '—'}</td>
                       <td className="num bold">{fmtMoney(orderTotal(o))}</td>
                       <td>
@@ -116,7 +156,7 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
                     </tr>
                     {open && (
                       <tr key={`${o.id}-detail`}>
-                        <td colSpan={8} style={{ background: '#fafafa' }}>
+                        <td colSpan={9} style={{ background: '#fafafa' }}>
                           {(o.items || []).length === 0 ? (
                             <p className="muted small">无明细。</p>
                           ) : (

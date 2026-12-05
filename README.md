@@ -194,11 +194,13 @@ A：不能。`pointsUsed` 超过会员现有积分会报「会员积分不足」
 DATABASE_URL=postgres://localhost:5432/phone_retail PORT=3001 \
   node -r /tmp/smoke/pg-shim.cjs server/dist/index.js
 
-# 另开终端跑 46 项断言（初始化→建超管→建租户→登录→商品→采购→库存→
-# POS 结算→作废回滚→CSV 导入→越权 403 / 未登录 401）
+# 另开终端跑 105 项断言（初始化→建超管→建租户→登录→商品→采购→库存→
+# POS 结算→作废回滚→CSV 导入→越权 403 / 未登录 401；v26 新增：考核毛利、优惠券/抢购/订金
+# 结算与作废回滚、财务单据审核流+红冲、国补规则链路、返利价保预挂+应收单、分销收款、
+# 运营商办单、以旧换新联动取消、售后/运营/资产/会员看板/库存优化、平台汇总、租户隔离）
 node /tmp/smoke/smoke-test.mjs
 ```
 
-验证记录（2026-12-05）：构建与前后端类型检查 0 错误；46 项 API 冒烟断言全部通过。注意这是内存库冒烟测试，不能替代真实 PostgreSQL 的验证；上线前应在 Render 免费库上再跑一遍核心流程。
+验证记录（2026-12-05）：构建与前后端类型检查 0 错误；105 项 API 冒烟断言全部通过。注意这是内存库冒烟测试，不能替代真实 PostgreSQL 的验证；上线前应在 Render 免费库上再跑一遍核心流程。
 
-已知限制：pg-mem 与 drizzle-orm 0.44 存在三处兼容问题，垫片已处理（`rowMode:'array'` 去除并转数组行、`types.getTypeParser` 去除、`gen_random_uuid()` 标记 `impure`）；这些只是测试垫片，不影响生产代码与真实 Postgres。
+已知限制：pg-mem 与 drizzle-orm 0.44 存在三处兼容问题，垫片已处理（`rowMode:'array'` 去除并按 SELECT 顺序转数组行——pg-mem 的结果里 `fields` 恒为空数组、`types.getTypeParser` 去除、`gen_random_uuid()` 注册为 `impure`）；这些只是测试垫片，不影响生产代码与真实 Postgres。

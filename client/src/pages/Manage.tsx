@@ -33,6 +33,7 @@ export default function ManagePage(props: {
   const [showStoreForm, setShowStoreForm] = useState(false);
   const [editingStore, setEditingStore] = useState<Store | null>(null);
   const [showStaffForm, setShowStaffForm] = useState(false);
+  const [editingStaff, setEditingStaff] = useState<Staff | null>(null);
   const { toast, node: toastNode } = useToast();
 
   const loadStaff = useCallback(async () => {
@@ -103,6 +104,8 @@ export default function ManagePage(props: {
             <thead>
               <tr>
                 <th>门店名称</th>
+                <th>大区</th>
+                <th>小区</th>
                 <th>地址</th>
                 <th>电话</th>
                 <th>状态</th>
@@ -113,6 +116,8 @@ export default function ManagePage(props: {
               {props.stores.map((s) => (
                 <tr key={s.id}>
                   <td className="bold">{s.name}</td>
+                  <td>{s.region || '—'}</td>
+                  <td>{s.district || '—'}</td>
                   <td>{s.address || '—'}</td>
                   <td>{s.phone || '—'}</td>
                   <td>{isActiveStore(s) ? <span className="tag tag-green">营业中</span> : <span className="tag">已停用</span>}</td>
@@ -147,6 +152,8 @@ export default function ManagePage(props: {
             <thead>
               <tr>
                 <th>姓名</th>
+                <th>工号</th>
+                <th>识别码</th>
                 <th>角色</th>
                 <th>归属门店</th>
                 <th>手机号</th>
@@ -158,11 +165,16 @@ export default function ManagePage(props: {
               {staff.map((s) => (
                 <tr key={s.id}>
                   <td className="bold">{s.name}</td>
+                  <td>{s.employeeNo || '—'}</td>
+                  <td>{s.recogCode || '—'}</td>
                   <td>{s.role || '—'}</td>
                   <td>{storeNameOf(s.storeId)}</td>
                   <td>{s.phone || '—'}</td>
                   <td>{isActiveStaff(s) ? <span className="tag tag-green">在职</span> : <span className="tag">已停用</span>}</td>
                   <td>
+                    <button className="btn btn-sm" type="button" onClick={() => setEditingStaff(s)}>
+                      编辑
+                    </button>{' '}
                     <button className="btn btn-sm" type="button" onClick={() => void toggleStaff(s)}>
                       {isActiveStaff(s) ? '停用' : '启用'}
                     </button>
@@ -193,13 +205,19 @@ export default function ManagePage(props: {
           }}
         />
       )}
-      {showStaffForm && (
+      {(showStaffForm || editingStaff) && (
         <StaffForm
+          title={editingStaff ? `编辑员工 — ${editingStaff.name}` : '新增员工'}
+          initial={editingStaff}
           stores={props.stores}
-          onClose={() => setShowStaffForm(false)}
+          onClose={() => {
+            setShowStaffForm(false);
+            setEditingStaff(null);
+          }}
           onSaved={async () => {
             setShowStaffForm(false);
-            toast('员工已新增');
+            setEditingStaff(null);
+            toast(editingStaff ? '员工已更新' : '员工已新增');
             await loadStaff();
           }}
         />
@@ -220,6 +238,8 @@ function StoreForm(props: {
   const [name, setName] = useState(props.initial?.name || '');
   const [address, setAddress] = useState(props.initial?.address || '');
   const [phone, setPhone] = useState(props.initial?.phone || '');
+  const [region, setRegion] = useState(props.initial?.region || '');
+  const [district, setDistrict] = useState(props.initial?.district || '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -232,8 +252,17 @@ function StoreForm(props: {
     setBusy(true);
     setError('');
     try {
-      if (props.initial) await api.updateStore(props.initial.id, { name: name.trim(), address: address.trim(), phone: phone.trim() });
-      else await api.createStore({ name: name.trim(), address: address.trim(), phone: phone.trim() });
+      if (props.initial) {
+        await api.updateStore(props.initial.id, {
+          name: name.trim(), address: address.trim(), phone: phone.trim(),
+          region: region.trim() || undefined, district: district.trim() || undefined,
+        });
+      } else {
+        await api.createStore({
+          name: name.trim(), address: address.trim(), phone: phone.trim(),
+          region: region.trim() || undefined, district: district.trim() || undefined,
+        });
+      }
       props.onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
@@ -249,6 +278,16 @@ function StoreForm(props: {
         <div className="field">
           <label htmlFor="sf-name">门店名称 *</label>
           <input id="sf-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：总店" />
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="sf-region">大区</label>
+            <input id="sf-region" className="input" value={region} onChange={(e) => setRegion(e.target.value)} placeholder="如：华东" />
+          </div>
+          <div className="field">
+            <label htmlFor="sf-district">小区</label>
+            <input id="sf-district" className="input" value={district} onChange={(e) => setDistrict(e.target.value)} placeholder="如：苏州片区" />
+          </div>
         </div>
         <div className="field">
           <label htmlFor="sf-address">地址</label>
@@ -271,11 +310,19 @@ function StoreForm(props: {
 
 /* ---------------- 员工表单 ---------------- */
 
-function StaffForm(props: { stores: Store[]; onClose: () => void; onSaved: () => void }) {
-  const [name, setName] = useState('');
-  const [role, setRole] = useState('店员');
-  const [storeId, setStoreId] = useState('');
-  const [phone, setPhone] = useState('');
+function StaffForm(props: {
+  title: string;
+  initial: Staff | null;
+  stores: Store[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [name, setName] = useState(props.initial?.name || '');
+  const [role, setRole] = useState(props.initial?.role || '店员');
+  const [storeId, setStoreId] = useState(props.initial?.storeId || '');
+  const [phone, setPhone] = useState(props.initial?.phone || '');
+  const [employeeNo, setEmployeeNo] = useState(props.initial?.employeeNo || '');
+  const [recogCode, setRecogCode] = useState(props.initial?.recogCode || '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -292,12 +339,24 @@ function StaffForm(props: { stores: Store[]; onClose: () => void; onSaved: () =>
     setBusy(true);
     setError('');
     try {
-      await api.createStaff({
-        name: name.trim(),
-        role,
-        ...(storeId ? { storeId } : {}),
-        phone: phone.trim(),
-      });
+      if (props.initial) {
+        await api.updateStaff(props.initial.id, {
+          name: name.trim(), role,
+          ...(storeId ? { storeId } : {}),
+          phone: phone.trim(),
+          employeeNo: employeeNo.trim() || undefined,
+          recogCode: recogCode.trim() || undefined,
+        });
+      } else {
+        await api.createStaff({
+          name: name.trim(),
+          role,
+          ...(storeId ? { storeId } : {}),
+          phone: phone.trim(),
+          employeeNo: employeeNo.trim() || undefined,
+          recogCode: recogCode.trim() || undefined,
+        });
+      }
       props.onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
@@ -307,12 +366,22 @@ function StaffForm(props: { stores: Store[]; onClose: () => void; onSaved: () =>
   };
 
   return (
-    <Modal title="新增员工" onClose={props.onClose}>
+    <Modal title={props.title} onClose={props.onClose}>
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
         <div className="field">
           <label htmlFor="st-name">姓名 *</label>
           <input id="st-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="员工姓名" />
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="st-employee-no">工号</label>
+            <input id="st-employee-no" className="input" value={employeeNo} onChange={(e) => setEmployeeNo(e.target.value)} placeholder="如：E001" />
+          </div>
+          <div className="field">
+            <label htmlFor="st-recog">识别码</label>
+            <input id="st-recog" className="input" value={recogCode} onChange={(e) => setRecogCode(e.target.value)} placeholder="如：RC-2026-001" />
+          </div>
         </div>
         <div className="field">
           <label htmlFor="st-role">角色</label>

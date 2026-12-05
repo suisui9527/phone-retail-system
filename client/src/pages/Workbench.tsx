@@ -9,8 +9,35 @@ import ProductsPage from './Products';
 import MembersPage from './Members';
 import OrdersPage from './Orders';
 import ManagePage from './Manage';
+import FinancePage from './Finance';
+import RecyclePage from './Recycle';
+import CarrierPage from './Carrier';
+import ReportsPage from './Reports';
+import SubsidyPage from './Subsidy';
+import DistributionPage from './Distribution';
+import MarketingPage from './Marketing';
+import OpsPage from './Ops';
+import AssetsPage from './Assets';
+import AftersalesPage from './Aftersales';
 
-export type MainTab = 'dashboard' | 'pos' | 'inventory' | 'products' | 'members' | 'orders' | 'manage';
+export type MainTab =
+  | 'dashboard'
+  | 'pos'
+  | 'inventory'
+  | 'products'
+  | 'members'
+  | 'orders'
+  | 'manage'
+  | 'finance'
+  | 'recycle'
+  | 'carrier'
+  | 'reports'
+  | 'subsidy'
+  | 'distribution'
+  | 'marketing'
+  | 'ops'
+  | 'assets'
+  | 'aftersales';
 
 const TABS: { key: MainTab; label: string; icon: string }[] = [
   { key: 'dashboard', label: '概览', icon: '▦' },
@@ -20,6 +47,16 @@ const TABS: { key: MainTab; label: string; icon: string }[] = [
   { key: 'members', label: '会员', icon: '◉' },
   { key: 'orders', label: '订单', icon: '☰' },
   { key: 'manage', label: '管理', icon: '⚙' },
+  { key: 'finance', label: '财务', icon: '💰' },
+  { key: 'recycle', label: '回收', icon: '↺' },
+  { key: 'carrier', label: '运营商', icon: '📱' },
+  { key: 'reports', label: '报表', icon: '▧' },
+  { key: 'subsidy', label: '国补', icon: '◎' },
+  { key: 'distribution', label: '分销', icon: '⇄' },
+  { key: 'marketing', label: '营销', icon: '✦' },
+  { key: 'ops', label: '运营', icon: '✎' },
+  { key: 'assets', label: '资产', icon: '▣' },
+  { key: 'aftersales', label: '售后', icon: '⚒' },
 ];
 
 const STORE_KEY = 'pr-selected-store';
@@ -155,6 +192,16 @@ export default function Workbench(props: {
             currentStoreName={currentStoreName}
           />
         )}
+        {tab === 'finance' && <FinancePage storeId={storeId} toast={toast} />}
+        {tab === 'recycle' && <RecyclePage storeId={storeId} toast={toast} />}
+        {tab === 'carrier' && <CarrierPage storeId={storeId} toast={toast} />}
+        {tab === 'reports' && <ReportsPage storeId={storeId} toast={toast} />}
+        {tab === 'subsidy' && <SubsidyPage storeId={storeId} toast={toast} />}
+        {tab === 'distribution' && <DistributionPage storeId={storeId} toast={toast} />}
+        {tab === 'marketing' && <MarketingPage storeId={storeId} toast={toast} />}
+        {tab === 'ops' && <OpsPage storeId={storeId} toast={toast} />}
+        {tab === 'assets' && <AssetsPage storeId={storeId} toast={toast} />}
+        {tab === 'aftersales' && <AftersalesPage storeId={storeId} toast={toast} />}
       </main>
 
       <nav className="bottom-nav" aria-label="主菜单">

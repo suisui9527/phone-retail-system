@@ -255,3 +255,21 @@ table.tbl { width: 100%; border-collapse: collapse; min-width: 640px; }
 .import-errors { margin-top: 8px; max-height: 220px; overflow-y: auto; }
 .import-errors li { line-height: 1.6; }
 .hint { background: #fff7e6; border: 1px solid #ffe1a8; border-radius: 8px; padding: 10px 12px; line-height: 1.7; font-size: 13px; margin-bottom: 14px; }
+
+/* ---------- v26 新模块页面 ---------- */
+.subtabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.subtabs button {
+  padding: 7px 14px; border-radius: 20px; border: 1px solid #ddd;
+  background: #fff; color: #444; cursor: pointer; font-size: 13px;
+}
+.subtabs button.active { background: #c8102e; border-color: #c8102e; color: #fff; }
+.stat-grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat2 { background: #fff; border: 1px solid #e8e8e8; border-radius: 10px; padding: 14px; }
+.stat2 .label { color: #888; font-size: 13px; margin-bottom: 6px; }
+.stat2 .value { font-size: 20px; font-weight: 700; }
+.note-box {
+  background: #fff7e6; border: 1px solid #ffe1a8; color: #7a5b00;
+  border-radius: 8px; padding: 10px 12px; line-height: 1.7; font-size: 13px;
+}
+.section-title { font-size: 16px; margin: 20px 0 10px; }
+.inline-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

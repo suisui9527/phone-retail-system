@@ -1,4 +1,4 @@
-import { boolean, integer, numeric, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
+import { bigint, boolean, integer, numeric, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
 
 const id = () => uuid('id').defaultRandom().primaryKey();
 const createdAt = () => timestamp('created_at', { withTimezone: true }).defaultNow().notNull();
@@ -38,6 +38,8 @@ export const stores = pgTable('stores', {
   name: varchar('name', { length: 255 }).notNull(),
   address: varchar('address', { length: 500 }),
   phone: varchar('phone', { length: 50 }),
+  region: varchar('region', { length: 255 }), // 大区（报表维度）
+  district: varchar('district', { length: 255 }), // 小区（报表维度）
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });
@@ -49,6 +51,8 @@ export const staff = pgTable('staff', {
   name: varchar('name', { length: 255 }).notNull(),
   role: varchar('role', { length: 32 }).notNull(), // 'admin' | 'clerk'
   phone: varchar('phone', { length: 50 }),
+  employeeNo: varchar('employee_no', { length: 64 }), // 工号（可选）
+  recogCode: varchar('recog_code', { length: 64 }), // 识别码（商户内唯一，可空，不作登录账号）
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });
@@ -128,11 +132,16 @@ export const orders = pgTable('orders', {
   memberId: uuid('member_id'),
   subtotal: numeric('subtotal', { precision: 12, scale: 2 }).default('0').notNull(),
   discount: numeric('discount', { precision: 12, scale: 2 }).default('0').notNull(),
+  couponAmount: numeric('coupon_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 本单券抵扣（元，含在 discount 内单列）
+  depositAmount: numeric('deposit_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 本单订金抵扣（元）
   pointsUsed: integer('points_used').default(0).notNull(),
   pointsEarned: integer('points_earned').default(0).notNull(),
   total: numeric('total', { precision: 12, scale: 2 }).default('0').notNull(),
   payMethod: varchar('pay_method', { length: 64 }),
   status: varchar('status', { length: 32 }).default('paid').notNull(), // paid | voided
+  tradeInCents: integer('trade_in_cents').default(0).notNull(), // 以旧换新抵扣（单位：分，与 artifact 一致）
+  staffName: varchar('staff_name', { length: 255 }), // 收银当班店员姓名快照
+  staffCode: varchar('staff_code', { length: 64 }), // 收银当班店员工号快照
   createdAt: createdAt(),
   createdBy: uuid('created_by'),
 });
@@ -157,6 +166,11 @@ export const members = pgTable(
     points: integer('points').default(0).notNull(),
     balance: numeric('balance', { precision: 12, scale: 2 }).default('0').notNull(),
     totalSpent: numeric('total_spent', { precision: 12, scale: 2 }).default('0').notNull(),
+    gender: varchar('gender', { length: 16 }).default('').notNull(), // 男/女/空（会员优化）
+    birthday: varchar('birthday', { length: 10 }).default('').notNull(), // YYYY-MM-DD（会员优化）
+    source: varchar('source', { length: 64 }).default('').notNull(), // 注册渠道（会员优化）
+    address: text('address').default('').notNull(), // 收货地址（会员优化）
+    tags: text('tags').default('').notNull(), // 标签，逗号分隔（会员优化）
     createdAt: createdAt(),
   },
   (t) => [unique('members_tenant_phone_unique').on(t.tenantId, t.phone)],
@@ -172,5 +186,1965 @@ export const stockMovements = pgTable('stock_movements', {
   serial: varchar('serial', { length: 255 }),
   refId: uuid('ref_id'),
   remark: text('remark'),
+  createdAt: createdAt(),
+});
+
+/* ===== v26 同步新增表（各模块按标记行接入，勿改他人标记）===== */
+/* ===== 财务模块（v26 同步）：金额列一律 numeric(12,2)，单位：元 =====
+ * 与 artifact 的分单位列名对应关系：opening_cents→opening、amount_cents→amount、
+ * settled_cents→settled_amount、budget_cents→budget、tax_cents→tax、
+ * credit_limit_cents→credit_limit、before/after_balance_cents→before/after_balance、
+ * pay/recv_amount_cents→pay/recv_amount、amount_a/b_cents→amount_a/b、
+ * amortized_cents→amortized、fee_cents→fee、debit/credit_cents→debit/credit。
+ * API 层字段名仍按规格书保留 *_cents 后缀，但值一律为元（边界 ÷100 换算），见 ENDPOINTS-finance.md。
+ * 摊销无独立表：expenses.amortize_months 与 fin_docs 摊销字段实时计算（与 artifact 一致）。
+ */
+export const finAccounts = pgTable('fin_accounts', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 40 }).notNull(),
+  kind: varchar('kind', { length: 16 }).default('现金').notNull(), // 现金|微信|支付宝|银行卡|会员余额|其他
+  opening: numeric('opening', { precision: 12, scale: 2 }).default('0').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const finFlows = pgTable('fin_flows', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  accountId: uuid('account_id'),
+  direction: varchar('direction', { length: 8 }).notNull(), // in | out
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  category: varchar('category', { length: 32 }).notNull(),
+  refType: varchar('ref_type', { length: 32 }).default('').notNull(),
+  refId: uuid('ref_id'),
+  refLabel: varchar('ref_label', { length: 255 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  settled: boolean('settled').default(true).notNull(), // 1=已到账 0=待结算
+  settledAmount: numeric('settled_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  settleState: varchar('settle_state', { length: 16 }).default('').notNull(), // ''=按金额判定；none=无需结算
+  anomaly: boolean('anomaly').default(false).notNull(), // 支付异常待处理
+  anomalyNote: text('anomaly_note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+/* fin_partners / fin_bills / fin_writeoffs / fin_deposits 四张共用表已由国补模块在
+ * __TABLES_SUBSIDY__ 处先行定义（与附录 A 同构，金额 numeric(12,2) 元），此处不再重复定义；
+ * 本模块直接 import 使用。 */
+
+export const expenseCategories = pgTable('expense_categories', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 30 }).notNull(),
+  createdAt: createdAt(),
+});
+
+export const expenses = pgTable('expenses', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  categoryId: uuid('category_id'),
+  categoryName: varchar('category_name', { length: 30 }).default('').notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  accountId: uuid('account_id'),
+  expenseDate: varchar('expense_date', { length: 10 }).default('').notNull(), // YYYY-MM-DD
+  amortizeMonths: integer('amortize_months').default(1).notNull(),
+  note: text('note').default('').notNull(),
+  status: varchar('status', { length: 16 }).default('active').notNull(), // active | voided
+  createdAt: createdAt(),
+});
+
+export const expenseBudgets = pgTable('expense_budgets', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  categoryId: uuid('category_id'),
+  categoryName: varchar('category_name', { length: 30 }).default('').notNull(),
+  month: varchar('month', { length: 7 }).notNull(), // YYYY-MM
+  budget: numeric('budget', { precision: 12, scale: 2 }).notNull(),
+  createdAt: createdAt(),
+});
+
+export const invoiceProfiles = pgTable('invoice_profiles', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 80 }).notNull(),
+  taxNo: varchar('tax_no', { length: 30 }).default('').notNull(),
+  bankName: varchar('bank_name', { length: 60 }).default('').notNull(),
+  bankAccount: varchar('bank_account', { length: 40 }).default('').notNull(),
+  address: varchar('address', { length: 120 }).default('').notNull(),
+  phone: varchar('phone', { length: 20 }).default('').notNull(),
+  isDefault: boolean('is_default').default(false).notNull(),
+  createdAt: createdAt(),
+});
+
+export const invoices = pgTable('invoices', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  direction: varchar('direction', { length: 8 }).notNull(), // out | in
+  invoiceNo: varchar('invoice_no', { length: 40 }).default('').notNull(),
+  title: varchar('title', { length: 80 }).notNull(),
+  taxNo: varchar('tax_no', { length: 30 }).default('').notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  tax: numeric('tax', { precision: 12, scale: 2 }).default('0').notNull(),
+  orderId: uuid('order_id'),
+  purchaseId: uuid('purchase_id'),
+  partnerName: varchar('partner_name', { length: 60 }).default('').notNull(),
+  status: varchar('status', { length: 16 }).default('已开票').notNull(), // out: 已开票/已作废；in: 未核销/已核销/已作废
+  issueDate: varchar('issue_date', { length: 10 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const finSubjects = pgTable('fin_subjects', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  code: varchar('code', { length: 20 }).notNull(),
+  name: varchar('name', { length: 40 }).notNull(),
+  parentCode: varchar('parent_code', { length: 20 }).default('').notNull(),
+  kind: varchar('kind', { length: 16 }).default('资产').notNull(), // 资产|负债|收入|成本|费用
+  createdAt: createdAt(),
+});
+
+export const vouchers = pgTable('vouchers', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  flowId: uuid('flow_id'),
+  voucherNo: varchar('voucher_no', { length: 64 }).notNull(),
+  subjectCode: varchar('subject_code', { length: 20 }).default('').notNull(),
+  subjectName: varchar('subject_name', { length: 40 }).default('').notNull(),
+  counterCode: varchar('counter_code', { length: 20 }).default('').notNull(),
+  counterName: varchar('counter_name', { length: 40 }).default('').notNull(),
+  summary: text('summary').default('').notNull(),
+  debit: numeric('debit', { precision: 12, scale: 2 }).default('0').notNull(),
+  credit: numeric('credit', { precision: 12, scale: 2 }).default('0').notNull(),
+  createdAt: createdAt(),
+});
+
+export const finDocs = pgTable('fin_docs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  docType: varchar('doc_type', { length: 16 }).notNull(), // receipt | payment | transfer | adjust | expense | hedge
+  docNo: varchar('doc_no', { length: 64 }).default('').notNull(),
+  title: varchar('title', { length: 80 }).default('').notNull(),
+  status: varchar('status', { length: 16 }).default('draft').notNull(), // draft | pending | approved | posted | red
+  printed: boolean('printed').default(false).notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  fee: numeric('fee', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  partnerType: varchar('partner_type', { length: 20 }).default('').notNull(),
+  partnerId: uuid('partner_id'),
+  partnerName: varchar('partner_name', { length: 60 }).default('').notNull(),
+  profitLossType: varchar('profit_loss_type', { length: 30 }).default('').notNull(),
+  cashFlowItem: varchar('cash_flow_item', { length: 40 }).default('').notNull(),
+  subjectCode: varchar('subject_code', { length: 20 }).default('').notNull(),
+  subjectName: varchar('subject_name', { length: 60 }).default('').notNull(),
+  bizType: varchar('biz_type', { length: 30 }).default('').notNull(),
+  bizNo: varchar('biz_no', { length: 40 }).default('').notNull(),
+  submitDept: varchar('submit_dept', { length: 60 }).default('').notNull(),
+  belongDept: varchar('belong_dept', { length: 60 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  payeeName: varchar('payee_name', { length: 40 }).default('').notNull(),
+  payeeBankCard: varchar('payee_bank_card', { length: 40 }).default('').notNull(),
+  payeeBank: varchar('payee_bank', { length: 60 }).default('').notNull(),
+  payNote: varchar('pay_note', { length: 120 }).default('').notNull(),
+  fromAccountId: uuid('from_account_id'),
+  toAccountId: uuid('to_account_id'),
+  payAmount: numeric('pay_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  recvAmount: numeric('recv_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  category: varchar('category', { length: 30 }).default('').notNull(),
+  adjustType: varchar('adjust_type', { length: 20 }).default('').notNull(), // 调增应收/调减应收/调增应付/调减应付
+  debitSubject: varchar('debit_subject', { length: 60 }).default('').notNull(),
+  creditSubject: varchar('credit_subject', { length: 60 }).default('').notNull(),
+  beforeBalance: numeric('before_balance', { precision: 12, scale: 2 }).default('0').notNull(),
+  afterBalance: numeric('after_balance', { precision: 12, scale: 2 }).default('0').notNull(),
+  expenseCategory: varchar('expense_category', { length: 40 }).default('').notNull(),
+  amortizeType: varchar('amortize_type', { length: 20 }).default('').notNull(),
+  amortizeMonths: integer('amortize_months').default(1).notNull(),
+  amortized: numeric('amortized', { precision: 12, scale: 2 }).default('0').notNull(),
+  stopAmortize: boolean('stop_amortize').default(false).notNull(),
+  payeeMethod: varchar('payee_method', { length: 30 }).default('').notNull(),
+  payeeBankBranch: varchar('payee_bank_branch', { length: 60 }).default('').notNull(),
+  payeeAccountNo: varchar('payee_account_no', { length: 40 }).default('').notNull(),
+  payeeAccountName: varchar('payee_account_name', { length: 40 }).default('').notNull(),
+  paymentDocNo: varchar('payment_doc_no', { length: 40 }).default('').notNull(),
+  hedgeType: varchar('hedge_type', { length: 20 }).default('').notNull(), // 应收冲应付 | 应收冲应收 | 应付冲应付
+  partnerAType: varchar('partner_a_type', { length: 20 }).default('').notNull(),
+  partnerAId: uuid('partner_a_id'),
+  partnerAName: varchar('partner_a_name', { length: 60 }).default('').notNull(),
+  amountA: numeric('amount_a', { precision: 12, scale: 2 }).default('0').notNull(),
+  partnerBType: varchar('partner_b_type', { length: 20 }).default('').notNull(),
+  partnerBId: uuid('partner_b_id'),
+  partnerBName: varchar('partner_b_name', { length: 60 }).default('').notNull(),
+  amountB: numeric('amount_b', { precision: 12, scale: 2 }).default('0').notNull(),
+  submitterName: varchar('submitter_name', { length: 60 }).default('').notNull(),
+  submittedAt: timestamp('submitted_at', { withTimezone: true }),
+  auditorName: varchar('auditor_name', { length: 60 }).default('').notNull(),
+  auditedAt: timestamp('audited_at', { withTimezone: true }),
+  rejectReason: text('reject_reason').default('').notNull(),
+  posterName: varchar('poster_name', { length: 60 }).default('').notNull(),
+  postedAt: timestamp('posted_at', { withTimezone: true }),
+  redderName: varchar('redder_name', { length: 60 }).default('').notNull(),
+  redAt: timestamp('red_at', { withTimezone: true }),
+  currentApprover: varchar('current_approver', { length: 60 }).default('').notNull(),
+  flowIds: text('flow_ids').default('').notNull(), // JSON 数组：记账生成的流水 id（uuid）
+  postingJson: text('posting_json').default('').notNull(), // JSON：记账对 fin_bills 的冲减明细（红冲回滚用）
+  createdAt: createdAt(),
+});
+
+export const finSettlements = pgTable('fin_settlements', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  flowId: uuid('flow_id').notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  fee: numeric('fee', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  operatorName: varchar('operator_name', { length: 60 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  status: varchar('status', { length: 16 }).default('active').notNull(), // active | reversed
+  createdAt: createdAt(),
+});
+
+export const finAnomalies = pgTable('fin_anomalies', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  flowId: uuid('flow_id'),
+  docNo: varchar('doc_no', { length: 40 }).default('').notNull(),
+  refundCategory: varchar('refund_category', { length: 30 }).default('').notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  submitterName: varchar('submitter_name', { length: 60 }).default('').notNull(),
+  auditorName: varchar('auditor_name', { length: 60 }).default('').notNull(),
+  refundMethod: varchar('refund_method', { length: 30 }).default('').notNull(),
+  refundAt: timestamp('refund_at', { withTimezone: true }),
+  anomalyNote: text('anomaly_note').default('').notNull(),
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending | done
+  handlerName: varchar('handler_name', { length: 60 }).default('').notNull(),
+  handledAt: timestamp('handled_at', { withTimezone: true }),
+  handleNote: text('handle_note').default('').notNull(),
+  createdAt: createdAt(),
+});
+// __TABLES_RECYCLE__
+/* 回收模块（v26 同步）：金额 numeric(12,2) 单位元；id 均为 uuid；accountId 为资金账户 uuid（fin_accounts 表由财务模块移植，暂不设外键）。 */
+export const recycleOrders = pgTable('recycle_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderNo: varchar('order_no', { length: 64 }).notNull(),
+  brand: varchar('brand', { length: 30 }).default('').notNull(),
+  model: varchar('model', { length: 60 }).notNull(),
+  imei: varchar('imei', { length: 30 }).notNull(),
+  grade: varchar('grade', { length: 20 }).default('').notNull(),
+  inspection: text('inspection').default('[]').notNull(), // 检测项目 JSON [{item, result}]
+  price: numeric('price', { precision: 12, scale: 2 }).default('0').notNull(), // 回收价（元）
+  customerName: varchar('customer_name', { length: 30 }).default('').notNull(),
+  customerPhone: varchar('customer_phone', { length: 20 }).default('').notNull(),
+  accountId: uuid('account_id'),
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending|recycled|cancelled|resold
+  cancelReason: varchar('cancel_reason', { length: 120 }).default('').notNull(),
+  source: varchar('source', { length: 32 }).default('direct').notNull(), // direct|tradein|purchase
+  sourceId: uuid('source_id'),
+  note: varchar('note', { length: 120 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const recycleStock = pgTable('recycle_stock', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  recycleOrderId: uuid('recycle_order_id'),
+  brand: varchar('brand', { length: 30 }).default('').notNull(),
+  model: varchar('model', { length: 60 }).default('').notNull(),
+  imei: varchar('imei', { length: 30 }).notNull(),
+  grade: varchar('grade', { length: 20 }).default('').notNull(),
+  cost: numeric('cost', { precision: 12, scale: 2 }).default('0').notNull(), // 回收成本（含增值累计，元）
+  value: numeric('value', { precision: 12, scale: 2 }).default('0').notNull(), // 当前估值（元）
+  status: varchar('status', { length: 32 }).default('in_stock').notNull(), // in_stock|resold|converted|returned|removed
+  productId: uuid('product_id'), // 转销售机后对应的商品 id
+  createdAt: createdAt(),
+});
+
+export const recycleTransfers = pgTable('recycle_transfers', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  stockId: uuid('stock_id').notNull(),
+  fromStoreId: uuid('from_store_id').notNull(),
+  toStoreId: uuid('to_store_id').notNull(),
+  note: varchar('note', { length: 120 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const recycleStocktakes = pgTable('recycle_stocktakes', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  expectedCount: integer('expected_count').default(0).notNull(),
+  countedCount: integer('counted_count').default(0).notNull(),
+  diffNote: text('diff_note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const recycleValueAdds = pgTable('recycle_value_adds', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  stockId: uuid('stock_id').notNull(),
+  docNo: varchar('doc_no', { length: 64 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending|done|void
+  kind: varchar('kind', { length: 20 }).default('维修').notNull(), // 维修|换件|翻新|其他
+  cost: numeric('cost', { precision: 12, scale: 2 }).default('0').notNull(), // 维修成本（元）
+  recycleCost: numeric('recycle_cost', { precision: 12, scale: 2 }).default('0').notNull(), // 回收成本快照（元）
+  afterCost: numeric('after_cost', { precision: 12, scale: 2 }).default('0').notNull(), // 增值后成本（元）
+  newValue: numeric('new_value', { precision: 12, scale: 2 }).default('0').notNull(), // 增值后估值（元）
+  partName: varchar('part_name', { length: 60 }).default('').notNull(),
+  partSerial: varchar('part_serial', { length: 40 }).default('').notNull(),
+  partCost: numeric('part_cost', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  submitterName: varchar('submitter_name', { length: 64 }).default('').notNull(),
+  operatorName: varchar('operator_name', { length: 64 }).default('').notNull(),
+  operatedAt: timestamp('operated_at', { withTimezone: true }),
+  note: varchar('note', { length: 120 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const recycleCancelFeedbacks = pgTable('recycle_cancel_feedbacks', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  recycleOrderId: uuid('recycle_order_id').notNull(),
+  storeId: uuid('store_id').notNull(),
+  memberId: uuid('member_id'),
+  memberPhone: varchar('member_phone', { length: 50 }).default('').notNull(),
+  memberLevel: varchar('member_level', { length: 32 }).default('').notNull(),
+  orderNo: varchar('order_no', { length: 64 }).default('').notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(), // 回收金额快照（元）
+  qty: integer('qty').default(1).notNull(),
+  adderName: varchar('adder_name', { length: 64 }).default('').notNull(),
+  orderedAt: timestamp('ordered_at', { withTimezone: true }).notNull(),
+  feedbackAt: timestamp('feedback_at', { withTimezone: true }),
+  recovered: integer('recovered'), // null=待回访，1=最终回收，0=未回收
+  feedbackNote: varchar('feedback_note', { length: 200 }).default('').notNull(),
+  operatorName: varchar('operator_name', { length: 64 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const recyclePurchases = pgTable('recycle_purchases', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  supplier: varchar('supplier', { length: 60 }).default('').notNull(),
+  totalCost: numeric('total_cost', { precision: 12, scale: 2 }).default('0').notNull(),
+  paid: numeric('paid', { precision: 12, scale: 2 }).default('0').notNull(), // 本次已付（元）；未付差额 = totalCost - paid，待财务模块 fin_bills 移植后记供应商应付
+  unpaid: numeric('unpaid', { precision: 12, scale: 2 }).default('0').notNull(),
+  dueDate: varchar('due_date', { length: 10 }).default('').notNull(),
+  note: varchar('note', { length: 120 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const recycleResales = pgTable('recycle_resales', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  stockId: uuid('stock_id').notNull(),
+  buyerName: varchar('buyer_name', { length: 30 }).default('').notNull(),
+  price: numeric('price', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  createdAt: createdAt(),
+});
+
+export const recycleReturns = pgTable('recycle_returns', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  stockId: uuid('stock_id').notNull(),
+  reason: varchar('reason', { length: 120 }).default('').notNull(),
+  refund: numeric('refund', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  createdAt: createdAt(),
+});
+
+export const tradeIns = pgTable('trade_ins', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderId: uuid('order_id').notNull(),
+  recycleOrderId: uuid('recycle_order_id').notNull(),
+  tradeValue: numeric('trade_value', { precision: 12, scale: 2 }).default('0').notNull(), // 抵扣金额（元）
+  customerName: varchar('customer_name', { length: 30 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+// __TABLES_CARRIER__
+export const carrierConfigs = pgTable('carrier_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  kind: varchar('kind', { length: 32 }).notNull(), // operator | biztype
+  name: varchar('name', { length: 255 }).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierPlans = pgTable('carrier_plans', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  bizType: varchar('biz_type', { length: 255 }).notNull().default(''),
+  name: varchar('name', { length: 255 }).notNull(),
+  price: numeric('price', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  note: text('note').notNull().default(''),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierChannels = pgTable('carrier_channels', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  name: varchar('name', { length: 255 }).notNull(),
+  contact: varchar('contact', { length: 255 }).notNull().default(''),
+  phone: varchar('phone', { length: 50 }).notNull().default(''),
+  settleMethod: varchar('settle_method', { length: 255 }).notNull().default(''),
+  note: text('note').notNull().default(''),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierWorkerNos = pgTable('carrier_worker_nos', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  workerNo: varchar('worker_no', { length: 64 }).notNull(),
+  staffName: varchar('staff_name', { length: 255 }).notNull().default(''),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierOrders = pgTable('carrier_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderNo: varchar('order_no', { length: 64 }).notNull(),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  bizType: varchar('biz_type', { length: 255 }).notNull().default(''),
+  planName: varchar('plan_name', { length: 255 }).notNull().default(''),
+  planId: uuid('plan_id'),
+  memberId: uuid('member_id'),
+  customerName: varchar('customer_name', { length: 255 }).notNull().default(''),
+  customerPhone: varchar('customer_phone', { length: 50 }).notNull().default(''),
+  idCard: varchar('id_card', { length: 50 }).notNull().default(''),
+  workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  commission: numeric('commission', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  commissionRuleId: uuid('commission_rule_id'),
+  commissionPaid: boolean('commission_paid').default(false).notNull(),
+  schemeId: uuid('scheme_id'),
+  linkedOrderId: uuid('linked_order_id'), // 关联销售订单（合约机手机仍走销售单出库）
+  accountId: uuid('account_id'), // 收款资金账户（财务模块 fin_accounts 未接入前仅存 id）
+  status: varchar('status', { length: 32 }).default('active').notNull(), // active | refunded
+  refundNote: text('refund_note').notNull().default(''),
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+export const carrierRuleCategories = pgTable('carrier_rule_categories', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+export const carrierSchemes = pgTable('carrier_schemes', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  scope: varchar('scope', { length: 32 }).default('all').notNull(), // all | store | worker
+  storeId: uuid('store_id'),
+  workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
+  note: text('note').notNull().default(''),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierCommissionRules = pgTable('carrier_commission_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  categoryId: uuid('category_id'),
+  categoryName: varchar('category_name', { length: 255 }).notNull().default(''),
+  schemeId: uuid('scheme_id'), // 空 = 通用规则
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  bizType: varchar('biz_type', { length: 255 }).notNull().default(''),
+  planName: varchar('plan_name', { length: 255 }).notNull().default(''),
+  mode: varchar('mode', { length: 32 }).default('percent').notNull(), // percent | fixed
+  rateBp: integer('rate_bp').default(0).notNull(), // 万分比（ratePct × 100）
+  fixedAmount: numeric('fixed_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierTargets = pgTable('carrier_targets', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  month: varchar('month', { length: 16 }).notNull(), // YYYY-MM
+  storeId: uuid('store_id'),
+  workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
+  targetCount: integer('target_count').default(0).notNull(),
+  targetAmount: numeric('target_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  reward: numeric('reward', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+export const carrierRewards = pgTable('carrier_rewards', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  targetId: uuid('target_id').notNull(),
+  month: varchar('month', { length: 16 }).notNull(),
+  storeId: uuid('store_id'),
+  workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
+  achievedCount: integer('achieved_count').default(0).notNull(),
+  achievedAmount: numeric('achieved_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  reward: numeric('reward', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending | paid
+  accountId: uuid('account_id'),
+  createdAt: createdAt(),
+});
+
+export const carrierPlanUsers = pgTable('carrier_plan_users', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  planName: varchar('plan_name', { length: 255 }).notNull().default(''),
+  customerName: varchar('customer_name', { length: 255 }).notNull().default(''),
+  phone: varchar('phone', { length: 50 }).notNull().default(''),
+  idCard: varchar('id_card', { length: 50 }).notNull().default(''),
+  storeId: uuid('store_id'),
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+// __TABLES_REPORTS__
+export const reportConfigs = pgTable('report_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  dimension: varchar('dimension', { length: 32 }).default('store').notNull(), // store|day|week|month|brand|category|staff
+  metrics: text('metrics').notNull().default('sales,qty,gross,avg'), // 逗号分隔：sales,qty,gross,avg
+  createdAt: createdAt(),
+});
+
+export const reportStatItems = pgTable('report_stat_items', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  metric: varchar('metric', { length: 32 }).default('sales').notNull(), // 13 指标之一
+  syncToTask: boolean('sync_to_task').default(false).notNull(),
+  orderSource: varchar('order_source', { length: 32 }).notNull().default(''), // '' 不限 | member | guest | tradein | booking
+  activityType: varchar('activity_type', { length: 32 }).notNull().default(''), // '' 不限 | flash | coupon | none
+  productType: varchar('product_type', { length: 32 }).notNull().default(''), // '' 不限 | serial | normal
+  excludeStaff: boolean('exclude_staff').default(false).notNull(),
+  excludePointsOnly: boolean('exclude_points_only').default(false).notNull(),
+  excludeCoupon: boolean('exclude_coupon').default(false).notNull(),
+  excludeRefund: boolean('exclude_refund').default(false).notNull(),
+  statTag: varchar('stat_tag', { length: 255 }).notNull().default(''),
+  category: varchar('category', { length: 255 }).notNull().default(''),
+  brand: varchar('brand', { length: 255 }).notNull().default(''),
+  productIds: text('product_ids').notNull().default(''), // 逗号分隔的商品 id（uuid 字符串）
+  skuIds: text('sku_ids').notNull().default(''), // 本系统无独立 SKU，sku_id 即商品 id
+  excludeProductIds: text('exclude_product_ids').notNull().default(''),
+  excludeSkuIds: text('exclude_sku_ids').notNull().default(''),
+  taskId: uuid('task_id'), // 运营模块 ops_tasks 的任务 id（运营模块提供写入口后回填，见 ENDPOINTS-reports.md）
+  createdAt: createdAt(),
+});
+
+export const reportGroups = pgTable('report_groups', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  active: boolean('active').default(true).notNull(),
+  statItemIds: text('stat_item_ids').notNull().default(''), // 逗号分隔的统计项 id（uuid 字符串）
+  createdAt: createdAt(),
+});
+// __TABLES_SUBSIDY__
+
+/* ===== 国补模块（v26 同步）=====
+ * 金额一律 numeric(12,2) 元；artifact 里的 *_cents（分）在边界 ÷100 换算。
+ * 下列 fin_* 四张表是财务模块共用表（附录 A），由本批次先行定义以供
+ * 国补/分销/营销使用；财务模块接入时请勿重复定义，以此处为准。 */
+export const finPartners = pgTable('fin_partners', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  kind: varchar('kind', { length: 32 }).default('supplier').notNull(), // supplier | customer
+  contact: varchar('contact', { length: 255 }).default('').notNull(),
+  phone: varchar('phone', { length: 50 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  creditLimit: numeric('credit_limit', { precision: 12, scale: 2 }).default('0').notNull(),
+  creditDays: integer('credit_days').default(0).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const finBills = pgTable('fin_bills', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  partnerId: uuid('partner_id'),
+  partnerName: varchar('partner_name', { length: 255 }).default('').notNull(),
+  kind: varchar('kind', { length: 32 }).notNull(), // payable | receivable
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  settledAmount: numeric('settled_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  dueDate: varchar('due_date', { length: 10 }).default('').notNull(),
+  source: varchar('source', { length: 32 }).default('manual').notNull(), // manual | purchase | order | subsidy | dist
+  sourceId: uuid('source_id'),
+  note: text('note').default('').notNull(),
+  status: varchar('status', { length: 32 }).default('open').notNull(), // open | settled | voided
+  createdAt: createdAt(),
+});
+
+export const finWriteoffs = pgTable('fin_writeoffs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  billId: uuid('bill_id').notNull(),
+  accountId: uuid('account_id'),
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const finDeposits = pgTable('fin_deposits', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  customerName: varchar('customer_name', { length: 255 }).notNull(),
+  phone: varchar('phone', { length: 50 }).default('').notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+  accountId: uuid('account_id'),
+  status: varchar('status', { length: 32 }).default('held').notNull(), // held | applied | refunded
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const subsidyPolicies = pgTable('subsidy_policies', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  subsidyType: varchar('subsidy_type', { length: 64 }).default('').notNull(),
+  mode: varchar('mode', { length: 16 }).default('percent').notNull(), // percent | fixed
+  rateBp: integer('rate_bp').default(0).notNull(), // 万分比，ratePercent × 100
+  fixedAmount: numeric('fixed_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  capAmount: numeric('cap_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 0 = 不限上限
+  categories: varchar('categories', { length: 500 }).default('').notNull(), // 逗号分隔，空 = 全部类别
+  validFrom: varchar('valid_from', { length: 10 }).default('').notNull(),
+  validTo: varchar('valid_to', { length: 10 }).default('').notNull(),
+  perCustomerLimit: integer('per_customer_limit').default(0).notNull(), // 0 = 不限购
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const subsidyOrders = pgTable('subsidy_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderNo: varchar('order_no', { length: 64 }).notNull(),
+  customerName: varchar('customer_name', { length: 255 }).notNull(),
+  idCard: varchar('id_card', { length: 64 }).default('').notNull(),
+  phone: varchar('phone', { length: 50 }).default('').notNull(),
+  productId: uuid('product_id'),
+  productName: varchar('product_name', { length: 255 }).default('').notNull(),
+  imei: varchar('imei', { length: 64 }).default('').notNull(),
+  price: numeric('price', { precision: 12, scale: 2 }).default('0').notNull(),
+  subsidyAmount: numeric('subsidy_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  paidAmount: numeric('paid_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 客户实付 = 原价 − 补贴
+  subsidyType: varchar('subsidy_type', { length: 64 }).default('').notNull(),
+  policyId: uuid('policy_id'),
+  policyName: varchar('policy_name', { length: 255 }).default('').notNull(),
+  linkedOrderId: uuid('linked_order_id'),
+  cashierMethodId: uuid('cashier_method_id'),
+  cashierMethodName: varchar('cashier_method_name', { length: 255 }).default('').notNull(),
+  cashierType: varchar('cashier_type', { length: 64 }).default('').notNull(),
+  settleStatus: varchar('settle_status', { length: 32 }).default('unsettled').notNull(), // unsettled | settling | settled
+  declareStatus: varchar('declare_status', { length: 32 }).default('undeclared').notNull(), // undeclared | declared | passed | failed
+  address: varchar('address', { length: 500 }).default('').notNull(),
+  staffName: varchar('staff_name', { length: 255 }).default('').notNull(),
+  status: varchar('status', { length: 32 }).default('draft').notNull(), // draft | submitted | approved | received | rejected
+  rejectReason: text('reject_reason').default('').notNull(),
+  billId: uuid('bill_id'),
+  accountId: uuid('account_id'),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const subsidyCashierMethods = pgTable('subsidy_cashier_methods', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  cashierType: varchar('cashier_type', { length: 64 }).default('').notNull(),
+  name: varchar('name', { length: 255 }).notNull(),
+  invoiceProfileName: varchar('invoice_profile_name', { length: 255 }).default('').notNull(),
+  barcodeCheck: boolean('barcode_check').default(false).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const subsidyRules = pgTable('subsidy_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  attachCheck: boolean('attach_check').default(true).notNull(),
+  snCheck: boolean('sn_check').default(true).notNull(),
+  noPremium: boolean('no_premium').default(true).notNull(),
+  addressRequired: boolean('address_required').default(true).notNull(),
+  priceDiffRefund: boolean('price_diff_refund').default(true).notNull(),
+  discountRefund: boolean('discount_refund').default(true).notNull(),
+  watermarkCamera: boolean('watermark_camera').default(false).notNull(),
+  anomalyHours: integer('anomaly_hours').default(24).notNull(),
+  attachNote: varchar('attach_note', { length: 500 }).default('附件需要设备SN码+客户姓名+身份证正反面+手机号码').notNull(),
+  createdAt: createdAt(),
+});
+
+export const subsidyProductConfigs = pgTable('subsidy_product_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  region: varchar('region', { length: 255 }).default('').notNull(),
+  validFrom: varchar('valid_from', { length: 10 }).default('').notNull(),
+  validTo: varchar('valid_to', { length: 10 }).default('').notNull(),
+  dimension: varchar('dimension', { length: 16 }).default('category').notNull(), // category | sku
+  targets: text('targets').default('').notNull(), // 分类名或商品 id，逗号分隔
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const subsidyAutoInvoiceConfigs = pgTable('subsidy_auto_invoice_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  templateName: varchar('template_name', { length: 255 }).notNull(),
+  autoMode: varchar('auto_mode', { length: 16 }).default('none').notNull(), // auto | none
+  invoiceType: varchar('invoice_type', { length: 64 }).default('').notNull(),
+  invoiceTemplate: varchar('invoice_template', { length: 500 }).default('').notNull(),
+  cashierMethodId: uuid('cashier_method_id'),
+  cashierMethodName: varchar('cashier_method_name', { length: 255 }).default('').notNull(),
+  productCategory: varchar('product_category', { length: 255 }).default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const subsidyAttachments = pgTable('subsidy_attachments', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  orderId: uuid('order_id').notNull(),
+  kind: varchar('kind', { length: 64 }).default('其他').notNull(), // 发票照片 | 身份证照片 | 旧机回收证明 | 其他
+  blobKey: text('blob_key').notNull(), // 对象存储 key（本次不同步上传入口，只保留记录结构）
+  fileName: varchar('file_name', { length: 255 }).default('').notNull(),
+  reviewStatus: varchar('review_status', { length: 32 }).default('pending').notNull(), // pending | approved | rejected
+  reviewNote: text('review_note').default('').notNull(),
+  createdAt: createdAt(),
+});
+// __TABLES_DISTRIBUTION__
+
+/* ===== 分销模块（v26 同步）===== 金额一律 numeric(12,2) 元。 */
+export const distributors = pgTable('distributors', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  contact: varchar('contact', { length: 255 }).default('').notNull(),
+  phone: varchar('phone', { length: 50 }).default('').notNull(),
+  region: varchar('region', { length: 255 }).default('').notNull(),
+  level: varchar('level', { length: 64 }).default('').notNull(),
+  settleMode: varchar('settle_mode', { length: 16 }).default('cash').notNull(), // cash 现结 | credit 账期
+  creditDays: integer('credit_days').default(0).notNull(),
+  partnerId: uuid('partner_id'), // 对应财务往来单位 fin_partners
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const distOrders = pgTable('dist_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderNo: varchar('order_no', { length: 64 }).notNull(),
+  distributorId: uuid('distributor_id').notNull(),
+  distributorName: varchar('distributor_name', { length: 255 }).default('').notNull(),
+  totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  paidAmount: numeric('paid_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  returnedAmount: numeric('returned_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  settleMode: varchar('settle_mode', { length: 16 }).default('cash').notNull(),
+  dueDate: varchar('due_date', { length: 10 }).default('').notNull(),
+  billId: uuid('bill_id'), // 应收余额 > 0 时对应的 fin_bills 应收单
+  status: varchar('status', { length: 32 }).default('active').notNull(), // active | voided
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const distOrderItems = pgTable('dist_order_items', {
+  id: id(),
+  orderId: uuid('order_id').notNull(),
+  productId: uuid('product_id').notNull(),
+  name: varchar('name', { length: 255 }).notNull(),
+  spec: varchar('spec', { length: 500 }).default('').notNull(),
+  price: numeric('price', { precision: 12, scale: 2 }).notNull(), // 分销价（单价）
+  qty: integer('qty').notNull(),
+  imeis: text('imeis').default('[]').notNull(), // JSON 数组字符串
+});
+
+export const distReturns = pgTable('dist_returns', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderId: uuid('order_id').notNull(),
+  distributorId: uuid('distributor_id').notNull(),
+  productId: uuid('product_id').notNull(),
+  productName: varchar('product_name', { length: 255 }).default('').notNull(),
+  qty: integer('qty').notNull(),
+  imeis: text('imeis').default('[]').notNull(),
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(), // 按原分销价
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const distExchanges = pgTable('dist_exchanges', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderId: uuid('order_id').notNull(),
+  distributorId: uuid('distributor_id').notNull(),
+  outProductId: uuid('out_product_id'),
+  outName: varchar('out_name', { length: 255 }).default('').notNull(),
+  outImei: varchar('out_imei', { length: 64 }).default('').notNull(),
+  inProductId: uuid('in_product_id'),
+  inName: varchar('in_name', { length: 255 }).default('').notNull(),
+  inImei: varchar('in_imei', { length: 64 }).default('').notNull(),
+  diffAmount: numeric('diff_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 新价 − 旧价
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const distPriceProtections = pgTable('dist_price_protections', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  distributorId: uuid('distributor_id').notNull(),
+  distributorName: varchar('distributor_name', { length: 255 }).default('').notNull(),
+  productId: uuid('product_id'),
+  productName: varchar('product_name', { length: 255 }).default('').notNull(),
+  qty: integer('qty').default(0).notNull(),
+  oldPrice: numeric('old_price', { precision: 12, scale: 2 }).default('0').notNull(),
+  newPrice: numeric('new_price', { precision: 12, scale: 2 }).default('0').notNull(),
+  diffAmount: numeric('diff_amount', { precision: 12, scale: 2 }).default('0').notNull(), // (原价 − 现价) × 数量
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending | applied | paid
+  accountId: uuid('account_id'),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const distRebateRules = pgTable('dist_rebate_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  distributorId: uuid('distributor_id'), // null = 全部分销商
+  basis: varchar('basis', { length: 16 }).default('amount').notNull(), // amount 按销售额 | qty 按销量
+  mode: varchar('mode', { length: 16 }).default('percent').notNull(), // percent | fixed
+  rateBp: integer('rate_bp').default(0).notNull(),
+  fixedAmount: numeric('fixed_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  thresholdAmount: numeric('threshold_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  thresholdQty: integer('threshold_qty').default(0).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const distRebates = pgTable('dist_rebates', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  distributorId: uuid('distributor_id').notNull(),
+  distributorName: varchar('distributor_name', { length: 255 }).default('').notNull(),
+  ruleId: uuid('rule_id'),
+  ruleName: varchar('rule_name', { length: 255 }).default('').notNull(),
+  periodFrom: varchar('period_from', { length: 10 }).default('').notNull(),
+  periodTo: varchar('period_to', { length: 10 }).default('').notNull(),
+  salesAmount: numeric('sales_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 统计期销售额（已扣退货）
+  qty: integer('qty').default(0).notNull(),
+  rebateAmount: numeric('rebate_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending | applied | paid
+  accountId: uuid('account_id'),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+// __TABLES_MARKETING__
+
+/* ===== 营销模块（v26 同步）===== 金额一律 numeric(12,2) 元；时间戳 ms 用 bigint。
+ * 表名以规格书附录 A 为准（mkt_* 前缀）。 */
+export const mktCoupons = pgTable('mkt_coupons', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  ruleCode: varchar('rule_code', { length: 64 }).default('').notNull(), // 新建时按创建时间生成 YYMMDDHHmmss
+  kind: varchar('kind', { length: 16 }).default('full').notNull(), // full 满减 | cash 代金 | discount 折扣
+  valueAmount: numeric('value_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 满减/代金面额
+  rateBp: integer('rate_bp').default(0).notNull(), // 折扣券折扣（万分比，如 8500 = 85 折）
+  thresholdAmount: numeric('threshold_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 使用门槛，0 = 无门槛
+  scope: varchar('scope', { length: 16 }).default('all').notNull(), // all | product | category
+  productId: uuid('product_id'),
+  category: varchar('category', { length: 64 }).default('').notNull(),
+  totalQty: integer('total_qty').default(0).notNull(), // 0 = 不限总量
+  perMemberLimit: integer('per_member_limit').default(0).notNull(), // 0 = 不限每人
+  validFrom: varchar('valid_from', { length: 10 }).default('').notNull(),
+  validTo: varchar('valid_to', { length: 10 }).default('').notNull(),
+  claimable: boolean('claimable').default(false).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktMemberCoupons = pgTable('mkt_member_coupons', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  couponId: uuid('coupon_id').notNull(),
+  memberId: uuid('member_id').notNull(),
+  status: varchar('status', { length: 32 }).default('unused').notNull(), // unused | used | disabled（过期按券有效期实时判定）
+  source: varchar('source', { length: 32 }).default('manual').notNull(), // manual | level | claim | gift | newmember | referral | lottery
+  sourceLabel: varchar('source_label', { length: 255 }).default('').notNull(),
+  grantedBy: varchar('granted_by', { length: 255 }).default('').notNull(),
+  usedOrderId: uuid('used_order_id'),
+  grantOrderId: uuid('grant_order_id'), // 买即赠券来源销售单（作废时回收未用赠券用）
+  usedAt: bigint('used_at', { mode: 'number' }),
+  disabledAt: bigint('disabled_at', { mode: 'number' }),
+  disabledBy: varchar('disabled_by', { length: 255 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktFlashSales = pgTable('mkt_flash_sales', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  productId: uuid('product_id').notNull(),
+  flashPrice: numeric('flash_price', { precision: 12, scale: 2 }).notNull(),
+  startAt: bigint('start_at', { mode: 'number' }).notNull(), // 毫秒时间戳
+  endAt: bigint('end_at', { mode: 'number' }).notNull(),
+  totalQty: integer('total_qty').default(0).notNull(), // 0 = 不限量
+  soldQty: integer('sold_qty').default(0).notNull(),
+  perMemberLimit: integer('per_member_limit').default(0).notNull(), // 0 = 不限每人
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktFlashRecords = pgTable('mkt_flash_records', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  flashId: uuid('flash_id').notNull(),
+  orderId: uuid('order_id').notNull(),
+  memberId: uuid('member_id'),
+  qty: integer('qty').default(0).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktGiftRules = pgTable('mkt_gift_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  triggerType: varchar('trigger_type', { length: 16 }).default('amount').notNull(), // product | amount
+  productId: uuid('product_id'),
+  thresholdAmount: numeric('threshold_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  couponId: uuid('coupon_id').notNull(),
+  giftQty: integer('gift_qty').default(1).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktBookings = pgTable('mkt_bookings', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  bookingNo: varchar('booking_no', { length: 64 }).notNull(),
+  memberId: uuid('member_id'),
+  customerName: varchar('customer_name', { length: 255 }).default('').notNull(),
+  phone: varchar('phone', { length: 50 }).default('').notNull(),
+  productId: uuid('product_id').notNull(),
+  productName: varchar('product_name', { length: 255 }).default('').notNull(),
+  qty: integer('qty').default(1).notNull(),
+  unitPrice: numeric('unit_price', { precision: 12, scale: 2 }).default('0').notNull(),
+  depositAmount: numeric('deposit_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  depositId: uuid('deposit_id'), // fin_deposits 台账 id
+  accountId: uuid('account_id'),
+  status: varchar('status', { length: 32 }).default('booked').notNull(), // booked | picked | refunded
+  orderId: uuid('order_id'), // 提货销售单
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktLotteries = pgTable('mkt_lotteries', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  startAt: bigint('start_at', { mode: 'number' }).notNull(),
+  endAt: bigint('end_at', { mode: 'number' }).notNull(),
+  perMemberLimit: integer('per_member_limit').default(0).notNull(), // 0 = 不限参与次数
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktLotteryPrizes = pgTable('mkt_lottery_prizes', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  lotteryId: uuid('lottery_id').notNull(),
+  name: varchar('name', { length: 255 }).notNull(),
+  prizeType: varchar('prize_type', { length: 16 }).default('points').notNull(), // coupon | product | points | none
+  couponId: uuid('coupon_id'),
+  productId: uuid('product_id'),
+  points: integer('points').default(0).notNull(),
+  probabilityBp: integer('probability_bp').default(0).notNull(), // 万分比
+  stockQty: integer('stock_qty').default(0).notNull(), // 0 = 不限库存
+  awardedQty: integer('awarded_qty').default(0).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktLotteryDraws = pgTable('mkt_lottery_draws', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  lotteryId: uuid('lottery_id').notNull(),
+  memberId: uuid('member_id').notNull(),
+  prizeId: uuid('prize_id'),
+  prizeName: varchar('prize_name', { length: 255 }).default('').notNull(),
+  prizeType: varchar('prize_type', { length: 16 }).default('none').notNull(),
+  detail: text('detail').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktNewMemberRules = pgTable('mkt_new_member_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  rewardType: varchar('reward_type', { length: 16 }).default('coupon').notNull(), // coupon | points
+  couponId: uuid('coupon_id'),
+  couponQty: integer('coupon_qty').default(1).notNull(),
+  points: integer('points').default(0).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktReferralRules = pgTable('mkt_referral_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  referrerRewardType: varchar('referrer_reward_type', { length: 16 }).default('points').notNull(), // coupon | points | none
+  referrerCouponId: uuid('referrer_coupon_id'),
+  referrerPoints: integer('referrer_points').default(0).notNull(),
+  newRewardType: varchar('new_reward_type', { length: 16 }).default('points').notNull(), // coupon | points | none
+  newCouponId: uuid('new_coupon_id'),
+  newPoints: integer('new_points').default(0).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const mktReferrals = pgTable('mkt_referrals', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  referrerMemberId: uuid('referrer_member_id').notNull(),
+  newMemberId: uuid('new_member_id').notNull(),
+  referrerRewardLabel: varchar('referrer_reward_label', { length: 500 }).default('').notNull(),
+  newRewardLabel: varchar('new_reward_label', { length: 500 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+/* ===== 运营模块（v26 同步）===== */
+export const opsComplaints = pgTable('ops_complaints', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  memberId: uuid('member_id'),
+  customerName: varchar('customer_name', { length: 40 }).default('').notNull(),
+  customerPhone: varchar('customer_phone', { length: 20 }).default('').notNull(),
+  orderId: uuid('order_id'),
+  orderNo: varchar('order_no', { length: 64 }).default('').notNull(),
+  type: varchar('type', { length: 20 }).default('其他').notNull(),
+  content: text('content').default('').notNull(),
+  handlerName: varchar('handler_name', { length: 40 }).default('').notNull(),
+  result: text('result').default('').notNull(),
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending|processing|resolved
+  classification: varchar('classification', { length: 16 }).default('').notNull(), // '' 未定性|valid 有效|invalid 无效
+  respArea: varchar('resp_area', { length: 16 }).default('store').notNull(), // store 门店|region 大区
+  deductionPoints: numeric('deduction_points', { precision: 12, scale: 2 }).default('0').notNull(), // 扣分值（分），仅有效投诉计入排行
+  createdAt: createdAt(),
+});
+
+export const opsRankConfigs = pgTable('ops_rank_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  defaultDeductionPoints: numeric('default_deduction_points', { precision: 12, scale: 2 }).default('1').notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsReviewTags = pgTable('ops_review_tags', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 20 }).notNull(),
+  sentiment: varchar('sentiment', { length: 16 }).default('positive').notNull(), // positive|negative
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsReviews = pgTable('ops_reviews', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  memberId: uuid('member_id'),
+  customerName: varchar('customer_name', { length: 40 }).default('').notNull(),
+  orderId: uuid('order_id'),
+  orderNo: varchar('order_no', { length: 64 }).default('').notNull(),
+  rating: integer('rating').default(5).notNull(), // 1-5 星
+  content: text('content').default('').notNull(),
+  tags: text('tags').default('[]').notNull(), // 标签名 JSON 数组
+  createdAt: createdAt(),
+});
+
+export const opsCheckItems = pgTable('ops_check_items', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 40 }).notNull(),
+  maxScore: integer('max_score').default(10).notNull(),
+  kind: varchar('kind', { length: 16 }).default('both').notNull(), // both|inspect|self
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsInspections = pgTable('ops_inspections', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  kind: varchar('kind', { length: 16 }).default('inspect').notNull(), // inspect 巡店|self 自检
+  inspectorName: varchar('inspector_name', { length: 40 }).default('').notNull(),
+  items: text('items').default('[]').notNull(), // [{item, score, max, note}] JSON
+  totalScore: integer('total_score').default(0).notNull(),
+  maxScore: integer('max_score').default(0).notNull(),
+  issues: text('issues').default('').notNull(),
+  reviewerName: varchar('reviewer_name', { length: 40 }).default('').notNull(),
+  reviewedAt: bigint('reviewed_at', { mode: 'number' }), // 毫秒时间戳，可空
+  reviewResult: varchar('review_result', { length: 16 }).default('').notNull(), // '' 未复核|pass|fail
+  createdAt: createdAt(),
+});
+
+export const opsRectifications = pgTable('ops_rectifications', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  inspectionId: uuid('inspection_id').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  problem: text('problem').default('').notNull(),
+  assigneeName: varchar('assignee_name', { length: 40 }).default('').notNull(),
+  dueAt: bigint('due_at', { mode: 'number' }), // 整改期限（毫秒时间戳），可空
+  submittedAt: bigint('submitted_at', { mode: 'number' }), // 整改提交时间，可空
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending|doing|review|done
+  acceptorName: varchar('acceptor_name', { length: 40 }).default('').notNull(),
+  acceptedAt: bigint('accepted_at', { mode: 'number' }), // 验收时间，可空
+  acceptResult: varchar('accept_result', { length: 16 }).default('').notNull(), // '' 未验收|pass|fail
+  createdAt: createdAt(),
+});
+
+export const opsIncentivePlans = pgTable('ops_incentive_plans', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 40 }).notNull(),
+  basis: varchar('basis', { length: 16 }).default('sales').notNull(), // sales|qty
+  mode: varchar('mode', { length: 16 }).default('flat').notNull(), // flat|percent|perunit
+  thresholdYuan: numeric('threshold_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 销售额门槛（元）
+  thresholdQty: integer('threshold_qty').default(0).notNull(),
+  rewardYuan: numeric('reward_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 固定额/件奖励（元）
+  rateBp: integer('rate_bp').default(0).notNull(), // 万分比
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsIncentivePayouts = pgTable('ops_incentive_payouts', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  planId: uuid('plan_id').notNull(),
+  planName: varchar('plan_name', { length: 40 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  staffName: varchar('staff_name', { length: 40 }).default('').notNull(),
+  period: varchar('period', { length: 7 }).default('').notNull(), // YYYY-MM
+  metricYuan: numeric('metric_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 生成时销售额快照（元）
+  metricQty: integer('metric_qty').default(0).notNull(),
+  amountYuan: numeric('amount_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsPeakConfigs = pgTable('ops_peak_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  startTime: varchar('start_time', { length: 8 }).default('').notNull(), // HH:MM
+  endTime: varchar('end_time', { length: 8 }).default('').notNull(),
+  thresholdCount: integer('threshold_count').default(0).notNull(),
+  note: text('note').default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsLeaves = pgTable('ops_leaves', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  staffName: varchar('staff_name', { length: 40 }).default('').notNull(),
+  reason: text('reason').default('').notNull(),
+  startAt: bigint('start_at', { mode: 'number' }).notNull(), // 毫秒时间戳
+  endAt: bigint('end_at', { mode: 'number' }), // 空 = 暂离中
+  createdAt: createdAt(),
+});
+
+export const opsCheckins = pgTable('ops_checkins', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  staffName: varchar('staff_name', { length: 40 }).default('').notNull(),
+  place: varchar('place', { length: 100 }).notNull(),
+  purpose: varchar('purpose', { length: 100 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsDisplayItems = pgTable('ops_display_items', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 60 }).notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsDisplayChecks = pgTable('ops_display_checks', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  checkerName: varchar('checker_name', { length: 40 }).default('').notNull(),
+  results: text('results').default('[]').notNull(), // [{item_id, item_name, ok, note}] JSON
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsDonations = pgTable('ops_donations', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'),
+  direction: varchar('direction', { length: 8 }).default('in').notNull(), // in 捐入|out 支出
+  personName: varchar('person_name', { length: 40 }).default('').notNull(),
+  amountYuan: numeric('amount_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  reason: text('reason').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsTasks = pgTable('ops_tasks', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  title: varchar('title', { length: 80 }).notNull(),
+  detail: text('detail').default('').notNull(),
+  assigneeName: varchar('assignee_name', { length: 40 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  dueAt: bigint('due_at', { mode: 'number' }), // 毫秒时间戳，可空
+  status: varchar('status', { length: 16 }).default('todo').notNull(), // todo|doing|done
+  completedAt: bigint('completed_at', { mode: 'number' }), // 完成时刻，可空
+  completeNote: text('complete_note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsPtActivities = pgTable('ops_pt_activities', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  title: varchar('title', { length: 80 }).notNull(),
+  storeId: uuid('store_id'),
+  workDate: varchar('work_date', { length: 10 }).default('').notNull(), // YYYY-MM-DD
+  headcount: integer('headcount').default(0).notNull(),
+  payNote: varchar('pay_note', { length: 100 }).default('').notNull(),
+  status: varchar('status', { length: 16 }).default('recruiting').notNull(), // recruiting|ongoing|done
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsParttimers = pgTable('ops_parttimers', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 40 }).notNull(),
+  phone: varchar('phone', { length: 20 }).default('').notNull(),
+  skills: varchar('skills', { length: 200 }).default('').notNull(),
+  availableTime: varchar('available_time', { length: 200 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsThirdMerchants = pgTable('ops_third_merchants', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 60 }).notNull(),
+  channel: varchar('channel', { length: 40 }).default('').notNull(),
+  contact: varchar('contact', { length: 40 }).default('').notNull(),
+  phone: varchar('phone', { length: 20 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const opsThirdOrders = pgTable('ops_third_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  merchantId: uuid('merchant_id').notNull(),
+  merchantName: varchar('merchant_name', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  externalNo: varchar('external_no', { length: 60 }).default('').notNull(),
+  customerName: varchar('customer_name', { length: 40 }).default('').notNull(),
+  customerPhone: varchar('customer_phone', { length: 20 }).default('').notNull(),
+  productDesc: varchar('product_desc', { length: 200 }).default('').notNull(),
+  amountYuan: numeric('amount_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending|done|cancelled
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+/* ===== 资产模块（v26 同步）===== */
+export const assetProducts = pgTable('asset_products', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  kind: varchar('kind', { length: 16 }).default('fixed').notNull(), // fixed|office
+  name: varchar('name', { length: 60 }).notNull(),
+  category: varchar('category', { length: 30 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  unit: varchar('unit', { length: 10 }).default('台').notNull(),
+  refPriceYuan: numeric('ref_price_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const fixedAssets = pgTable('fixed_assets', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  productId: uuid('product_id'),
+  name: varchar('name', { length: 60 }).notNull(),
+  category: varchar('category', { length: 30 }).default('').notNull(),
+  purchaseDate: varchar('purchase_date', { length: 10 }).default('').notNull(), // YYYY-MM-DD
+  originalYuan: numeric('original_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  lifeYears: integer('life_years').default(5).notNull(),
+  residualBp: integer('residual_bp').default(500).notNull(), // 残值率万分比，默认 5%
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  custodianName: varchar('custodian_name', { length: 40 }).default('').notNull(),
+  status: varchar('status', { length: 16 }).default('in_use').notNull(), // in_use|idle|repair|scrapped|sold
+  accountId: uuid('account_id'),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const assetDepreciations = pgTable('asset_depreciations', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  assetId: uuid('asset_id').notNull(),
+  assetName: varchar('asset_name', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  period: varchar('period', { length: 7 }).default('').notNull(), // YYYY-MM
+  amountYuan: numeric('amount_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  createdAt: createdAt(),
+});
+
+export const assetChanges = pgTable('asset_changes', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  assetId: uuid('asset_id').notNull(),
+  assetName: varchar('asset_name', { length: 60 }).default('').notNull(),
+  type: varchar('type', { length: 16 }).default('status').notNull(), // purchase|transfer|repair|repair_done|scrap|sale|status
+  fromStoreId: uuid('from_store_id'),
+  toStoreId: uuid('to_store_id'),
+  detail: text('detail').default('').notNull(),
+  amountYuan: numeric('amount_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 维修费/报废净值等
+  createdAt: createdAt(),
+});
+
+export const assetSales = pgTable('asset_sales', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  assetId: uuid('asset_id').notNull(),
+  assetName: varchar('asset_name', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  saleDate: varchar('sale_date', { length: 10 }).default('').notNull(), // YYYY-MM-DD
+  priceYuan: numeric('price_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  bookValueYuan: numeric('book_value_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 出售时净值
+  buyer: varchar('buyer', { length: 60 }).default('').notNull(),
+  accountId: uuid('account_id'),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const officeSupplies = pgTable('office_supplies', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  productId: uuid('product_id'),
+  name: varchar('name', { length: 60 }).notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  qty: integer('qty').default(0).notNull(),
+  priceYuan: numeric('price_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 单价
+  createdAt: createdAt(),
+});
+
+export const officeUsages = pgTable('office_usages', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  supplyId: uuid('supply_id').notNull(),
+  supplyName: varchar('supply_name', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  userName: varchar('user_name', { length: 40 }).default('').notNull(),
+  qty: integer('qty').default(0).notNull(),
+  useDate: varchar('use_date', { length: 10 }).default('').notNull(), // YYYY-MM-DD
+  purpose: varchar('purpose', { length: 200 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const officeMovements = pgTable('office_movements', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  supplyId: uuid('supply_id').notNull(),
+  supplyName: varchar('supply_name', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  type: varchar('type', { length: 16 }).default('in').notNull(), // in|usage|stocktake|loss
+  qtyDelta: integer('qty_delta').default(0).notNull(), // 带符号变动量
+  qtyAfter: integer('qty_after').default(0).notNull(), // 变动后库存
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+// __TABLES_AS__
+/* 售后模块（v26 同步）：金额 numeric(12,2) 单位元；id 均为 uuid；accountId 为资金账户 uuid（fin_accounts 表由财务模块移植，暂不设外键）。
+ * 注意：as_quotes 的图片字段（imageKey/imageUrl）本次留空——维修报价图片上传（uploadAsQuoteImage/clearAsQuoteImage）按用户决定不同步。 */
+export const asOrders = pgTable('as_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  orderNo: varchar('order_no', { length: 64 }).notNull(),
+  kind: varchar('kind', { length: 32 }).default('repair').notNull(), // repair|return|exchange
+  customerName: varchar('customer_name', { length: 40 }).default('').notNull(),
+  customerPhone: varchar('customer_phone', { length: 30 }).default('').notNull(),
+  memberId: uuid('member_id'),
+  salesOrderId: uuid('sales_order_id'),
+  salesOrderNo: varchar('sales_order_no', { length: 64 }).default('').notNull(),
+  productId: uuid('product_id'),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  imei: varchar('imei', { length: 40 }).default('').notNull(),
+  faultType: varchar('fault_type', { length: 40 }).default('').notNull(),
+  faultDesc: varchar('fault_desc', { length: 300 }).default('').notNull(),
+  inspectionResult: varchar('inspection_result', { length: 300 }).default('').notNull(),
+  quote: numeric('quote', { precision: 12, scale: 2 }).default('0').notNull(), // 维修报价（元）
+  fee: numeric('fee', { precision: 12, scale: 2 }).default('0').notNull(), // 维修费用（实收，元）
+  partsCost: numeric('parts_cost', { precision: 12, scale: 2 }).default('0').notNull(),
+  accountId: uuid('account_id'),
+  feePosted: boolean('fee_posted').default(false).notNull(),
+  partsPosted: boolean('parts_posted').default(false).notNull(),
+  refund: numeric('refund', { precision: 12, scale: 2 }).default('0').notNull(),
+  ruleId: uuid('rule_id'),
+  ruleName: varchar('rule_name', { length: 60 }).default('').notNull(),
+  exchangeProductId: uuid('exchange_product_id'),
+  exchangeProductName: varchar('exchange_product_name', { length: 80 }).default('').notNull(),
+  exchangeImei: varchar('exchange_imei', { length: 40 }).default('').notNull(),
+  exchangeDiff: numeric('exchange_diff', { precision: 12, scale: 2 }).default('0').notNull(), // 正=客户补差，负=退客户
+  reversed: boolean('reversed').default(false).notNull(), // 退换单完成时已冲减原订单并回库
+  buyout: boolean('buyout').default(false).notNull(), // 厂家买断标记
+  buyoutFactory: varchar('buyout_factory', { length: 60 }).default('').notNull(),
+  buyoutAmount: numeric('buyout_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  warranty: varchar('warranty', { length: 10 }).default('').notNull(),
+  transferPending: boolean('transfer_pending').default(false).notNull(),
+  locationLabel: varchar('location_label', { length: 80 }).default('').notNull(),
+  convertedTo: varchar('converted_to', { length: 32 }).default('').notNull(), // ''|sales|recycle
+  convertedId: uuid('converted_id'),
+  status: varchar('status', { length: 32 }).default('pending_check').notNull(), // pending_check|pending_quote|pending_repair|repairing|pending_pickup|done|cancelled
+  note: varchar('note', { length: 200 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const asFactoryOrders = pgTable('as_factory_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  asOrderId: uuid('as_order_id'),
+  asOrderNo: varchar('as_order_no', { length: 64 }).default('').notNull(),
+  factoryName: varchar('factory_name', { length: 60 }).default('').notNull(),
+  factoryNo: varchar('factory_no', { length: 60 }).default('').notNull(),
+  channel: varchar('channel', { length: 40 }).default('').notNull(),
+  warranty: varchar('warranty', { length: 10 }).default('').notNull(),
+  sentDate: varchar('sent_date', { length: 10 }).default('').notNull(),
+  expressNo: varchar('express_no', { length: 60 }).default('').notNull(),
+  reason: varchar('reason', { length: 300 }).default('').notNull(),
+  status: varchar('status', { length: 32 }).default('sent').notNull(), // sent|repairing|returned
+  returnDate: varchar('return_date', { length: 10 }).default('').notNull(),
+  partName: varchar('part_name', { length: 60 }).default('').notNull(),
+  partSpec: varchar('part_spec', { length: 60 }).default('').notNull(),
+  barcode: varchar('barcode', { length: 60 }).default('').notNull(),
+  productId: uuid('product_id'),
+  partCost: numeric('part_cost', { precision: 12, scale: 2 }).default('0').notNull(),
+  partFee: numeric('part_fee', { precision: 12, scale: 2 }).default('0').notNull(),
+  qty: integer('qty').default(1).notNull(),
+  receiverName: varchar('receiver_name', { length: 40 }).default('').notNull(),
+  repairerName: varchar('repairer_name', { length: 40 }).default('').notNull(),
+  buyoutStatus: varchar('buyout_status', { length: 32 }).default('pending').notNull(), // pending|bought
+  buyoutAmount: numeric('buyout_amount', { precision: 12, scale: 2 }).default('0').notNull(),
+  buyoutAt: timestamp('buyout_at', { withTimezone: true }),
+  buyoutPosted: boolean('buyout_posted').default(false).notNull(),
+  note: varchar('note', { length: 200 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const asQuotes = pgTable('as_quotes', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id'), // 适用门店，null=全部门店通用
+  model: varchar('model', { length: 60 }).default('').notNull(),
+  faultType: varchar('fault_type', { length: 40 }).default('').notNull(),
+  productId: uuid('product_id'),
+  partName: varchar('part_name', { length: 60 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  category: varchar('category', { length: 40 }).default('').notNull(),
+  quote: numeric('quote', { precision: 12, scale: 2 }).default('0').notNull(),
+  parts: numeric('parts', { precision: 12, scale: 2 }).default('0').notNull(),
+  labor: numeric('labor', { precision: 12, scale: 2 }).default('0').notNull(),
+  imageKey: varchar('image_key', { length: 255 }).default('').notNull(), // 本次不同步上传，留空
+  imageUrl: varchar('image_url', { length: 500 }).default('').notNull(), // 本次不同步上传，留空
+  note: varchar('note', { length: 200 }).default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const asTransfers = pgTable('as_transfers', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  asOrderId: uuid('as_order_id').notNull(),
+  asOrderNo: varchar('as_order_no', { length: 64 }).default('').notNull(),
+  fromStoreId: uuid('from_store_id'),
+  toStoreId: uuid('to_store_id'),
+  toLabel: varchar('to_label', { length: 80 }).default('').notNull(),
+  status: varchar('status', { length: 32 }).default('received').notNull(), // pending|received|cancelled
+  warranty: varchar('warranty', { length: 10 }).default('').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  productSpec: varchar('product_spec', { length: 60 }).default('').notNull(),
+  productType: varchar('product_type', { length: 40 }).default('').notNull(),
+  serial: varchar('serial', { length: 40 }).default('').notNull(),
+  submittedBy: varchar('submitted_by', { length: 64 }).default('').notNull(),
+  receivedAt: timestamp('received_at', { withTimezone: true }),
+  note: varchar('note', { length: 200 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const asOldParts = pgTable('as_old_parts', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull(),
+  asOrderId: uuid('as_order_id'),
+  asOrderNo: varchar('as_order_no', { length: 64 }).default('').notNull(),
+  name: varchar('name', { length: 60 }).notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  productId: uuid('product_id'),
+  serial: varchar('serial', { length: 60 }).default('').notNull(),
+  cost: numeric('cost', { precision: 12, scale: 2 }).default('0').notNull(),
+  warranty: varchar('warranty', { length: 10 }).default('').notNull(),
+  collector: varchar('collector', { length: 40 }).default('').notNull(),
+  qty: integer('qty').default(1).notNull(),
+  status: varchar('status', { length: 32 }).default('in_stock').notNull(), // in_stock|sold|scrapped|used
+  note: varchar('note', { length: 200 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const asOldPartSales = pgTable('as_old_part_sales', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  partId: uuid('part_id').notNull(),
+  partName: varchar('part_name', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  qty: integer('qty').default(1).notNull(),
+  price: numeric('price', { precision: 12, scale: 2 }).default('0').notNull(),
+  buyer: varchar('buyer', { length: 40 }).default('').notNull(),
+  channel: varchar('channel', { length: 40 }).default('').notNull(),
+  operatorName: varchar('operator_name', { length: 64 }).default('').notNull(),
+  accountId: uuid('account_id'),
+  saleDate: varchar('sale_date', { length: 10 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const asDiscountRules = pgTable('as_discount_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 60 }).default('').notNull(),
+  category: varchar('category', { length: 40 }).default('').notNull(),
+  daysLimit: integer('days_limit').default(0).notNull(),
+  rateBp: integer('rate_bp').default(0).notNull(), // 折价率万分比（ratePercent×100）
+  note: varchar('note', { length: 200 }).default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const asPriceRules = pgTable('as_price_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 60 }).default('').notNull(),
+  days: integer('days').default(0).notNull(),
+  category: varchar('category', { length: 40 }).default('').notNull(),
+  note: varchar('note', { length: 200 }).default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const asPricePayouts = pgTable('as_price_payouts', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  ruleId: uuid('rule_id').notNull(),
+  ruleName: varchar('rule_name', { length: 60 }).default('').notNull(),
+  storeId: uuid('store_id').notNull(),
+  salesOrderId: uuid('sales_order_id').notNull(),
+  salesOrderNo: varchar('sales_order_no', { length: 64 }).default('').notNull(),
+  orderItemId: uuid('order_item_id').notNull(),
+  customerName: varchar('customer_name', { length: 40 }).default('').notNull(),
+  customerPhone: varchar('customer_phone', { length: 30 }).default('').notNull(),
+  productId: uuid('product_id').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  buyPrice: numeric('buy_price', { precision: 12, scale: 2 }).default('0').notNull(),
+  currentPrice: numeric('current_price', { precision: 12, scale: 2 }).default('0').notNull(),
+  payout: numeric('payout', { precision: 12, scale: 2 }).default('0').notNull(), // 补差（元）
+  accountId: uuid('account_id'),
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending|paid|cancelled
+  createdAt: createdAt(),
+});
+/* ===== 采购优化模块（v26 同步）===== */
+export const purPolicies = pgTable('pur_policies', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  policyNo: varchar('policy_no', { length: 32 }).default('').notNull(),
+  name: varchar('name', { length: 80 }).notNull(),
+  supplier: varchar('supplier', { length: 60 }).default('').notNull(),
+  statSupplier: varchar('stat_supplier', { length: 60 }).default('').notNull(),
+  policyType: varchar('policy_type', { length: 8 }).default('ST').notNull(), // ST|SO
+  kind: varchar('kind', { length: 16 }).default('rebate').notNull(), // rebate 返利|price 价保
+  mode: varchar('mode', { length: 16 }).default('fixed').notNull(), // fixed 固定|target 达量
+  storeId: uuid('store_id'), // null = 全商户
+  effectiveFrom: varchar('effective_from', { length: 10 }).default('').notNull(),
+  effectiveTo: varchar('effective_to', { length: 10 }).default('').notNull(),
+  scopeType: varchar('scope_type', { length: 16 }).default('product').notNull(), // product|category
+  scopeValue: text('scope_value').default('').notNull(), // 商品 id 逗号分隔 / 分类名逗号分隔（空=全部）
+  productType: varchar('product_type', { length: 30 }).default('').notNull(),
+  status: varchar('status', { length: 16 }).default('active').notNull(), // active|done|voided
+  submitter: varchar('submitter', { length: 40 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const purCashbacks = pgTable('pur_cashbacks', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  docNo: varchar('doc_no', { length: 32 }).default('').notNull(),
+  policyId: uuid('policy_id'),
+  title: varchar('title', { length: 80 }).default('').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  bizType: varchar('biz_type', { length: 16 }).default('rebate').notNull(), // rebate|price
+  supplier: varchar('supplier', { length: 60 }).default('').notNull(),
+  productType: varchar('product_type', { length: 30 }).default('').notNull(),
+  productId: uuid('product_id'),
+  skuId: varchar('sku_id', { length: 64 }).default('').notNull(), // 本系统无独立 SKU，sku 即商品 id 文本快照
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  brand: varchar('brand', { length: 40 }).default('').notNull(),
+  serialNo: text('serial_no').default('').notNull(), // 序列号，逗号分隔
+  unitAdjYuan: numeric('unit_adj_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 单台调减金额（元）
+  qty: integer('qty').default(1).notNull(),
+  totalAdjYuan: numeric('total_adj_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 总调减 = 单台 × 数量
+  hangYuan: numeric('hang_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 预挂金额（元）
+  status: varchar('status', { length: 16 }).default('draft').notNull(), // draft|pending|approved|processed
+  billId: uuid('bill_id'), // 办理时生成的财务应收单（财务模块 fin_bills 未接入前恒为 null）
+  flowNote: text('flow_note').default('').notNull(),
+  submitter: varchar('submitter', { length: 40 }).default('').notNull(),
+  submittedAt: bigint('submitted_at', { mode: 'number' }).default(0).notNull(),
+  auditedAt: bigint('audited_at', { mode: 'number' }).default(0).notNull(),
+  processedAt: bigint('processed_at', { mode: 'number' }).default(0).notNull(),
+  createdAt: createdAt(),
+});
+
+export const purHangItems = pgTable('pur_hang_items', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  cashbackId: uuid('cashback_id').notNull(),
+  docNo: varchar('doc_no', { length: 32 }).default('').notNull(),
+  title: varchar('title', { length: 80 }).default('').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  bizType: varchar('biz_type', { length: 16 }).default('rebate').notNull(),
+  supplier: varchar('supplier', { length: 60 }).default('').notNull(),
+  productType: varchar('product_type', { length: 30 }).default('').notNull(),
+  productId: uuid('product_id'),
+  skuId: varchar('sku_id', { length: 64 }).default('').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  brand: varchar('brand', { length: 40 }).default('').notNull(),
+  serialId: uuid('serial_id'), // 命中的在库串号行
+  imei: varchar('imei', { length: 64 }).default('').notNull(),
+  qty: integer('qty').default(1).notNull(),
+  hangYuan: numeric('hang_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  confirmedYuan: numeric('confirmed_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 累计已确认
+  closeDiffYuan: numeric('close_diff_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 完结差额
+  status: varchar('status', { length: 16 }).default('open').notNull(), // open|done
+  submitter: varchar('submitter', { length: 40 }).default('').notNull(),
+  processedAt: bigint('processed_at', { mode: 'number' }).default(0).notNull(),
+  createdAt: createdAt(),
+});
+
+export const purHangConfirms = pgTable('pur_hang_confirms', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  confirmNo: varchar('confirm_no', { length: 32 }).default('').notNull(),
+  hangItemId: uuid('hang_item_id').notNull(),
+  cashbackId: uuid('cashback_id').notNull(),
+  docNo: varchar('doc_no', { length: 32 }).default('').notNull(),
+  title: varchar('title', { length: 80 }).default('').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  bizType: varchar('biz_type', { length: 16 }).default('rebate').notNull(),
+  supplier: varchar('supplier', { length: 60 }).default('').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  skuId: varchar('sku_id', { length: 64 }).default('').notNull(),
+  qty: integer('qty').default(1).notNull(),
+  imei: varchar('imei', { length: 64 }).default('').notNull(),
+  hangYuan: numeric('hang_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  confirmYuan: numeric('confirm_yuan', { precision: 12, scale: 2 }).default('0').notNull(), // 本次确认金额
+  processedAt: bigint('processed_at', { mode: 'number' }).default(0).notNull(),
+  operator: varchar('operator', { length: 40 }).default('').notNull(),
+  flowId: uuid('flow_id'), // 确认生成的财务流水（财务模块未接入前恒为 null）
+  createdAt: createdAt(),
+});
+
+export const purStoreRequests = pgTable('pur_store_requests', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  productId: uuid('product_id').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  skuId: varchar('sku_id', { length: 64 }).default('').notNull(),
+  statTag: varchar('stat_tag', { length: 40 }).default('').notNull(),
+  stockSnapshot: integer('stock_snapshot').default(0).notNull(), // 提交时现有库存
+  lockedQty: integer('locked_qty').default(0).notNull(), // 订单锁定量：本系统恒为 0
+  requestQty: integer('request_qty').default(1).notNull(),
+  approvedQty: integer('approved_qty'), // null = 未审核
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending|approved|rejected
+  submitter: varchar('submitter', { length: 40 }).default('').notNull(),
+  auditor: varchar('auditor', { length: 40 }).default('').notNull(),
+  auditedAt: bigint('audited_at', { mode: 'number' }).default(0).notNull(),
+  reason: text('reason').default('').notNull(),
+  auditNote: text('audit_note').default('').notNull(),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const purPrepareItems = pgTable('pur_prepare_items', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  requestId: uuid('request_id').notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id), // 要货门店
+  productId: uuid('product_id').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  skuId: varchar('sku_id', { length: 64 }).default('').notNull(),
+  productType: varchar('product_type', { length: 30 }).default('').notNull(),
+  orderType: varchar('order_type', { length: 16 }).default('门店要货').notNull(),
+  statTag: varchar('stat_tag', { length: 40 }).default('').notNull(),
+  demandQty: integer('demand_qty').default(0).notNull(),
+  processedQty: integer('processed_qty').default(0).notNull(),
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending|done
+  submitter: varchar('submitter', { length: 40 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  reason: text('reason').default('').notNull(),
+  auditNote: text('audit_note').default('').notNull(),
+  createdAt: createdAt(),
+});
+/* ===== 库存优化模块（v26 同步）===== */
+export const invPriorityRules = pgTable('inv_priority_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  title: varchar('title', { length: 60 }).notNull(),
+  category: varchar('category', { length: 30 }).default('').notNull(),
+  brand: varchar('brand', { length: 30 }).default('').notNull(),
+  productId: uuid('product_id'), // null = 不限商品
+  skuId: varchar('sku_id', { length: 20 }).default('').notNull(),
+  imei: varchar('imei', { length: 30 }).default('').notNull(), // 指定单台串号
+  storeId: uuid('store_id'), // null = 全部门店
+  supplier: varchar('supplier', { length: 60 }).default('').notNull(),
+  costRatioBp: integer('cost_ratio_bp'), // 成本比例万分比，null = 不限
+  ageOp: varchar('age_op', { length: 8 }).default('').notNull(), // '' 不限|gt 大于|lt 小于
+  ageDays: integer('age_days').default(0).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+// 优出标记落点：部署版 serials 表为 Phase 1 表（不改），标记记在此表；list-serials 据此返回 priority
+export const invPriorityMarks = pgTable(
+  'inv_priority_marks',
+  {
+    id: id(),
+    tenantId: tenantId().references(() => tenants.id),
+    ruleId: uuid('rule_id').notNull(),
+    serialId: uuid('serial_id').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [unique('inv_priority_marks_rule_serial_unique').on(t.ruleId, t.serialId)],
+);
+
+export const safetyStockConfigs = pgTable('safety_stock_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  productId: uuid('product_id').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  skuId: varchar('sku_id', { length: 64 }).default('').notNull(),
+  safetyQty: integer('safety_qty').default(0).notNull(),
+  note: varchar('note', { length: 120 }).default('').notNull(),
+  updatedAt: bigint('updated_at', { mode: 'number' }).default(0).notNull(),
+  createdAt: createdAt(),
+});
+
+export const safetyStockHistory = pgTable('safety_stock_history', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  configId: uuid('config_id'),
+  storeId: uuid('store_id').notNull(),
+  productId: uuid('product_id').notNull(),
+  productName: varchar('product_name', { length: 80 }).default('').notNull(),
+  spec: varchar('spec', { length: 60 }).default('').notNull(),
+  action: varchar('action', { length: 16 }).default('create').notNull(), // create|update|delete|import
+  safetyQty: integer('safety_qty').default(0).notNull(),
+  note: text('note').default('').notNull(),
+  operator: varchar('operator', { length: 40 }).default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const logisticsOrders = pgTable('logistics_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  no: varchar('no', { length: 32 }).default('').notNull(), // 物流单号 WL+日期+随机
+  kind: varchar('kind', { length: 16 }).default('custom').notNull(), // custom|transfer
+  bizNo: varchar('biz_no', { length: 60 }).default('').notNull(), // 业务单号（调拨单号/订单号）
+  fromStoreId: uuid('from_store_id'),
+  toStoreId: uuid('to_store_id'),
+  fromStoreName: varchar('from_store_name', { length: 60 }).default('').notNull(),
+  toStoreName: varchar('to_store_name', { length: 60 }).default('').notNull(),
+  sender: varchar('sender', { length: 30 }).default('').notNull(),
+  receiver: varchar('receiver', { length: 30 }).default('').notNull(),
+  receiverPhone: varchar('receiver_phone', { length: 20 }).default('').notNull(),
+  receiverAddress: varchar('receiver_address', { length: 120 }).default('').notNull(),
+  method: varchar('method', { length: 30 }).default('').notNull(),
+  trackingNo: varchar('tracking_no', { length: 40 }).default('').notNull(),
+  feeYuan: numeric('fee_yuan', { precision: 12, scale: 2 }).default('0').notNull(),
+  settleStatus: varchar('settle_status', { length: 16 }).default('unsettled').notNull(), // unsettled|settled
+  expressStatus: varchar('express_status', { length: 30 }).default('').notNull(),
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending|shipped|signed|cancelled
+  submitter: varchar('submitter', { length: 40 }).default('').notNull(),
+  flowId: uuid('flow_id'), // 结算生成的财务流水（财务模块未接入前恒为 null）
+  shippedAt: bigint('shipped_at', { mode: 'number' }).default(0).notNull(),
+  signedAt: bigint('signed_at', { mode: 'number' }).default(0).notNull(),
+  settledAt: bigint('settled_at', { mode: 'number' }).default(0).notNull(),
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+/* ===== 会员优化模块（v26 同步）===== */
+export const memberPointsFlows = pgTable('member_points_flows', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  memberId: uuid('member_id').notNull(),
+  delta: integer('delta').notNull(), // 积分变动（可正可负）
+  balanceAfter: integer('balance_after').notNull(), // 变动后余额
+  source: varchar('source', { length: 32 }).default('').notNull(), // 如 任务奖励
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
+
+export const memberTaskDefs = pgTable('member_task_defs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  code: varchar('code', { length: 32 }).notNull(), // profile|address|firstbuy|browse|quiz|flash
+  name: varchar('name', { length: 60 }).notNull(),
+  category: varchar('category', { length: 16 }).default('basic').notNull(), // basic|daily|advanced
+  conditionText: text('condition_text').default('').notNull(),
+  rewardPoints: integer('reward_points').default(0).notNull(),
+  active: boolean('active').default(true).notNull(),
+  sortOrder: integer('sort_order').default(0).notNull(),
+  createdAt: createdAt(),
+});
+
+export const memberTaskRecords = pgTable('member_task_records', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  memberId: uuid('member_id').notNull(),
+  taskDefId: uuid('task_def_id').notNull(),
+  taskName: varchar('task_name', { length: 60 }).default('').notNull(),
+  category: varchar('category', { length: 16 }).default('').notNull(),
+  rewardPoints: integer('reward_points').default(0).notNull(),
+  dayKey: varchar('day_key', { length: 10 }).default('').notNull(), // 完成当日（查看者本地日期）
+  createdAt: createdAt(),
+});
+
+export const rvConfigs = pgTable('rv_configs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  kind: varchar('kind', { length: 16 }).default('source').notNull(), // source|script|tag_type|tag
+  name: varchar('name', { length: 60 }).notNull(),
+  note: text('note').default('').notNull(), // tag 的 note 存所属标签类型名
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const rvScheduleRules = pgTable('rv_schedule_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 60 }).notNull(),
+  cycleText: varchar('cycle_text', { length: 60 }).default('').notNull(),
+  sourceName: varchar('source_name', { length: 60 }).default('').notNull(),
+  scriptName: varchar('script_name', { length: 60 }).default('').notNull(),
+  note: text('note').default('').notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const rvTasks = pgTable('rv_tasks', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 80 }).notNull(),
+  type: varchar('type', { length: 16 }).default('intent').notNull(), // intent|scheduled
+  sourceName: varchar('source_name', { length: 60 }).default('').notNull(),
+  scriptName: varchar('script_name', { length: 60 }).default('').notNull(),
+  validFrom: varchar('valid_from', { length: 10 }).default('').notNull(),
+  validTo: varchar('valid_to', { length: 10 }).default('').notNull(),
+  status: varchar('status', { length: 16 }).default('active').notNull(), // active|deleted 软删除
+  createdAt: createdAt(),
+});
+
+export const rvDetails = pgTable('rv_details', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  taskId: uuid('task_id').notNull(),
+  memberId: uuid('member_id'),
+  memberName: varchar('member_name', { length: 40 }).default('').notNull(),
+  phone: varchar('phone', { length: 20 }).default('').notNull(),
+  storeId: uuid('store_id'),
+  storeName: varchar('store_name', { length: 60 }).default('').notNull(),
+  visitor: varchar('visitor', { length: 30 }).default('').notNull(),
+  visitedAt: bigint('visited_at', { mode: 'number' }).default(0).notNull(), // 0 = 尚未回访
+  result: text('result').default('').notNull(),
+  converted: boolean('converted').default(false).notNull(),
+  intentLevel: varchar('intent_level', { length: 30 }).default('').notNull(),
+  tags: varchar('tags', { length: 200 }).default('').notNull(),
+  visitCount: integer('visit_count').default(0).notNull(),
+  createdAt: createdAt(),
+});
+
+export const memberCerts = pgTable('member_certs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  memberId: uuid('member_id').notNull(),
+  kind: varchar('kind', { length: 16 }).default('student').notNull(), // student|corporate
+  schoolName: varchar('school_name', { length: 80 }).default('').notNull(),
+  certNo: varchar('cert_no', { length: 40 }).default('').notNull(),
+  enrollDate: varchar('enroll_date', { length: 10 }).default('').notNull(),
+  gradDate: varchar('grad_date', { length: 10 }).default('').notNull(),
+  education: varchar('education', { length: 20 }).default('').notNull(),
+  companyName: varchar('company_name', { length: 80 }).default('').notNull(),
+  employeeNo: varchar('employee_no', { length: 40 }).default('').notNull(),
+  certDate: varchar('cert_date', { length: 10 }).default('').notNull(),
+  expireDate: varchar('expire_date', { length: 10 }).default('').notNull(),
+  photoKey: varchar('photo_key', { length: 255 }).default('').notNull(), // 本次不同步上传，恒为空
+  photoUrl: varchar('photo_url', { length: 500 }).default('').notNull(), // 本次不同步上传，恒为空
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending|approved|rejected
+  rejectReason: text('reject_reason').default('').notNull(),
+  reviewer: varchar('reviewer', { length: 40 }).default('').notNull(),
+  reviewedAt: bigint('reviewed_at', { mode: 'number' }).default(0).notNull(),
   createdAt: createdAt(),
 });

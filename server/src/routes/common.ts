@@ -1,0 +1,298 @@
+/**
+ * common.ts — 新模块路由的共享帮手（v26 同步）。
+ * 各模块路由文件（server/src/routes/<module>.ts）统一从这里取 wrap / tenant / 日期与金额工具，
+ * 资金流水统一走 postFlow（实现由财务模块在 __POSTFLOW_IMPL__ 处提供）。
+ * 约定：接口金额一律用“元”（number，保留 2 位小数），数据库用 numeric(12,2)；只有 orders.trade_in_cents 例外（整数分，与 artifact 一致）。
+ */
+import { and, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import express, { Request, Response } from 'express';
+import { err, num, requireTenant, round2 } from '../auth';
+import { db } from '../db';
+
+export { and, desc, eq, gte, lte, sql };
+export { db, err, num, round2 };
+export { express };
+export type { Request, Response };
+
+export const wrap =
+  (fn: (req: Request, res: Response) => Promise<any>) => (req: Request, res: Response) =>
+    fn(req, res).catch((e: any) => {
+      console.error(e);
+      if (res.headersSent) return;
+      if (e?.status) return err(res, e.status, e.message || '请求失败');
+      const msg = e?.code === '23505' ? '数据重复，请检查后重试' : e?.message || '服务器错误';
+      return err(res, 500, msg);
+    });
+
+/** 当前租户 id（未登录/未选商户时已向前端返回 403，返回 null）。 */
+export const tenant = (req: Request, res: Response): string | null => requireTenant(req, res);
+
+/** 在事务内抛业务错误：wrap 会按 status 返回中文原因。 */
+export function fail(message: string, status = 400): never {
+  throw Object.assign(new Error(message), { status });
+}
+
+/** 查询参数里的毫秒时间戳 → Date；0 / 缺失返回 undefined。 */
+export function msToDate(v: unknown): Date | undefined {
+  const n = Number(v);
+  if (v === undefined || v === null || v === '' || !Number.isFinite(n) || n <= 0) return undefined;
+  return new Date(n);
+}
+
+/** 通用时间范围：fromMs / toMs（毫秒时间戳），兼容 from / to。 */
+export function parseRange(req: Request): { from?: Date; to?: Date } {
+  return { from: msToDate(req.query.fromMs ?? req.query.from), to: msToDate(req.query.toMs ?? req.query.to) };
+}
+
+export function todayRange() {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return { start, end };
+}
+
+export function monthRange() {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth(), 1);
+  const end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  return { start, end };
+}
+
+/** 本地本月 1 号 0 点的毫秒时间戳（平台汇总接口用）。 */
+export function monthStartMs(): number {
+  const n = new Date();
+  return new Date(n.getFullYear(), n.getMonth(), 1).getTime();
+}
+
+/** 本地今日 0 点的毫秒时间戳（平台汇总接口用）。 */
+export function dayStartMs(): number {
+  const n = new Date();
+  return new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+}
+
+/* ---------------- 资金流水 postFlow ----------------
+ * 契约（各模块统一调用，财务模块在 __POSTFLOW_IMPL__ 处实现）：
+ * - amount 为元（正数），direction 决定收支方向；
+ * - accountId 不传时，用商户默认资金账户（没有则自动建一个“现金账户”）；
+ * - 同时自动生成一张凭证（借/贷科目按 debitSubject / creditSubject，没有则按类别默认科目）；
+ * - 在调用方事务内执行（传 tx），与业务写操作同进同退。
+ */
+export interface FlowInput {
+  tenantId: string;
+  storeId?: string | null;
+  accountId?: string | null; // undefined=未传，用默认资金账户；null=明确不指定账户（往来调整/结算等纯记账流水）
+  category: string; // 如 '收银收款' | '采购付款' | '会员充值' | '运营商佣金支出' ……
+  direction: 'in' | 'out';
+  amount: number; // 元，正数
+  sourceType?: string | null; // 如 'order' | 'purchase' | 'receipt' ……
+  sourceId?: string | null;
+  refLabel?: string | null; // 关联单据号等展示用标签
+  remark?: string | null;
+  debitSubject?: string | null; // 借方科目代码
+  creditSubject?: string | null; // 贷方科目代码
+  anomaly?: boolean; // 标记支付异常
+  settled?: boolean; // false=待结算（到账结算用）；默认 true
+}
+
+/* ---------------- 科目映射（规格书附录 C，与 artifact postFlow 逐行核对） ---------------- */
+
+/** 资金账户类型 → 资金科目。 */
+const ACCOUNT_SUBJECT: Record<string, { code: string; name: string }> = {
+  现金: { code: '1001', name: '库存现金' },
+  银行卡: { code: '1002', name: '银行存款' },
+  微信: { code: '1012', name: '其他货币资金' },
+  支付宝: { code: '1012', name: '其他货币资金' },
+  会员余额: { code: '2241', name: '其他应付款' },
+  其他: { code: '1012', name: '其他货币资金' },
+};
+
+/** 按流水类别给出对方科目（借贷的另一边）；未列出的类别默认 6602 管理费用。 */
+function counterSubjectFor(category: string): { code: string; name: string } {
+  switch (category) {
+    case '销售收款': return { code: '6001', name: '主营业务收入' };
+    case '手动收款': return { code: '6301', name: '营业外收入' };
+    case '其他收入': return { code: '6301', name: '营业外收入' };
+    case '会员充值': return { code: '2241', name: '其他应付款' };
+    case '会员余额消费': return { code: '6001', name: '主营业务收入' };
+    case '订金': return { code: '2203', name: '预收账款' };
+    case '订金退回': return { code: '2203', name: '预收账款' };
+    case '核销收款': return { code: '1122', name: '应收账款' };
+    case '核销付款': return { code: '2202', name: '应付账款' };
+    case '采购付款': return { code: '2202', name: '应付账款' };
+    case '回收付款': return { code: '1405', name: '库存商品' };
+    case '回收退款': return { code: '1405', name: '库存商品' };
+    case '回收转售收款': return { code: '6001', name: '主营业务收入' };
+    case '回收退货退款': return { code: '1405', name: '库存商品' };
+    case '回收增值支出': return { code: '1405', name: '库存商品' };
+    case '运营商业务收款': return { code: '6001', name: '主营业务收入' };
+    case '运营商业务退款': return { code: '6001', name: '主营业务收入' };
+    case '运营商佣金支出': return { code: '6602', name: '管理费用' };
+    case '运营商佣金冲回': return { code: '6602', name: '管理费用' };
+    case '运营商达量奖励': return { code: '6602', name: '管理费用' };
+    case '国补到账': return { code: '1122', name: '应收账款' };
+    case '分销收款': return { code: '6001', name: '主营业务收入' };
+    case '分销退款': return { code: '6001', name: '主营业务收入' };
+    case '分销价保支出': return { code: '6602', name: '管理费用' };
+    case '分销返利支出': return { code: '6602', name: '管理费用' };
+    case '采购返利确认': return { code: '1122', name: '应收账款' };
+    case '采购价保确认': return { code: '1122', name: '应收账款' };
+    case '销售激励支出': return { code: '6602', name: '管理费用' };
+    case '资产购入': return { code: '1601', name: '固定资产' };
+    case '固定资产折旧': return { code: '6602', name: '管理费用' };
+    case '资产维修支出': return { code: '6602', name: '管理费用' };
+    case '资产报废损失': return { code: '6711', name: '营业外支出' };
+    case '资产售出收入': return { code: '6301', name: '营业外收入' };
+    case '办公用品购入': return { code: '6602', name: '管理费用' };
+    case '乐捐收入': return { code: '6301', name: '营业外收入' };
+    case '乐捐支出': return { code: '6711', name: '营业外支出' };
+    case '维修收款': return { code: '6001', name: '主营业务收入' };
+    case '厂家买断结算': return { code: '1122', name: '应收账款' };
+    case '维修配件支出': return { code: '6602', name: '管理费用' };
+    case '旧件转售收入': return { code: '6301', name: '营业外收入' };
+    case '价格保护支出': return { code: '6602', name: '管理费用' };
+    case '结算手续费': return { code: '6603', name: '财务费用' };
+    case '物流费用': return { code: '6602', name: '管理费用' };
+    case '往来调整': return { code: '1122', name: '应收账款' };
+    case '往来结算': return { code: '1122', name: '应收账款' };
+    case '费用支出': return { code: '6602', name: '管理费用' };
+    case '手动付款': return { code: '6602', name: '管理费用' };
+    case '其他支出': return { code: '6711', name: '营业外支出' };
+    case '退款': return { code: '6001', name: '主营业务收入' };
+    default: return { code: '6602', name: '管理费用' };
+  }
+}
+
+/** 通用科目（商户首次使用时自动带入；artifact 默认 14 条 + 附录 C 出现的 1601/6603）。 */
+export const DEFAULT_SUBJECTS: { code: string; name: string; kind: string }[] = [
+  { code: '1001', name: '库存现金', kind: '资产' },
+  { code: '1002', name: '银行存款', kind: '资产' },
+  { code: '1012', name: '其他货币资金', kind: '资产' },
+  { code: '1122', name: '应收账款', kind: '资产' },
+  { code: '1405', name: '库存商品', kind: '资产' },
+  { code: '1601', name: '固定资产', kind: '资产' },
+  { code: '2202', name: '应付账款', kind: '负债' },
+  { code: '2203', name: '预收账款', kind: '负债' },
+  { code: '2241', name: '其他应付款', kind: '负债' },
+  { code: '6001', name: '主营业务收入', kind: '收入' },
+  { code: '6301', name: '营业外收入', kind: '收入' },
+  { code: '6401', name: '主营业务成本', kind: '成本' },
+  { code: '6601', name: '销售费用', kind: '费用' },
+  { code: '6602', name: '管理费用', kind: '费用' },
+  { code: '6603', name: '财务费用', kind: '费用' },
+  { code: '6711', name: '营业外支出', kind: '费用' },
+];
+
+/** 商户首次使用财务时自动带入一套通用科目（科目表为空时才插）。 */
+export async function ensureDefaultSubjects(tx: any, tenantId: string): Promise<void> {
+  const { finSubjects } = await import('../db/schema');
+  const rows = await tx.select().from(finSubjects).where(eq(finSubjects.tenantId, tenantId)).limit(1);
+  if (rows.length > 0) return;
+  for (const d of DEFAULT_SUBJECTS) {
+    await tx.insert(finSubjects).values({ tenantId, code: d.code, name: d.name, parentCode: '', kind: d.kind });
+  }
+}
+
+/** 按科目代码查商户科目名（凭证用）；查不到时用映射默认名，仍查不到用代码本身。 */
+async function subjectName(tx: any, tenantId: string, code: string, fallback: string): Promise<string> {
+  const { finSubjects } = await import('../db/schema');
+  const rows = await tx
+    .select()
+    .from(finSubjects)
+    .where(and(eq(finSubjects.tenantId, tenantId), eq(finSubjects.code, code)))
+    .limit(1);
+  if (rows[0]) return rows[0].name;
+  return fallback || code;
+}
+
+/** 写一笔资金流水并自动生成一张凭证，返回流水 id。金额必须为正数（元）。 */
+export async function postFlow(
+  tx: any,
+  input: FlowInput,
+): Promise<{ flowId: string }> {
+  const { finAccounts, finFlows, vouchers } = await import('../db/schema');
+  const amount = round2(num(input.amount));
+  if (!(amount > 0)) fail('记账金额必须大于 0');
+  await ensureDefaultSubjects(tx, input.tenantId);
+  // 解析资金账户：undefined → 默认账户；null → 明确不指定（纯记账流水）；有值 → 校验归属
+  let accountId: string | null = null;
+  let acctKind = '现金';
+  if (input.accountId === undefined) {
+    const def = await ensureDefaultAccount(tx, input.tenantId);
+    accountId = def.id;
+    const acc = await tx.select().from(finAccounts).where(eq(finAccounts.id, accountId)).limit(1);
+    if (acc[0]) acctKind = acc[0].kind;
+  } else if (input.accountId) {
+    accountId = input.accountId;
+    const acc = await tx
+      .select()
+      .from(finAccounts)
+      .where(and(eq(finAccounts.id, accountId), eq(finAccounts.tenantId, input.tenantId)))
+      .limit(1);
+    if (!acc[0]) fail('资金账户不存在或不属于当前商户');
+    acctKind = acc[0].kind;
+  }
+  const settled = input.settled !== false;
+  const [flow] = await tx
+    .insert(finFlows)
+    .values({
+      tenantId: input.tenantId,
+      storeId: input.storeId ?? null,
+      accountId,
+      direction: input.direction,
+      amount: amount.toFixed(2),
+      category: input.category,
+      refType: input.sourceType ?? '',
+      refId: input.sourceId ?? null,
+      refLabel: input.refLabel ?? '',
+      note: input.remark ?? '',
+      settled,
+      settledAmount: settled ? amount.toFixed(2) : '0',
+      settleState: '',
+      anomaly: input.anomaly === true,
+      anomalyNote: '',
+    })
+    .returning();
+  if (!flow) fail('资金流水写入失败，请重试');
+  // 凭证：资金 in → 借资金科目、贷对方科目；out 反之。
+  // debitSubject/creditSubject 显式传入时直接用（借=debitSubject，贷=creditSubject）；否则按类别默认科目。
+  const acctSub = ACCOUNT_SUBJECT[acctKind] ?? ACCOUNT_SUBJECT['现金']!;
+  const counter = counterSubjectFor(input.category);
+  const isIn = input.direction === 'in';
+  const debitCode = input.debitSubject || (isIn ? acctSub.code : counter.code);
+  const creditCode = input.creditSubject || (isIn ? counter.code : acctSub.code);
+  const debitName = await subjectName(tx, input.tenantId, debitCode, debitCode === acctSub.code ? acctSub.name : counter.name);
+  const creditName = await subjectName(tx, input.tenantId, creditCode, creditCode === acctSub.code ? acctSub.name : counter.name);
+  const summary = `${input.category}${input.refLabel ? ` · ${input.refLabel}` : ''}${input.remark ? ` · ${input.remark}` : ''}`;
+  await tx.insert(vouchers).values({
+    tenantId: input.tenantId,
+    flowId: flow.id,
+    voucherNo: `PZ-${flow.id}`,
+    subjectCode: debitCode,
+    subjectName: debitName,
+    counterCode: creditCode,
+    counterName: creditName,
+    summary,
+    debit: amount.toFixed(2),
+    credit: amount.toFixed(2),
+  });
+  return { flowId: flow.id };
+}
+
+/** 返回商户默认资金账户（没有则自动建一个“现金账户”并设为默认）。 */
+export async function ensureDefaultAccount(tx: any, tenantId: string): Promise<{ id: string }> {
+  const { finAccounts } = await import('../db/schema');
+  const rows = await tx
+    .select()
+    .from(finAccounts)
+    .where(and(eq(finAccounts.tenantId, tenantId), eq(finAccounts.active, true)))
+    .orderBy(finAccounts.id);
+  // 优先同名/现金类账户，否则取最早的启用账户
+  const hit = rows.find((a: any) => a.name === '现金账户') ?? rows.find((a: any) => a.kind === '现金') ?? rows[0];
+  if (hit) return { id: hit.id };
+  const [created] = await tx
+    .insert(finAccounts)
+    .values({ tenantId, name: '现金账户', kind: '现金', opening: '0', active: true })
+    .returning();
+  if (!created) fail('默认资金账户创建失败，请重试');
+  return { id: created.id };
+}

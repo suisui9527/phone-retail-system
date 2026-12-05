@@ -1,15 +1,37 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import api, {
+  apiRaw,
   asArray,
   fmtMoney,
   MEMBER_TIERS,
   PAY_METHODS,
   type Member,
   type Product,
+  type Staff,
   type StockRow,
   type Store,
 } from '../api';
 import { Empty, Modal } from '../components/ui';
+
+type R = Record<string, unknown>;
+function rs(r: R, ...keys: string[]): string {
+  for (const k of keys) {
+    const v = r[k];
+    if (typeof v === 'string' && v) return v;
+    if (typeof v === 'number') return String(v);
+  }
+  return '';
+}
+function rn(r: R, ...keys: string[]): number {
+  for (const k of keys) {
+    const v = r[k];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return 0;
+}
+function todayLocal(): string {
+  return new Date().toLocaleDateString('en-CA');
+}
 
 interface CartLine {
   key: string;
@@ -61,8 +83,23 @@ export default function PosPage(props: {
   const [pointsUsed, setPointsUsed] = useState('');
   const [payMethod, setPayMethod] = useState<string>('微信');
 
+  // 当班店员（checkout 带 staffId，订单写 staffName/staffCode 快照）
+  const [staffList, setStaffList] = useState<Staff[]>([]);
+  const [staffId, setStaffId] = useState('');
+  // 会员持券核销 / 订金预订提货（营销 checkout 集成点）
+  const [memberCoupons, setMemberCoupons] = useState<R[]>([]);
+  const [memberCouponId, setMemberCouponId] = useState('');
+  const [bookings, setBookings] = useState<R[]>([]);
+  const [bookingId, setBookingId] = useState('');
+
   const [checkingOut, setCheckingOut] = useState(false);
-  const [success, setSuccess] = useState<{ orderNo: string; pointsEarned: number; total: number } | null>(null);
+  const [success, setSuccess] = useState<{
+    orderNo: string;
+    pointsEarned: number;
+    total: number;
+    cashDue?: number;
+    giftCoupons?: string[];
+  } | null>(null);
 
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -100,6 +137,33 @@ export default function PosPage(props: {
   useEffect(() => {
     void loadStock(activeStoreId);
   }, [activeStoreId, loadStock]);
+  useEffect(() => {
+    api
+      .staff()
+      .then((s) => setStaffList(asArray<Staff>(s)))
+      .catch(() => setStaffList([]));
+  }, []);
+  // 挂上会员后，拉取该会员可用的券与待提货订金预订
+  useEffect(() => {
+    if (!member) {
+      setMemberCoupons([]);
+      setMemberCouponId('');
+      setBookings([]);
+      setBookingId('');
+      return;
+    }
+    const today = todayLocal();
+    void apiRaw
+      .get<R>(`/api/marketing/list-member-coupons?memberId=${encodeURIComponent(member.id)}&status=unused&today=${today}&limit=100`)
+      .then((r) => setMemberCoupons(asArray<R>(r)))
+      .catch(() => setMemberCoupons([]));
+    void apiRaw
+      .get<R>(`/api/marketing/list-bookings?memberId=${encodeURIComponent(member.id)}&status=booked&limit=100`)
+      .then((r) => setBookings(asArray<R>(r)))
+      .catch(() => setBookings([]));
+  }, [member]);
+
+  const storeStaff = staffList.filter((s) => !activeStoreId || !s.storeId || s.storeId === activeStoreId);
 
   const onSearchChange = (v: string) => {
     setSearch(v);
@@ -256,12 +320,25 @@ export default function PosPage(props: {
         ...(discountNum > 0 ? { discount: discountNum } : {}),
         ...(pointsNum > 0 ? { pointsUsed: pointsNum } : {}),
         payMethod,
+        ...(staffId ? { staffId } : {}),
+        ...(memberCouponId ? { memberCouponId, today: todayLocal() } : {}),
+        ...(bookingId ? { bookingId, today: todayLocal() } : {}),
       });
-      setSuccess({ orderNo: res.orderNo, pointsEarned: res.pointsEarned ?? 0, total: res.total ?? total });
+      setSuccess({
+        orderNo: res.orderNo,
+        pointsEarned: res.pointsEarned ?? 0,
+        total: res.total ?? total,
+        ...(typeof res.cashDue === 'number' ? { cashDue: res.cashDue } : {}),
+        ...(Array.isArray(res.giftCoupons) && res.giftCoupons.length > 0
+          ? { giftCoupons: res.giftCoupons.map((g) => (typeof g === 'string' ? g : g.name || '')) }
+          : {}),
+      });
       setCart([]);
       setDiscount('');
       setPointsUsed('');
       setPayMethod('微信');
+      setMemberCouponId('');
+      setBookingId('');
       void loadStock(activeStoreId);
     } catch (e) {
       toast(e instanceof Error ? e.message : '结算失败');
@@ -275,6 +352,10 @@ export default function PosPage(props: {
     setMember(null);
     setMemberPhone('');
     setMemberMsg('');
+    setMemberCoupons([]);
+    setMemberCouponId('');
+    setBookings([]);
+    setBookingId('');
   };
 
   return (
@@ -483,6 +564,68 @@ export default function PosPage(props: {
             {pointsNum > 0 && <p className="small muted">本次抵现 {fmtMoney(pointsOff)}（使用 {pointsNum} 积分）</p>}
 
             <div className="field">
+              <label htmlFor="pos-staff">当班店员</label>
+              <select
+                id="pos-staff"
+                className="select"
+                value={staffId}
+                onChange={(e) => setStaffId(e.target.value)}
+              >
+                <option value="">不指定</option>
+                {storeStaff.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                    {s.employeeNo ? `（${s.employeeNo}）` : ''}
+                  </option>
+                ))}
+              </select>
+              <span className="small muted">结算后订单会记录该店员（姓名 / 工号快照）。</span>
+            </div>
+
+            {member && memberCoupons.length > 0 && (
+              <div className="field">
+                <label htmlFor="pos-coupon">使用会员优惠券</label>
+                <select
+                  id="pos-coupon"
+                  className="select"
+                  value={memberCouponId}
+                  onChange={(e) => setMemberCouponId(e.target.value)}
+                >
+                  <option value="">不使用</option>
+                  {memberCoupons.map((c) => (
+                    <option key={rs(c, 'id')} value={rs(c, 'id')}>
+                      {rs(c, 'couponName', 'coupon_name', 'name')}
+                      {rn(c, 'valueYuan', 'value_cents', 'faceYuan', 'face_cents') > 0
+                        ? ` · 面额 ${fmtMoney(rn(c, 'valueYuan', 'value_cents', 'faceYuan', 'face_cents'))}`
+                        : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {member && bookings.length > 0 && (
+              <div className="field">
+                <label htmlFor="pos-booking">订金预订提货抵扣</label>
+                <select
+                  id="pos-booking"
+                  className="select"
+                  value={bookingId}
+                  onChange={(e) => setBookingId(e.target.value)}
+                >
+                  <option value="">不抵扣</option>
+                  {bookings.map((b) => (
+                    <option key={rs(b, 'id')} value={rs(b, 'id')}>
+                      {rs(b, 'bookingNo', 'booking_no')} · {rs(b, 'productName', 'product_name')}
+                      {rn(b, 'depositYuan', 'deposit_cents', 'depositAmount') > 0
+                        ? ` · 订金 ${fmtMoney(rn(b, 'depositYuan', 'deposit_cents', 'depositAmount'))}`
+                        : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="field">
               <label>支付方式</label>
               <div className="pay-methods">
                 {PAY_METHODS.map((m) => (
@@ -548,6 +691,19 @@ export default function PosPage(props: {
               本次积分 +{success.pointsEarned}（消费 1 元积 1 分）
               <br />
               实收 {fmtMoney(success.total)}
+              {typeof success.cashDue === 'number' && success.cashDue !== success.total && (
+                <>
+                  <br />
+                  其中现金应收 {fmtMoney(success.cashDue)}
+                  （已抵扣订金 {fmtMoney(success.total - success.cashDue)}）
+                </>
+              )}
+              {success.giftCoupons && success.giftCoupons.length > 0 && (
+                <>
+                  <br />
+                  <span className="red bold">本次赠券：{success.giftCoupons.join('、')}</span>
+                </>
+              )}
             </p>
             <button className="btn btn-red btn-block" type="button" onClick={continueBilling}>
               继续开单

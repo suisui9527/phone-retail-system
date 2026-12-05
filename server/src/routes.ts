@@ -19,19 +19,54 @@ import {
 import { db, pool } from './db';
 import {
   accounts,
+  finAccounts,
+  finDeposits,
+  finFlows,
   members,
+  mktBookings,
+  mktFlashRecords,
+  mktFlashSales,
+  mktMemberCoupons,
   orderItems,
   orders,
   products,
   purchaseItems,
   purchases,
+  recycleCancelFeedbacks,
+  recycleOrders,
+  recycleStock,
   serials,
   staff,
   stock,
   stockMovements,
   stores,
   tenants,
+  tradeIns,
 } from './db/schema';
+import { fail, postFlow } from './routes/common';
+import {
+  applyBookingPickup,
+  applyGiftRulesForOrder,
+  applyNewMemberRewards,
+  calcCouponDiscountYuan,
+  getActiveFlashForProducts,
+  markMemberCouponUsed,
+  marketingRouter,
+  recordFlashSale,
+  validateMemberCouponForCheckout,
+} from './routes/marketing';
+import { aftersalesRouter } from './routes/aftersales';
+import { assetsRouter } from './routes/assets';
+import { carrierRouter } from './routes/carrier';
+import { distributionRouter } from './routes/distribution';
+import { financeRouter } from './routes/finance';
+import { inventoryExtRouter } from './routes/inventory-ext';
+import { memberExtRouter } from './routes/member-ext';
+import { opsRouter } from './routes/ops';
+import { purchaseRouter } from './routes/purchase';
+import { recycleRouter } from './routes/recycle';
+import { reportsRouter } from './routes/reports';
+import { subsidyRouter } from './routes/subsidy';
 
 const router = express.Router();
 const wrap = (fn: (req: Request, res: Response) => Promise<any>) => (req: Request, res: Response) =>
@@ -62,6 +97,49 @@ function orderNo(): string {
   const d = new Date();
   const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
   return `XS${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
+}
+
+/** 服务端本地日期 YYYY-MM-DD（券有效期校验用）。 */
+function localDateStr(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** 券适用金额基数：全场=整单小计；指定商品/品类=对应行金额（与 marketing.ts 的 calcCouponDiscountYuan 同口径）。 */
+function couponBase(coupon: any, lines: { productId: string; category: string; qty: number; priceYuan: number }[]): number {
+  let base = 0;
+  if (coupon.scope === 'product') {
+    base = lines.filter((i) => i.productId === coupon.productId).reduce((a, i) => a + i.priceYuan * i.qty, 0);
+  } else if (coupon.scope === 'category') {
+    base = lines.filter((i) => i.category === coupon.category).reduce((a, i) => a + i.priceYuan * i.qty, 0);
+  } else {
+    base = lines.reduce((a, i) => a + i.priceYuan * i.qty, 0);
+  }
+  return round2(base);
+}
+
+/** 按支付方式找同类型资金账户（附录 C：按支付方式找同类型资金账户）；找不到时返回 undefined，走默认账户。 */
+async function accountIdForPayMethod(tx: any, tid: string, payMethod?: string): Promise<string | undefined> {
+  const kindMap: Record<string, string> = {
+    cash: '现金',
+    现金: '现金',
+    wechat: '微信',
+    微信: '微信',
+    alipay: '支付宝',
+    支付宝: '支付宝',
+    bank: '银行卡',
+    银行卡: '银行卡',
+    card: '银行卡',
+    刷卡: '银行卡',
+  };
+  const kind = kindMap[String(payMethod || '').trim()];
+  if (!kind) return undefined;
+  const rows = await tx
+    .select()
+    .from(finAccounts)
+    .where(and(eq(finAccounts.tenantId, tid), eq(finAccounts.kind, kind), eq(finAccounts.active, true)))
+    .limit(1);
+  return rows.length ? rows[0].id : undefined;
 }
 
 /* ---------------- 认证 ---------------- */
@@ -343,7 +421,7 @@ router.post(
     if (!tid) return;
     const { name, address, phone } = req.body || {};
     if (!name) return err(res, 400, '请填写门店名称');
-    const [s] = await db.insert(stores).values({ tenantId: tid, name, address: address || null, phone: phone || null, active: true }).returning();
+    const [s] = await db.insert(stores).values({ tenantId: tid, name, address: address || null, phone: phone || null, region: (req.body || {}).region || null, district: (req.body || {}).district || null, active: true }).returning();
     return res.status(201).json(s);
   }),
 );
@@ -355,10 +433,10 @@ router.patch(
     if (!tid) return;
     const rows = await db.select().from(stores).where(and(eq(stores.id, req.params.id), eq(stores.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该门店');
-    const { name, address, phone, active } = req.body || {};
+    const { name, address, phone, active, region, district } = req.body || {};
     const [s] = await db
       .update(stores)
-      .set({ ...(name !== undefined ? { name } : {}), ...(address !== undefined ? { address } : {}), ...(phone !== undefined ? { phone } : {}), ...(active !== undefined ? { active: !!active } : {}) })
+      .set({ ...(name !== undefined ? { name } : {}), ...(address !== undefined ? { address } : {}), ...(phone !== undefined ? { phone } : {}), ...(active !== undefined ? { active: !!active } : {}), ...(region !== undefined ? { region: region || null } : {}), ...(district !== undefined ? { district: district || null } : {}) })
       .where(eq(stores.id, req.params.id))
       .returning();
     return res.json(s);
@@ -383,13 +461,13 @@ router.post(
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
-    const { name, role, phone, storeId } = req.body || {};
+    const { name, role, phone, storeId, employeeNo, recogCode } = req.body || {};
     if (!name) return err(res, 400, '请填写员工姓名');
     if (role && role !== 'admin' && role !== 'clerk') return err(res, 400, '员工角色不正确');
     if (storeId && !(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     const [s] = await db
       .insert(staff)
-      .values({ tenantId: tid, storeId: storeId || null, name, role: role || 'clerk', phone: phone || null, active: true })
+      .values({ tenantId: tid, storeId: storeId || null, name, role: role || 'clerk', phone: phone || null, employeeNo: employeeNo || null, recogCode: recogCode || null, active: true })
       .returning();
     return res.status(201).json(s);
   }),
@@ -402,7 +480,7 @@ router.patch(
     if (!tid) return;
     const rows = await db.select().from(staff).where(and(eq(staff.id, req.params.id), eq(staff.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该员工');
-    const { name, role, phone, storeId, active } = req.body || {};
+    const { name, role, phone, storeId, active, employeeNo, recogCode } = req.body || {};
     if (storeId && !(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     const [s] = await db
       .update(staff)
@@ -412,6 +490,8 @@ router.patch(
         ...(phone !== undefined ? { phone } : {}),
         ...(storeId !== undefined ? { storeId: storeId || null } : {}),
         ...(active !== undefined ? { active: !!active } : {}),
+        ...(employeeNo !== undefined ? { employeeNo: employeeNo || null } : {}),
+        ...(recogCode !== undefined ? { recogCode: recogCode || null } : {}),
       })
       .where(eq(staff.id, req.params.id))
       .returning();
@@ -749,23 +829,42 @@ router.post(
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
-    const { storeId, items, memberPhone, discount, pointsUsed, payMethod } = req.body || {};
+    const { storeId, items, memberPhone, discount, pointsUsed, payMethod, memberCouponId, bookingId, today, staffId } = req.body || {};
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     if (!Array.isArray(items) || !items.length) return err(res, 400, '订单明细不能为空');
     const disc = round2(num(discount));
     const ptsUsed = Number(pointsUsed) || 0;
     if (!Number.isInteger(ptsUsed) || ptsUsed < 0) return err(res, 400, '积分使用数量不正确');
-    // 校验商品 / 库存 / 串号
-    let subtotal = 0;
-    const lineSerials: string[][] = [];
+    // 会员先查：抢购每人限购与优惠券核销都需要会员
+    let member: any = null;
+    if (memberPhone) {
+      const m = await db.select().from(members).where(and(eq(members.tenantId, tid), eq(members.phone, memberPhone))).limit(1);
+      if (m.length) member = m[0];
+    }
+    if (memberCouponId && !member) return err(res, 400, '使用优惠券需先选择会员');
+    // 收银当班店员快照（收银店员选择；不传则留空）
+    let staffName: string | null = null;
+    let staffCode: string | null = null;
+    if (staffId) {
+      const sRows = await db.select().from(staff).where(and(eq(staff.id, String(staffId)), eq(staff.tenantId, tid))).limit(1);
+      if (!sRows.length) return err(res, 400, '店员不存在');
+      staffName = sRows[0].name;
+      staffCode = sRows[0].employeeNo || null;
+    }
+    // 1. 抢购价结算（算小计之前）：同商品多行分摊剩余额度
+    const productIds = [...new Set(items.map((it: any) => String(it.productId)))];
+    const flashes = await getActiveFlashForProducts(db, tid, productIds, Date.now(), member ? member.id : null);
+    const flashRemain = new Map<string, { flashId: string; flashPriceYuan: number; remain: number }>();
+    for (const f of flashes) flashRemain.set(f.productId, { flashId: f.flashId, flashPriceYuan: f.flashPriceYuan, remain: f.remainingQty });
+    // 校验商品 / 库存 / 串号，并按抢购价拆分行（抢购行与原价行分开记）
+    const effLines: { productId: string; category: string; qty: number; priceYuan: number; serials: string[] }[] = [];
+    const flashUsed: { flashId: string; qty: number }[] = [];
     for (const it of items) {
       if (!it.productId || !Number.isInteger(it.qty) || it.qty <= 0 || num(it.price) < 0) return err(res, 400, '订单明细不正确');
       const pr = await db.select().from(products).where(and(eq(products.id, it.productId), eq(products.tenantId, tid))).limit(1);
       if (!pr.length) return err(res, 403, '商品不属于当前商户');
-      subtotal = round2(subtotal + it.qty * num(it.price));
       const ss: string[] = Array.isArray(it.serials) ? it.serials : it.serial ? [it.serial] : [];
-      lineSerials.push(ss);
       if (pr[0].serialManaged) {
         if (ss.length !== it.qty) return err(res, 400, `串号商品 ${pr[0].name} 每台必须指定在库串号`);
         for (const s of ss) {
@@ -780,22 +879,57 @@ router.post(
         const st = await db.select().from(stock).where(and(eq(stock.storeId, storeId), eq(stock.productId, it.productId))).limit(1);
         if (!st.length || st[0].qty < it.qty) return err(res, 400, `商品 ${pr[0].name} 库存不足`);
       }
+      const fl = flashRemain.get(String(it.productId));
+      const nFlash = fl ? Math.min(fl.remain, it.qty) : 0;
+      if (fl && nFlash > 0) fl.remain -= nFlash;
+      if (nFlash > 0 && fl) {
+        effLines.push({ productId: it.productId, category: pr[0].category || '', qty: nFlash, priceYuan: fl.flashPriceYuan, serials: ss.slice(0, nFlash) });
+        flashUsed.push({ flashId: fl.flashId, qty: nFlash });
+      }
+      if (it.qty - nFlash > 0) {
+        effLines.push({ productId: it.productId, category: pr[0].category || '', qty: it.qty - nFlash, priceYuan: round2(num(it.price)), serials: ss.slice(nFlash) });
+      }
     }
+    let subtotal = 0;
+    for (const l of effLines) subtotal = round2(subtotal + l.qty * l.priceYuan);
     if (disc < 0 || disc > subtotal) return err(res, 400, '优惠金额不正确');
-    const pointsDiscount = round2(ptsUsed / 100);
-    const total = round2(subtotal - disc - pointsDiscount);
-    if (total < 0) return err(res, 400, '应付金额不能为负');
-    let member: any = null;
-    if (memberPhone) {
-      const m = await db.select().from(members).where(and(eq(members.tenantId, tid), eq(members.phone, memberPhone))).limit(1);
-      if (m.length) member = m[0];
+    // 2. 优惠券核销（小计之后、积分抵现之前）
+    let couponDiscount = 0;
+    if (memberCouponId) {
+      const todayStr = typeof today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(today) ? today : localDateStr();
+      const { coupon } = await validateMemberCouponForCheckout(db, tid, String(memberCouponId), member.id, todayStr);
+      const base = couponBase(coupon, effLines);
+      if (base <= 0) return err(res, 400, '购物车里没有这张券适用的商品');
+      if (num(coupon.thresholdAmount) > 0 && base < num(coupon.thresholdAmount))
+        return err(res, 400, `这张券需满 ${num(coupon.thresholdAmount)} 元才能用（当前适用金额 ${base} 元）`);
+      couponDiscount = calcCouponDiscountYuan(coupon, effLines);
+      if (couponDiscount <= 0) return err(res, 400, '这张优惠券算不出抵扣金额');
     }
+    const totalDiscount = round2(disc + couponDiscount);
+    if (totalDiscount > subtotal) return err(res, 400, '优惠金额不正确');
+    const pointsDiscount = round2(ptsUsed / 100);
+    const total = round2(subtotal - totalDiscount - pointsDiscount);
+    if (total < 0) return err(res, 400, '应付金额不能为负');
     if (ptsUsed > 0) {
       if (!member) return err(res, 400, '使用积分需先选择会员');
       if (ptsUsed > member.points) return err(res, 400, '会员积分不足');
-      if (pointsDiscount > subtotal - disc) return err(res, 400, '积分抵现不得超过应付金额');
+      if (pointsDiscount > subtotal - totalDiscount) return err(res, 400, '积分抵现不得超过应付金额');
     }
-    if (member && isBalancePay(payMethod) && num(member.balance) < total) return err(res, 400, '会员余额不足');
+    // 3. 订金提货抵扣（应付之后、收款之前）
+    let depositApplied = 0;
+    if (bookingId) {
+      const bRows = await db.select().from(mktBookings).where(and(eq(mktBookings.id, String(bookingId)), eq(mktBookings.tenantId, tid))).limit(1);
+      if (!bRows.length) return err(res, 400, '订金预订单不存在');
+      const bk = bRows[0];
+      if (bk.status !== 'booked') return err(res, 400, '这张预订单已经提货或退款了');
+      if (bk.storeId !== storeId) return err(res, 400, '预订单门店与本单门店不一致');
+      if (bk.memberId && !member) return err(res, 400, '本单预订单登记了会员，请先选择会员');
+      if (bk.memberId && member && bk.memberId !== member.id) return err(res, 400, '预订单会员与本单会员不一致');
+      depositApplied = round2(num(bk.depositAmount));
+      if (depositApplied > total) return err(res, 400, `订金 ${depositApplied} 元大于本单应付 ${total} 元，请先调整订单内容再提货`);
+    }
+    const cashDue = round2(total - depositApplied);
+    if (member && isBalancePay(payMethod) && num(member.balance) < cashDue) return err(res, 400, '会员余额不足');
     if (!member && isBalancePay(payMethod)) return err(res, 400, '余额支付需先选择会员');
     const pointsEarned = Math.floor(total);
     const result = await db.transaction(async (tx) => {
@@ -813,7 +947,11 @@ router.post(
           orderNo: no,
           memberId: member ? member.id : null,
           subtotal: String(subtotal),
-          discount: String(disc),
+          discount: String(totalDiscount),
+          couponAmount: String(couponDiscount),
+          depositAmount: String(depositApplied),
+          staffName,
+          staffCode,
           pointsUsed: ptsUsed,
           pointsEarned,
           total: String(total),
@@ -822,11 +960,12 @@ router.post(
           createdBy: req.user!.accountId,
         })
         .returning();
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        const ss = lineSerials[i];
-        await tx.insert(orderItems).values({ orderId: o.id, productId: it.productId, qty: it.qty, price: String(round2(num(it.price))), serial: ss.length ? ss.join(',') : null });
+      for (const l of effLines) {
+        await tx.insert(orderItems).values({ orderId: o.id, productId: l.productId, qty: l.qty, price: String(round2(l.priceYuan)), serial: l.serials.length ? l.serials.join(',') : null });
+      }
+      for (const it of items) {
         await adjustStock(tx, tid, storeId, it.productId, -it.qty);
+        const ss: string[] = Array.isArray(it.serials) ? it.serials : it.serial ? [it.serial] : [];
         for (const s of ss) {
           await tx.update(serials).set({ status: 'sold', orderId: o.id }).where(and(eq(serials.tenantId, tid), eq(serials.serial, s)));
           await tx.insert(stockMovements).values({ tenantId: tid, storeId, productId: it.productId, type: 'sale', qtyChange: -1, serial: s, refId: o.id, remark: null });
@@ -840,17 +979,41 @@ router.post(
           .update(members)
           .set({
             points: Math.max(0, member.points - ptsUsed + pointsEarned),
-            balance: isBalancePay(payMethod) ? String(round2(num(member.balance) - total)) : member.balance,
+            balance: isBalancePay(payMethod) ? String(round2(num(member.balance) - cashDue)) : member.balance,
             totalSpent: String(round2(num(member.totalSpent) + total)),
           })
           .where(eq(members.id, member.id));
       }
-      return { orderNo: no, pointsEarned, total };
+      if (memberCouponId) await markMemberCouponUsed(tx, String(memberCouponId), o.id);
+      if (bookingId) {
+        const applied = await applyBookingPickup(tx, tid, String(bookingId), o.id);
+        if (round2(applied) !== depositApplied) throw Object.assign(new Error('订金抵扣金额不一致，请重试'), { status: 400 });
+      }
+      for (const f of flashUsed) await recordFlashSale(tx, tid, f.flashId, o.id, member ? member.id : null, f.qty);
+      // 4. 买即赠券自动发券（结算成功后，仅会员单）
+      let giftCoupons: string[] = [];
+      if (member) giftCoupons = await applyGiftRulesForOrder(tx, tid, o.id, member.id, subtotal, effLines.map((l) => ({ productId: l.productId })));
+      // 记账：实收记销售收款，会员余额支付记会员余额消费（订金已在预订时入账，不重复记）
+      if (cashDue > 0) {
+        const isBal = isBalancePay(payMethod);
+        await postFlow(tx, {
+          tenantId: tid,
+          storeId,
+          accountId: isBal ? null : await accountIdForPayMethod(tx, tid, payMethod),
+          direction: 'in',
+          amount: cashDue,
+          category: isBal ? '会员余额消费' : '销售收款',
+          sourceType: 'order',
+          sourceId: o.id,
+          refLabel: no,
+          remark: `${payMethod || 'cash'}收款${depositApplied > 0 ? ` · 订金抵扣 ${depositApplied}` : ''}${couponDiscount > 0 ? ` · 券抵扣 ${couponDiscount}` : ''}`,
+        });
+      }
+      return { orderNo: no, pointsEarned, total, cashDue, giftCoupons };
     });
     return res.status(201).json(result);
   }),
 );
-
 router.post(
   '/orders/:id/void',
   requireAuth,
@@ -878,10 +1041,129 @@ router.post(
             .update(members)
             .set({
               points: Math.max(0, m[0].points + o.pointsUsed - o.pointsEarned),
-              balance: isBalancePay(o.payMethod || '') ? String(round2(num(m[0].balance) + num(o.total))) : m[0].balance,
+              balance: isBalancePay(o.payMethod || '') ? String(round2(num(m[0].balance) + num(o.total) - num(o.depositAmount))) : m[0].balance,
               totalSpent: String(Math.max(0, round2(num(m[0].totalSpent) - num(o.total)))),
             })
             .where(eq(members.id, o.memberId));
+        }
+      }
+      // 1. 反向冲流水：冲回本单收银时记的入账流水（余额支付的纯记账流水一并冲回）
+      const inFlows = await tx
+        .select()
+        .from(finFlows)
+        .where(and(eq(finFlows.refType, 'order'), eq(finFlows.refId, o.id), eq(finFlows.direction, 'in')));
+      for (const f of inFlows) {
+        await postFlow(tx, {
+          tenantId: tid,
+          storeId: o.storeId,
+          accountId: f.accountId ?? null,
+          direction: 'out',
+          amount: num(f.amount),
+          category: f.category,
+          sourceType: 'order',
+          sourceId: o.id,
+          refLabel: o.orderNo,
+          remark: `作废冲回 · ${o.orderNo}`,
+        });
+      }
+      // 2. 恢复本单核销的优惠券
+      await tx
+        .update(mktMemberCoupons)
+        .set({ status: 'unused', usedOrderId: null, usedAt: null })
+        .where(and(eq(mktMemberCoupons.usedOrderId, o.id), eq(mktMemberCoupons.status, 'used')));
+      // 3. 回收本单赠送且未使用的买即赠券（已核销的不回收）
+      await tx
+        .delete(mktMemberCoupons)
+        .where(and(eq(mktMemberCoupons.grantOrderId, o.id), eq(mktMemberCoupons.source, 'gift'), eq(mktMemberCoupons.status, 'unused')));
+      // 4. 抢购回滚：soldQty 扣回并删除成交记录
+      const flashRecs = await tx.select().from(mktFlashRecords).where(eq(mktFlashRecords.orderId, o.id));
+      for (const r of flashRecs) {
+        const fRows = await tx.select().from(mktFlashSales).where(eq(mktFlashSales.id, r.flashId)).limit(1);
+        if (fRows.length) {
+          await tx
+            .update(mktFlashSales)
+            .set({ soldQty: Math.max(0, num(fRows[0].soldQty) - num(r.qty)) })
+            .where(eq(mktFlashSales.id, r.flashId));
+        }
+        await tx.delete(mktFlashRecords).where(eq(mktFlashRecords.id, r.id));
+      }
+      // 5. 订金提货回滚：预订单回到待提货，订金台账回到 held
+      const picked = await tx.select().from(mktBookings).where(and(eq(mktBookings.orderId, o.id), eq(mktBookings.status, 'picked')));
+      for (const bk of picked) {
+        await tx.update(mktBookings).set({ status: 'booked', orderId: null }).where(eq(mktBookings.id, bk.id));
+        if (bk.depositId) await tx.update(finDeposits).set({ status: 'held' }).where(eq(finDeposits.id, bk.depositId));
+      }
+      // 6. 以旧换新联动：取消关联回收单（规则同 /cancel-recycle-order；以旧换新未实际付过回收款的不记退款流水）
+      const tins = await tx.select().from(tradeIns).where(eq(tradeIns.orderId, o.id));
+      for (const tin of tins) {
+        const roRows = await tx
+          .select()
+          .from(recycleOrders)
+          .where(and(eq(recycleOrders.id, tin.recycleOrderId), eq(recycleOrders.tenantId, tid)))
+          .limit(1);
+        if (!roRows.length) continue;
+        const ro = roRows[0];
+        if (ro.status === 'cancelled') continue;
+        if (ro.status === 'resold') fail('以旧换新旧机已转售，无法作废本单', 400);
+        const units = await tx.select().from(recycleStock).where(eq(recycleStock.recycleOrderId, ro.id));
+        for (const u of units) {
+          if (u.status === 'converted') fail('以旧换新旧机已转为销售机，无法作废本单', 400);
+          if (u.status === 'in_stock') await tx.update(recycleStock).set({ status: 'removed' }).where(eq(recycleStock.id, u.id));
+        }
+        await tx.update(recycleOrders).set({ status: 'cancelled', cancelReason: '销售单作废' }).where(eq(recycleOrders.id, ro.id));
+        const paidFlows = await tx
+          .select()
+          .from(finFlows)
+          .where(
+            and(
+              eq(finFlows.refType, 'recycle'),
+              eq(finFlows.refId, ro.id),
+              eq(finFlows.category, '回收付款'),
+              eq(finFlows.direction, 'out'),
+            ),
+          )
+          .limit(1);
+        if (paidFlows.length && num(ro.price) > 0) {
+          await postFlow(tx, {
+            tenantId: tid,
+            storeId: ro.storeId,
+            accountId: ro.accountId ?? null,
+            direction: 'in',
+            amount: num(ro.price),
+            category: '回收退款',
+            sourceType: 'recycle',
+            sourceId: ro.id,
+            remark: `取消回收冲回 · 销售单 ${o.orderNo} 作废`,
+          });
+        }
+        const exFb = await tx.select().from(recycleCancelFeedbacks).where(eq(recycleCancelFeedbacks.recycleOrderId, ro.id)).limit(1);
+        if (!exFb.length) {
+          let fbMemberId: string | null = null;
+          let fbMemberLevel = '';
+          if (ro.customerPhone) {
+            const mm = await tx
+              .select()
+              .from(members)
+              .where(and(eq(members.tenantId, tid), eq(members.phone, ro.customerPhone)))
+              .limit(1);
+            if (mm.length) {
+              fbMemberId = mm[0].id;
+              fbMemberLevel = mm[0].tier || '';
+            }
+          }
+          await tx.insert(recycleCancelFeedbacks).values({
+            tenantId: tid,
+            recycleOrderId: ro.id,
+            storeId: ro.storeId,
+            memberId: fbMemberId,
+            memberPhone: ro.customerPhone || '',
+            memberLevel: fbMemberLevel,
+            orderNo: ro.orderNo,
+            amount: String(round2(num(ro.price))),
+            qty: 1,
+            adderName: '',
+            orderedAt: ro.createdAt,
+          });
         }
       }
       await tx.update(orders).set({ status: 'voided' }).where(eq(orders.id, o.id));
@@ -889,7 +1171,6 @@ router.post(
     return res.json({ ok: true });
   }),
 );
-
 /* 会员 */
 router.get(
   '/members',
@@ -922,14 +1203,31 @@ router.post(
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
-    const { name, phone, tier } = req.body || {};
+    const { name, phone, tier, referrerId } = req.body || {};
     if (!name || !phone) return err(res, 400, '请填写会员姓名和手机号');
     const tiers = ['普通会员', '银卡会员', '金卡会员', '钻石会员'];
     if (tier && !tiers.includes(tier)) return err(res, 400, '会员等级不正确');
     const dup = await db.select().from(members).where(and(eq(members.tenantId, tid), eq(members.phone, phone))).limit(1);
     if (dup.length) return err(res, 400, '该手机号已注册会员');
-    const [m] = await db.insert(members).values({ tenantId: tid, name, phone, tier: tier || '普通会员', points: 0, balance: '0', totalSpent: '0' }).returning();
-    return res.status(201).json({ ...m, balance: num(m.balance), totalSpent: num(m.totalSpent) });
+    const { m, notes } = await db.transaction(async (tx) => {
+      const [mm] = await tx
+        .insert(members)
+        .values({ tenantId: tid, name, phone, tier: tier || '普通会员', points: 0, balance: '0', totalSpent: '0' })
+        .returning();
+      // 新人礼 + 好朋友计划（推荐人 id 由 referrerId 入参传入，查无此人时只发新人礼）
+      let referrerMemberId: string | null = null;
+      if (referrerId) {
+        const rr = await tx
+          .select()
+          .from(members)
+          .where(and(eq(members.id, String(referrerId)), eq(members.tenantId, tid)))
+          .limit(1);
+        if (rr.length) referrerMemberId = rr[0].id;
+      }
+      const rewardNotes = await applyNewMemberRewards(tx, tid, mm.id, referrerMemberId);
+      return { m: mm, notes: rewardNotes };
+    });
+    return res.status(201).json({ ...m, balance: num(m.balance), totalSpent: num(m.totalSpent), rewardNotes: notes });
   }),
 );
 router.patch(
@@ -969,15 +1267,29 @@ router.post(
     if (!num(amount) || num(amount) <= 0) return err(res, 400, '充值金额不正确');
     const rows = await db.select().from(members).where(and(eq(members.id, req.params.id), eq(members.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该会员');
-    const [m] = await db
-      .update(members)
-      .set({ balance: String(round2(num(rows[0].balance) + num(amount))) })
-      .where(eq(members.id, req.params.id))
-      .returning();
+    const [m] = await db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(members)
+        .set({ balance: String(round2(num(rows[0].balance) + num(amount))) })
+        .where(eq(members.id, req.params.id))
+        .returning();
+      await postFlow(tx, {
+        tenantId: tid,
+        storeId: null,
+        accountId: undefined,
+        direction: 'in',
+        amount: round2(num(amount)),
+        category: '会员充值',
+        sourceType: 'member_recharge',
+        sourceId: updated.id,
+        refLabel: updated.phone,
+        remark: `会员 ${updated.name} 充值`,
+      });
+      return [updated];
+    });
     return res.json({ ...m, balance: num(m.balance), totalSpent: num(m.totalSpent) });
   }),
 );
-
 /* 导入 / 模板 */
 function parseCsv(text: string): string[][] {
   const rows: string[][] = [];
@@ -1098,5 +1410,29 @@ router.post(
     return res.json({ success, failed: errors.length, errors });
   }),
 );
+
+/* ---------------- 新模块挂载（v26 同步；各模块路由文件只导出 Router） ---------------- */
+// 路径不带模块前缀的文件按模块前缀挂载；路径已含前缀的文件用 onlyUnder 按前缀挂载——
+// 直接 router.use(子路由) 会让子路由的 router.use(requireAuth) 拦截所有 /api 请求（含 /api/health），
+// 所以只在路径属于该模块前缀时才进入子路由。
+function onlyUnder(prefix: string, sub: express.Router) {
+  return (req: Request, res: Response, next: express.NextFunction) => {
+    if (req.path.startsWith(prefix)) return sub(req, res, next);
+    return next();
+  };
+}
+router.use('/finance', financeRouter);
+router.use('/recycle', recycleRouter);
+router.use('/aftersales', aftersalesRouter);
+router.use('/carrier', carrierRouter);
+router.use('/reports', reportsRouter);
+router.use('/subsidy', subsidyRouter);
+router.use('/distribution', distributionRouter);
+router.use('/marketing', marketingRouter);
+router.use(onlyUnder('/ops/', opsRouter));
+router.use(onlyUnder('/assets/', assetsRouter));
+router.use(onlyUnder('/purchase/', purchaseRouter));
+router.use(onlyUnder('/inventory/', inventoryExtRouter));
+router.use(onlyUnder('/members-ext/', memberExtRouter));
 
 export default router;

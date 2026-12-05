@@ -48,6 +48,10 @@ export interface Store {
   tenantId?: string;
   status?: string;
   active?: boolean;
+  /** 门店大区（schema 已有列；保存接口尚待服务端放开接收，见 Manage.tsx 提示） */
+  region?: string;
+  /** 门店小区（同上） */
+  district?: string;
   [key: string]: unknown;
 }
 
@@ -60,6 +64,10 @@ export interface Staff {
   phone?: string;
   status?: string;
   active?: boolean;
+  /** 工号（schema 已有列；保存接口尚待服务端放开接收，见 Manage.tsx 提示） */
+  employeeNo?: string;
+  /** 识别码（同上） */
+  recogCode?: string;
   [key: string]: unknown;
 }
 
@@ -114,6 +122,9 @@ export interface Order {
   items?: OrderItem[];
   memberName?: string;
   memberPhone?: string;
+  /** 收银员快照（checkout 带 staffId 后服务端写入） */
+  staffName?: string;
+  staffCode?: string;
   [key: string]: unknown;
 }
 
@@ -210,6 +221,10 @@ const post = <T,>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 const patch = <T,>(path: string, body: unknown) =>
   request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+const del = <T,>(path: string) => request<T>(path, { method: 'DELETE' });
+
+/** 通用请求入口（新模块页面用）：与上面 api 对象同一契约（同源 /api，cookie 会话，失败抛 ApiError）。 */
+export const apiRaw = { get, post, patch, del };
 
 /** 数组型接口的容错：后端可能直接返回数组，也可能包在 {data/list/items} 里。 */
 export function asArray<T>(v: unknown): T[] {
@@ -255,11 +270,11 @@ export const api = {
 
   // ---- 门店 / 员工 / 商品 / 会员 ----
   stores: () => get<Store[]>('/api/stores'),
-  createStore: (body: { name: string; address?: string; phone?: string }) =>
+  createStore: (body: { name: string; address?: string; phone?: string; region?: string; district?: string }) =>
     post<Store>('/api/stores', body),
   updateStore: (id: string, body: Partial<Store>) => patch<Store>(`/api/stores/${id}`, body),
   staff: () => get<Staff[]>('/api/staff'),
-  createStaff: (body: { name: string; role: string; storeId?: string; phone?: string }) =>
+  createStaff: (body: { name: string; role: string; storeId?: string; phone?: string; employeeNo?: string; recogCode?: string }) =>
     post<Staff>('/api/staff', body),
   updateStaff: (id: string, body: Partial<Staff>) => patch<Staff>(`/api/staff/${id}`, body),
   products: (search = '') =>
@@ -293,7 +308,15 @@ export const api = {
     discount?: number;
     pointsUsed?: number;
     payMethod: string;
-  }) => post<{ orderNo: string; pointsEarned: number; total: number }>('/api/orders/checkout', body),
+    /** 当班收银员 id（订单写 staffName/staffCode 快照） */
+    staffId?: string;
+    /** 会员持券核销（营销） */
+    memberCouponId?: string;
+    /** 订金预订提货抵扣（营销） */
+    bookingId?: string;
+    /** 业务日期 YYYY-MM-DD（营销送券等规则用） */
+    today?: string;
+  }) => post<{ orderNo: string; pointsEarned: number; total: number; cashDue?: number; giftCoupons?: { name: string; count?: number }[] }>('/api/orders/checkout', body),
   voidOrder: (id: string) => post<void>(`/api/orders/${id}/void`),
   purchases: (storeId = 'all') =>
     get<Purchase[]>(`/api/purchases?storeId=${encodeURIComponent(storeId)}`),
