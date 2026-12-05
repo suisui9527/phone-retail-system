@@ -194,7 +194,7 @@ echo "== 5/8 安装依赖并构建 =="
 export NODE_OPTIONS=--max-old-space-size=512
 cd "$APP_DIR"
 npm install --include=dev --no-audit --no-fund
-cd "$APP_DIR/client" && npm install --no-audit --no-fund
+cd "$APP_DIR/client" && npm install --include=dev --no-audit --no-fund
 cd "$APP_DIR" && npm run build
 
 echo "== 6/8 数据库迁移 =="

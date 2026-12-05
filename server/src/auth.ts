@@ -66,7 +66,9 @@ export async function createSession(res: Response, account: { id: string; role: 
     maxAge: SESSION_TTL_MS,
     path: '/',
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    // 注意：本站目前是纯 HTTP 访问（IP 直连、无 HTTPS），Secure cookie 会被浏览器直接丢弃，
+    // 导致登录成功也进不去系统。等以后上了 HTTPS 再改回 secure: true。
+    secure: false,
   });
   return s;
 }
