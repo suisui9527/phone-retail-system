@@ -67,9 +67,9 @@ else
   [ -f "$ENV_FILE" ] && cp "$ENV_FILE" /tmp/phone-retail-env.bak
   [ -d "$APP_DIR" ] && rm -rf "$APP_DIR"
   if ! git clone "$REPO" "$APP_DIR"; then
-    echo "GitHub 克隆失败，改用 OSS 备份包"
-    curl -fsSL https://likor-website.oss-cn-shenzhen.aliyuncs.com/deploy/phone-retail-system.tar.gz -o /tmp/prs.tar.gz
-    mkdir -p "$APP_DIR" && tar -xzf /tmp/prs.tar.gz -C "$APP_DIR"
+    echo "GitHub 克隆失败，改用国内镜像源"
+    git clone "https://gitclone.com/github.com/suisui9527/phone-retail-system.git" "$APP_DIR" \
+      || git clone "https://mirror.ghproxy.com/https://github.com/suisui9527/phone-retail-system.git" "$APP_DIR"
   fi
   [ -f /tmp/phone-retail-env.bak ] && cp /tmp/phone-retail-env.bak "$ENV_FILE"
   set -a; . "$ENV_FILE"; set +a
