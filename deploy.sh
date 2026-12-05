@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 手机零售销售系统 — 阿里云轻量应用服务器一键部署脚本
-# DEPLOY_SCRIPT_VERSION=jsdelivr-fetch-v2
+# DEPLOY_SCRIPT_VERSION=jsdelivr-fetch-v3
 # 用法（在服务器上以 root 运行）：
 #   bash deploy.sh
 # 幂等：重复运行会拉取最新代码、重新构建、重新迁移、重启服务，不会丢数据。
@@ -75,9 +75,18 @@ fetch_code_jsdelivr() {
   while IFS= read -r f; do
     [ -z "$f" ] && continue
     mkdir -p "$APP_DIR/$(dirname "$f")"
-    if ! curl -fsSL --max-time 30 "https://cdn.jsdelivr.net/gh/suisui9527/phone-retail-system@main/$f" -o "$APP_DIR/$f"; then
-      curl -fsSL --max-time 30 "https://mirror.ghproxy.com/https://raw.githubusercontent.com/suisui9527/phone-retail-system/main/$f" -o "$APP_DIR/$f" || { echo "下载失败: $f"; return 1; }
+    ok=0
+    for a in 1 2 3; do
+      if curl -fsSL --max-time 30 "https://cdn.jsdelivr.net/gh/suisui9527/phone-retail-system@main/$f" -o "$APP_DIR/$f"; then ok=1; break; fi
+      sleep 5
+    done
+    if [ "$ok" != "1" ]; then
+      for a in 1 2 3; do
+        if curl -fsSL --max-time 30 "https://mirror.ghproxy.com/https://raw.githubusercontent.com/suisui9527/phone-retail-system/main/$f" -o "$APP_DIR/$f"; then ok=1; break; fi
+        sleep 5
+      done
     fi
+    [ "$ok" = "1" ] || { echo "下载失败: $f"; return 1; }
   done <<'MANIFEST'
 .env.example
 .gitignore
