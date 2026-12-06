@@ -15,6 +15,16 @@ function isActiveStore(s: Store): boolean {
   if (typeof s.status === 'string') return s.status !== 'disabled' && s.status !== '停用';
   return true;
 }
+/** 员工角色：后端只认代码 admin/clerk；历史脏数据里的中文值一并归一。 */
+function roleCode(role?: string | null): 'admin' | 'clerk' {
+  return role === 'admin' || role === '管理员' ? 'admin' : 'clerk';
+}
+function roleLabel(role?: string | null): string {
+  if (role === 'admin' || role === '管理员') return '管理员';
+  if (role === 'clerk' || role === '店员') return '店员';
+  return role || '—';
+}
+
 function isActiveStaff(s: Staff): boolean {
   if (typeof s.active === 'boolean') return s.active;
   if (typeof s.status === 'string') return s.status !== 'disabled' && s.status !== '停用';
@@ -167,7 +177,7 @@ export default function ManagePage(props: {
                   <td className="bold">{s.name}</td>
                   <td>{s.employeeNo || '—'}</td>
                   <td>{s.recogCode || '—'}</td>
-                  <td>{s.role || '—'}</td>
+                  <td>{roleLabel(s.role)}</td>
                   <td>{storeNameOf(s.storeId)}</td>
                   <td>{s.phone || '—'}</td>
                   <td>{isActiveStaff(s) ? <span className="tag tag-green">在职</span> : <span className="tag">已停用</span>}</td>
@@ -318,7 +328,7 @@ function StaffForm(props: {
   onSaved: () => void;
 }) {
   const [name, setName] = useState(props.initial?.name || '');
-  const [role, setRole] = useState(props.initial?.role || '店员');
+  const [role, setRole] = useState<'admin' | 'clerk'>(roleCode(props.initial?.role));
   const [storeId, setStoreId] = useState(props.initial?.storeId || '');
   const [phone, setPhone] = useState(props.initial?.phone || '');
   const [employeeNo, setEmployeeNo] = useState(props.initial?.employeeNo || '');
@@ -332,7 +342,7 @@ function StaffForm(props: {
       setError('请填写员工姓名');
       return;
     }
-    if (role === '店员' && !storeId) {
+    if (role === 'clerk' && !storeId) {
       setError('店员必须选择一家归属门店');
       return;
     }
@@ -385,20 +395,20 @@ function StaffForm(props: {
         </div>
         <div className="field">
           <label htmlFor="st-role">角色</label>
-          <select id="st-role" className="select" value={role} onChange={(e) => setRole(e.target.value)}>
-            <option value="管理员">管理员</option>
-            <option value="店员">店员</option>
+          <select id="st-role" className="select" value={role} onChange={(e) => setRole(e.target.value as 'admin' | 'clerk')}>
+            <option value="admin">管理员</option>
+            <option value="clerk">店员</option>
           </select>
         </div>
         <div className="field">
-          <label htmlFor="st-store">归属门店{role === '店员' ? ' *' : ''}</label>
+          <label htmlFor="st-store">归属门店{role === 'clerk' ? ' *' : ''}</label>
           <select id="st-store" className="select" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
             <option value="">请选择门店</option>
             {props.stores.map((s) => (
               <option key={s.id} value={s.id}>{s.name}</option>
             ))}
           </select>
-          {role === '店员' && <span className="small muted">店员必须选择一家门店。</span>}
+          {role === 'clerk' && <span className="small muted">店员必须选择一家门店。</span>}
         </div>
         <div className="field">
           <label htmlFor="st-phone">手机号</label>

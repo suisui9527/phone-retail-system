@@ -786,7 +786,7 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
         storeId, payMethod, oldBrand: oldBrand.trim() || undefined, oldModel: oldModel.trim(),
         oldImei: oldImei.trim(), tradeInYuan: t,
         customerName: customerName.trim() || undefined,
-        items: [{ productId, qty: 1, priceCents: p }],
+        items: [{ productId, qty: 1, price: p }],
       });
       props.onSaved();
     } catch (err) {

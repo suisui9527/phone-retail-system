@@ -481,6 +481,7 @@ router.patch(
     const rows = await db.select().from(staff).where(and(eq(staff.id, req.params.id), eq(staff.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该员工');
     const { name, role, phone, storeId, active, employeeNo, recogCode } = req.body || {};
+    if (role && role !== 'admin' && role !== 'clerk') return err(res, 400, '员工角色不正确');
     if (storeId && !(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     const [s] = await db
       .update(staff)
