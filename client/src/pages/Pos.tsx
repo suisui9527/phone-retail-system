@@ -108,7 +108,7 @@ export default function PosPage(props: {
 
   const [checkingOut, setCheckingOut] = useState(false);
   const [pointsRate, setPointsRate] = useState(100);
-  const [pointsCaps, setPointsCaps] = useState<{ pct: number | null; yuan: number | null }>({ pct: null, yuan: null });
+  const [pointsCaps, setPointsCaps] = useState<{ pct: number | null; yuan: number | null; minOrder: number | null }>({ pct: null, yuan: null, minOrder: null });
   const [tierMults, setTierMults] = useState<Record<string, number>>({});
   const [success, setSuccess] = useState<{
     orderNo: string;
@@ -164,7 +164,7 @@ export default function PosPage(props: {
     // 积分抵扣比例 + 等级倍率（第六批配置）
     api.memberSettings().then((s) => {
       setPointsRate(s.points_per_yuan_off || 100);
-      setPointsCaps({ pct: s.points_max_pct ?? null, yuan: s.points_max_yuan ?? null });
+      setPointsCaps({ pct: s.points_max_pct ?? null, yuan: s.points_max_yuan ?? null, minOrder: s.points_min_order_yuan ?? null });
     }).catch(() => undefined);
     api
       .memberTiers()
@@ -312,7 +312,9 @@ export default function PosPage(props: {
   if (pointsCaps.pct != null) pointsCapOff = Math.min(pointsCapOff, Math.round(((pointsBasePreview * pointsCaps.pct) / 100) * 100) / 100);
   if (pointsCaps.yuan != null) pointsCapOff = Math.min(pointsCapOff, pointsCaps.yuan);
   const pointsCapped = Number.isFinite(pointsCapOff) && pointsOff > pointsCapOff;
-  const effPointsOff = pointsCapped ? pointsCapOff : pointsOff;
+  // 最小订单金额门槛（第二十七批）：抵扣基数未达门槛时本单不能用积分，预演按 0 抵扣并红字提示
+  const pointsBelowMin = pointsCaps.minOrder != null && pointsBasePreview < pointsCaps.minOrder;
+  const effPointsOff = pointsBelowMin ? 0 : pointsCapped ? pointsCapOff : pointsOff;
   const maxPointsUsable = Number.isFinite(pointsCapOff) ? Math.floor(pointsCapOff * pointsRate) : null;
   const memberMult = member ? tierMults[member.tier || '普通会员'] ?? 1 : 1;
   const total = Math.max(0, subtotal - discountNum - effPointsOff);
@@ -629,7 +631,10 @@ export default function PosPage(props: {
                 />
               </div>
             </div>
-            {pointsNum > 0 && !pointsCapped && <p className="small muted">本次抵现 {fmtMoney(pointsOff)}（使用 {pointsNum} 积分）{maxPointsUsable != null ? ` · 本单上限 ${fmtMoney(pointsCapOff)}` : ''}</p>}
+            {pointsNum > 0 && !pointsCapped && !pointsBelowMin && <p className="small muted">本次抵现 {fmtMoney(pointsOff)}（使用 {pointsNum} 积分）{maxPointsUsable != null ? ` · 本单上限 ${fmtMoney(pointsCapOff)}` : ''}</p>}
+            {pointsNum > 0 && pointsBelowMin && (
+              <p className="small red">订单满 {fmtMoney(pointsCaps.minOrder!)} 元才能使用积分抵扣（当前抵扣基数 {fmtMoney(pointsBasePreview)}）{memberCouponId ? '（用券后基数还会再减券抵扣，最终以服务端核算为准）' : ''}</p>
+            )}
             {pointsNum > 0 && pointsCapped && (
               <p className="small red">积分抵扣已达上限：本单最多可抵 {fmtMoney(pointsCapOff)}（抵扣基数 {fmtMoney(pointsBasePreview)}{pointsCaps.pct != null ? ` × ${pointsCaps.pct}%` : ''}{pointsCaps.yuan != null ? ` · 单笔封顶 ${fmtMoney(pointsCaps.yuan)}` : ''}），请把使用积分改为 {maxPointsUsable} 分以内{memberCouponId ? '（用券后基数还会再减券抵扣，最终以服务端核算为准）' : ''}</p>
             )}

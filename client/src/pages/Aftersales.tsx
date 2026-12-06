@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { apiRaw, fmtMoney } from '../api';
+import api, { apiRaw, fmtMoney, type ReturnedSerial } from '../api';
 import { Modal, useToast } from '../components/ui';
 import {
   arrOf, dt, num, qs, str, SubTabs, Stats, Tag, Tbl, UploadPendingNote, yuanOf, type R,
@@ -26,6 +26,7 @@ export default function AftersalesPage(props: { storeId: string; toast: (m: stri
         onChange={setTab}
         tabs={[
           { key: 'orders', label: '售后单' },
+          { key: 'returned', label: '退货机转库存' },
           { key: 'factory', label: '厂家单' },
           { key: 'quotes', label: '维修报价' },
           { key: 'parts', label: '旧件' },
@@ -34,11 +35,98 @@ export default function AftersalesPage(props: { storeId: string; toast: (m: stri
         ]}
       />
       {tab === 'orders' && <OrdersSection storeId={props.storeId} toast={props.toast} />}
+      {tab === 'returned' && <ReturnedSerialsSection storeId={props.storeId} toast={props.toast} />}
       {tab === 'factory' && <FactorySection storeId={props.storeId} toast={props.toast} />}
       {tab === 'quotes' && <QuotesSection storeId={props.storeId} toast={props.toast} />}
       {tab === 'parts' && <PartsSection storeId={props.storeId} toast={props.toast} />}
       {tab === 'rules' && <RulesSection toast={props.toast} />}
       {tab === 'stats' && <StatsSection storeId={props.storeId} />}
+    </div>
+  );
+}
+
+/* ---------------- 退货机转库存（第二十七批，与库存页共用同一组接口） ---------------- */
+
+function ReturnedSerialsSection(props: { storeId: string; toast: (m: string) => void }) {
+  const [rows, setRows] = useState<ReturnedSerial[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const r = await api.returnedSerials(props.storeId);
+      setRows(r.serials || []);
+      setPicked(new Set());
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.storeId]);
+
+  const toggle = (serial: string) => {
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(serial)) next.delete(serial);
+      else next.add(serial);
+      return next;
+    });
+  };
+
+  const release = async () => {
+    if (!picked.size) return props.toast('请先勾选要转库存的退货机');
+    setBusy(true);
+    try {
+      const r = await api.releaseReturnedSerials([...picked]);
+      props.toast(`已确认 ${r.released} 台退货机转库存，恢复可售`);
+      await load();
+    } catch (e) {
+      props.toast(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (loading) return <div className="empty">正在加载退货机…</div>;
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <p className="page-sub">销售退货回库的机器先隔离（数量在库、不可配串销售），检查无误后在此确认转库存恢复可售。共 {rows.length} 台待处理。</p>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10 }}>
+        <button className="btn btn-red btn-sm" type="button" disabled={busy || !picked.size} onClick={() => void release()}>
+          确认转库存（已选 {picked.size} 台）
+        </button>
+        <button className="btn btn-sm" type="button" onClick={() => setPicked(new Set(rows.map((r) => r.serial)))}>全选</button>
+        <button className="btn btn-sm" type="button" onClick={() => void load()}>刷新</button>
+      </div>
+      <div className="table-wrap">
+        <table className="tbl">
+          <thead>
+            <tr><th></th><th>串码</th><th>商品</th><th>门店</th><th>退货单号</th><th>退货时间</th></tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id}>
+                <td><input type="checkbox" checked={picked.has(r.serial)} onChange={() => toggle(r.serial)} /></td>
+                <td className="bold">{r.serial}</td>
+                <td>{r.product_name}</td>
+                <td>{r.store_name}</td>
+                <td>{r.return_no || '—'}</td>
+                <td>{r.returned_at ? new Date(r.returned_at).toLocaleString('zh-CN') : '—'}</td>
+              </tr>
+            ))}
+            {!rows.length && <tr><td colSpan={6}>暂无待转库存的退货机</td></tr>}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

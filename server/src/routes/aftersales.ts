@@ -20,10 +20,12 @@ import {
   asTransfers,
   members,
   orderItems,
+  orderReturns,
   orders,
   products,
   recycleStock,
   serials,
+  serialStatusEvents,
   stock,
   stockMovements,
   stores,
@@ -50,6 +52,7 @@ import {
   sql,
   tenant,
   wrap,
+  writeOpLog,
 } from './common';
 
 export const aftersalesRouter = express.Router();
@@ -1237,4 +1240,94 @@ aftersalesRouter.get('/platform-after-sales-stats', requireSuper, wrap(async (_r
     total_pending: out.reduce((a, x) => a + x.total_pending, 0),
     tenants: out,
   });
+}));
+
+/* ---------------- 退货机转库存（第二十七批） ----------------
+ * 销售退货回库的串码带 biz_status='aftersales' 隔离（routes.ts 部分退货置位）：
+ * 数量已在库，但不可配串、不可销售；经此处确认「转库存」后清业务态恢复可售。
+ * 判别口径：候选 = status='in_stock' 且 biz_status='aftersales'，且最近一条业务态事件
+ * 来源为 order_return（排除普通售后接件占用的同名业务态，避免维修机混入）。 */
+
+aftersalesRouter.get('/list-returned-serials', wrap(async (req, res) => {
+  const tid = tenant(req, res);
+  if (!tid) return;
+  const storeFilter = qStoreId(req.query.storeId);
+  const rows = await db
+    .select()
+    .from(serials)
+    .where(and(eq(serials.tenantId, tid), eq(serials.status, 'in_stock'), eq(serials.bizStatus, 'aftersales')))
+    .orderBy(desc(serials.createdAt));
+  const candidates = rows.filter((r) => !storeFilter || r.storeId === storeFilter);
+  if (!candidates.length) return res.json({ serials: [] });
+  const events = await db
+    .select()
+    .from(serialStatusEvents)
+    .where(and(eq(serialStatusEvents.tenantId, tid), inArray(serialStatusEvents.serialId, candidates.map((r) => r.id))))
+    .orderBy(desc(serialStatusEvents.createdAt));
+  const latestBySerial = new Map<string, (typeof events)[number]>();
+  for (const ev of events) {
+    if (ev.serialId && !latestBySerial.has(ev.serialId)) latestBySerial.set(ev.serialId, ev);
+  }
+  const returned = candidates.filter((r) => latestBySerial.get(r.id)?.sourceType === 'order_return');
+  const retIds = [...new Set(returned.map((r) => latestBySerial.get(r.id)?.sourceId).filter(Boolean))] as string[];
+  const retRows = retIds.length ? await db.select().from(orderReturns).where(inArray(orderReturns.id, retIds)) : [];
+  const retNoById = new Map(retRows.map((r) => [r.id, r.returnNo]));
+  const pNames = await productNames(tid);
+  const sNames = await storeNames(tid);
+  return res.json({
+    serials: returned.map((r) => {
+      const ev = latestBySerial.get(r.id);
+      return {
+        id: r.id,
+        serial: r.serial,
+        product_id: r.productId,
+        product_name: pNames.get(r.productId) ?? '',
+        store_id: r.storeId,
+        store_name: sNames.get(r.storeId) ?? '',
+        return_id: ev?.sourceId ?? null,
+        return_no: ev?.sourceId ? (retNoById.get(ev.sourceId) ?? '') : '',
+        returned_at: ev ? iso(ev.createdAt) : '',
+      };
+    }),
+  });
+}));
+
+aftersalesRouter.post('/release-returned-serials', wrap(async (req, res) => {
+  const tid = tenant(req, res);
+  if (!tid) return;
+  const list = [...new Set(((req.body || {}).serials as unknown[] | undefined ?? []).map((x) => normalizeSerial(x)).filter(Boolean))];
+  if (!list.length) return err(res, 400, '请选择要转库存的退货机串码');
+  const result = await db.transaction(async (tx) => {
+    let released = 0;
+    for (const s of list) {
+      const rows = await tx
+        .select()
+        .from(serials)
+        .where(and(eq(serials.tenantId, tid), eq(serials.serial, s)))
+        .limit(1);
+      if (!rows.length) fail(`串码 ${s} 不存在`, 400);
+      const rec = rows[0];
+      if (rec.status !== 'in_stock' || (rec.bizStatus ?? '') !== 'aftersales') {
+        fail(`串码 ${s} 不是待转库存的退货机（当前状态不符），请刷新列表后重试`, 400);
+      }
+      await setSerialBizStatus(tx, tid, s, '', { sourceType: 'return_to_stock', remark: '退货机确认转库存，恢复可售' });
+      // 只清业务态恢复可售，数量在退货时已回库——流水 qtyChange 0，不重复加库存
+      await tx.insert(stockMovements).values({
+        tenantId: tid, storeId: rec.storeId, productId: rec.productId,
+        type: 'return_to_stock', qtyChange: 0, serial: s, refId: null,
+        remark: '退货机转库存确认',
+      });
+      await writeOpLog(tx, {
+        tenantId: tid,
+        accountId: (req.user as any)?.accountId ?? null,
+        action: 'return_to_stock',
+        targetType: 'serial',
+        targetId: rec.id,
+        summary: `退货机转库存确认：串码 ${s} 清除售后隔离态，恢复可售`,
+      });
+      released++;
+    }
+    return released;
+  });
+  return res.json({ ok: true, released: result });
 }));

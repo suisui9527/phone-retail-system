@@ -79,6 +79,7 @@ import {
   fail,
   normalizeSerial,
   postFlow,
+  serialStatusLabel,
   setSerialBizStatus,
   writeOpLog,
 } from './routes/common';
@@ -2719,6 +2720,16 @@ router.post(
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     if (!storeInScope(req, storeId)) return err(res, 403, '门店账号只能盘点本店或授权门店');
+    // 盘点互斥（第二十七批）：同门店同时只能有一张未完结盘点单（草稿/待确认），不分角色
+    const openTakes = await db
+      .select()
+      .from(stocktakeOrders)
+      .where(and(eq(stocktakeOrders.tenantId, tid), eq(stocktakeOrders.storeId, storeId), inArray(stocktakeOrders.status, ['draft', 'pending'])))
+      .orderBy(desc(stocktakeOrders.createdAt))
+      .limit(1);
+    if (openTakes.length) {
+      return err(res, 400, `该门店还有未完结的盘点单 ${openTakes[0].stocktakeNo}，请先处理完（确认或驳回/删除）后再新建盘点`);
+    }
     const order = await db.transaction(async (tx) => {
       const [o] = await tx
         .insert(stocktakeOrders)
@@ -3120,6 +3131,15 @@ router.post(
             .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, storeId), eq(serials.productId, it.productId)))
             .limit(1);
           if (!row.length) return err(res, 400, `串号 ${s} 不在库`);
+          // 业务态硬拦截（第二十七批）：biz_status 非空的串码一律不能销售，管理员改配也不能绕过。
+          // 尤其销售退货回库的机器带 aftersales 态，必须先在「退货机转库存」确认后才可再售。
+          const biz = row[0].bizStatus ?? '';
+          if (biz) {
+            if (biz === 'aftersales') {
+              return err(res, 400, `串号 ${s} 是退货/售后待处理机器，暂不能销售；退货机请先做「退货机转库存」确认后再销售`);
+            }
+            return err(res, 400, `串号 ${s} 当前状态为「${serialStatusLabel(row[0].status, biz)}」，暂不能销售`);
+          }
           // 陈列机禁售（第二十一批，商户开关默认开）
           if (noSaleDisplay && (row[0].unitType ?? 'sale') === 'display') {
             return err(res, 400, `串号 ${s} 是陈列机，商户已设置禁止销售陈列机；如需出售请先转回销售机`);
@@ -3190,6 +3210,10 @@ router.post(
       // 商户可配上限比例（占基数 %）与单笔封顶（元），未配置时不启用（沿用旧行为）。
       const pointsBase = round2(subtotal - totalDiscount);
       const caps = await getPointsCaps(db, tid);
+      // 最小订单金额门槛（第二十七批）：抵扣基数低于门槛时本单不能使用积分抵扣
+      if (caps.minOrder != null && pointsBase < caps.minOrder) {
+        return err(res, 400, `订单满 ${caps.minOrder} 元才能使用积分抵扣（当前订单金额 ${pointsBase} 元）`);
+      }
       let capOff = Number.POSITIVE_INFINITY;
       if (caps.pct != null) capOff = Math.min(capOff, round2((pointsBase * caps.pct) / 100));
       if (caps.yuan != null) capOff = Math.min(capOff, caps.yuan);
@@ -3648,6 +3672,10 @@ router.post(
         }
         if (l.serials.length) {
           for (const s of l.serials) {
+            // 退货机隔离（第二十七批）：回库先置「售后中」业务态——库存数量照常回库，
+            // 但配串天然跳过（allocateSerials 只配业务态为空的串码）、结账硬拦截，
+            // 必须经「退货机转库存」确认后才恢复可售，避免退回的问题机被直接再卖。
+            await setSerialBizStatus(tx, tid, s, 'aftersales', { sourceType: 'order_return', sourceId: ret.id, remark: `销售退货 ${no} 回库，待转库存确认` });
             await tx
               .update(serials)
               .set({ status: 'in_stock', orderId: null })
@@ -3984,6 +4012,7 @@ router.get(
     const dayMultRaw = await getTenantSettingValue(db, tid, 'member_day_multiplier');
     return res.json({
       points_per_yuan_off: pointsPerYuanOff, points_max_pct: caps.pct, points_max_yuan: caps.yuan,
+      points_min_order_yuan: caps.minOrder,
       member_day: dayRaw === '' ? null : Math.floor(Number(dayRaw)),
       member_day_multiplier: dayMultRaw === '' ? null : Number(dayMultRaw),
     });
@@ -4025,17 +4054,22 @@ async function resolveEarnMultiplier(
 }
 
 /** 积分抵扣上限（第二十三批）：points_max_pct = 最高占抵扣基数比例(%)；points_max_yuan = 单笔封顶(元)。
- *  未配置（空）返回 null，表示不启用该项上限（沿用旧行为）。 */
-async function getPointsCaps(exec: any, tid: string): Promise<{ pct: number | null; yuan: number | null }> {
-  const [pctRaw, yuanRaw] = await Promise.all([
+ *  未配置（空）返回 null，表示不启用该项上限（沿用旧行为）。
+ *  minOrder（第二十七批）：points_min_order_yuan = 使用积分抵扣的最低抵扣基数(元)，空 = 不限制
+ *  （口径对齐九讯云：积分使用有订单金额门槛，基数仍为先券后积分的抵扣基数）。 */
+async function getPointsCaps(exec: any, tid: string): Promise<{ pct: number | null; yuan: number | null; minOrder: number | null }> {
+  const [pctRaw, yuanRaw, minRaw] = await Promise.all([
     getTenantSettingValue(exec, tid, 'points_max_pct'),
     getTenantSettingValue(exec, tid, 'points_max_yuan'),
+    getTenantSettingValue(exec, tid, 'points_min_order_yuan'),
   ]);
   const pct = pctRaw === '' ? null : Number(pctRaw);
   const yuan = yuanRaw === '' ? null : Number(yuanRaw);
+  const minOrder = minRaw === '' ? null : Number(minRaw);
   return {
     pct: pct != null && Number.isFinite(pct) ? pct : null,
     yuan: yuan != null && Number.isFinite(yuan) ? yuan : null,
+    minOrder: minOrder != null && Number.isFinite(minOrder) ? minOrder : null,
   };
 }
 
@@ -4067,6 +4101,16 @@ router.put(
         await setTenantSetting(db, tid, 'points_max_yuan', String(yuan));
       }
     }
+    // 积分抵扣最小订单金额（第二十七批）：传了才改；传空字符串/null 表示清除（不限制）
+    if (req.body && ('pointsMinOrderYuan' in req.body || 'points_min_order_yuan' in req.body)) {
+      const raw = req.body.pointsMinOrderYuan ?? req.body.points_min_order_yuan;
+      if (raw === '' || raw === null) await setTenantSetting(db, tid, 'points_min_order_yuan', '');
+      else {
+        const yuan = round2(Number(raw));
+        if (!Number.isFinite(yuan) || yuan < 0) return err(res, 400, '积分抵扣最小订单金额不正确');
+        await setTenantSetting(db, tid, 'points_min_order_yuan', String(yuan));
+      }
+    }
     // 会员日（第二十四批）：每月固定一天 + 当日赚分倍率；传了才改，传空清除
     if (req.body && ('memberDay' in req.body || 'member_day' in req.body)) {
       const raw = req.body.memberDay ?? req.body.member_day;
@@ -4091,6 +4135,7 @@ router.put(
     const dayMultRaw = await getTenantSettingValue(db, tid, 'member_day_multiplier');
     return res.json({
       points_per_yuan_off: v, points_max_pct: caps.pct, points_max_yuan: caps.yuan,
+      points_min_order_yuan: caps.minOrder,
       member_day: dayRaw === '' ? null : Math.floor(Number(dayRaw)),
       member_day_multiplier: dayMultRaw === '' ? null : Number(dayMultRaw),
     });

@@ -162,6 +162,19 @@ export interface OrderReturn {
   items: OrderReturnItem[];
 }
 
+/** 待转库存退货机（第二十七批）：销售退货回库后被隔离的串码，确认转库存后恢复可售。 */
+export interface ReturnedSerial {
+  id: string;
+  serial: string;
+  product_id: string;
+  product_name: string;
+  store_id: string;
+  store_name: string;
+  return_id: string | null;
+  return_no: string;
+  returned_at: string;
+}
+
 export interface MemberTier {
   id: string;
   name: string;
@@ -530,9 +543,9 @@ export const api = {
     patch<MemberTier>(`/api/member-tiers/${id}`, body),
   deleteMemberTier: (id: string) => del<{ ok: boolean }>(`/api/member-tiers/${id}`),
   memberSettings: () =>
-    get<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null; member_day: number | null; member_day_multiplier: number | null }>('/api/member-settings'),
-  saveMemberSettings: (pointsPerYuanOff: number, caps?: { pointsMaxPct?: number | '' | null; pointsMaxYuan?: number | '' | null; memberDay?: number | '' | null; memberDayMultiplier?: number | '' | null }) =>
-    put<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null; member_day: number | null; member_day_multiplier: number | null }>('/api/member-settings', { pointsPerYuanOff, ...(caps ?? {}) }),
+    get<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null; points_min_order_yuan: number | null; member_day: number | null; member_day_multiplier: number | null }>('/api/member-settings'),
+  saveMemberSettings: (pointsPerYuanOff: number, caps?: { pointsMaxPct?: number | '' | null; pointsMaxYuan?: number | '' | null; pointsMinOrderYuan?: number | '' | null; memberDay?: number | '' | null; memberDayMultiplier?: number | '' | null }) =>
+    put<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null; points_min_order_yuan: number | null; member_day: number | null; member_day_multiplier: number | null }>('/api/member-settings', { pointsPerYuanOff, ...(caps ?? {}) }),
   multiplierEvents: () => get<{ events: Record<string, unknown>[] }>('/api/member-multiplier-events'),
   createMultiplierEvent: (body: { name: string; multiplier: number; startDate: string; endDate: string }) =>
     post<Record<string, unknown>>('/api/member-multiplier-events', body),
@@ -684,6 +697,11 @@ export const api = {
     post<{ ok: boolean; status: string }>('/api/inventory/audit-type-conversion', { id, approve }),
   changeSerial: (body: { oldSerial: string; newSerial: string; reason: string }) =>
     post<{ ok: boolean; old_serial: string; new_serial: string }>('/api/inventory/change-serial', body),
+  // 退货机转库存（第二十七批，售后模块接口，库存/售后两页共用）
+  returnedSerials: (storeId?: string) =>
+    get<{ serials: ReturnedSerial[] }>(`/api/aftersales/list-returned-serials${storeId && storeId !== 'all' ? `?storeId=${encodeURIComponent(storeId)}` : ''}`),
+  releaseReturnedSerials: (serials: string[]) =>
+    post<{ ok: boolean; released: number }>('/api/aftersales/release-returned-serials', { serials }),
   storeRequests: (status = '', storeId = '') =>
     get<{ requests: Record<string, unknown>[] }>(
       `/api/purchase/list-pur-store-requests?limit=100${status ? `&status=${encodeURIComponent(status)}` : ''}${storeId ? `&storeId=${encodeURIComponent(storeId)}` : ''}`,

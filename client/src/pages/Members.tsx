@@ -589,6 +589,7 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
   const [rate, setRate] = useState('100');
   const [maxPct, setMaxPct] = useState('');
   const [maxYuan, setMaxYuan] = useState('');
+  const [minOrder, setMinOrder] = useState('');
   const [memberDay, setMemberDay] = useState('');
   const [memberDayMult, setMemberDayMult] = useState('');
   const [multEvents, setMultEvents] = useState<Record<string, unknown>[]>([]);
@@ -615,6 +616,7 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
       setRate(String(s.points_per_yuan_off || 100));
       setMaxPct(s.points_max_pct != null ? String(s.points_max_pct) : '');
       setMaxYuan(s.points_max_yuan != null ? String(s.points_max_yuan) : '');
+      setMinOrder(s.points_min_order_yuan != null ? String(s.points_min_order_yuan) : '');
       setMemberDay(s.member_day != null ? String(s.member_day) : '');
       setMemberDayMult(s.member_day_multiplier != null ? String(s.member_day_multiplier) : '');
       const e: Record<string, { threshold: string; multiplier: string }> = {};
@@ -667,12 +669,14 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
       const r = await api.saveMemberSettings(Number(rate), {
         pointsMaxPct: maxPct.trim() === '' ? '' : Number(maxPct),
         pointsMaxYuan: maxYuan.trim() === '' ? '' : Number(maxYuan),
+        pointsMinOrderYuan: minOrder.trim() === '' ? '' : Number(minOrder),
         memberDay: memberDay.trim() === '' ? '' : Number(memberDay),
         memberDayMultiplier: memberDayMult.trim() === '' ? '' : Number(memberDayMult),
       });
       setRate(String(r.points_per_yuan_off));
       setMaxPct(r.points_max_pct != null ? String(r.points_max_pct) : '');
       setMaxYuan(r.points_max_yuan != null ? String(r.points_max_yuan) : '');
+      setMinOrder(r.points_min_order_yuan != null ? String(r.points_min_order_yuan) : '');
       setMemberDay(r.member_day != null ? String(r.member_day) : '');
       setMemberDayMult(r.member_day_multiplier != null ? String(r.member_day_multiplier) : '');
       props.toast('积分设置已保存');
@@ -773,13 +777,18 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
         <button className="btn btn-sm" type="button" onClick={() => void saveRate()}>保存</button>
         <span className="muted small">新比例只影响之后的订单，已结账订单按当时比例入账。</span>
       </div>
-      <div className="inline-row" style={{ gap: 8, marginBottom: 20 }}>
+      <div className="inline-row" style={{ gap: 8, marginBottom: 8 }}>
         <span className="small">抵扣上限：最高占抵扣基数</span>
         <input className="input" style={{ maxWidth: 90 }} type="number" min={0} max={100} placeholder="不限" value={maxPct} onChange={(e) => setMaxPct(e.target.value)} />
         <span className="small">%</span>
         <span className="small">，单笔封顶</span>
         <input className="input" style={{ maxWidth: 110 }} type="number" min={0} placeholder="不限" value={maxYuan} onChange={(e) => setMaxYuan(e.target.value)} />
         <span className="small">元（留空 = 不启用上限，点上方「保存」一并生效）</span>
+      </div>
+      <div className="inline-row" style={{ gap: 8, marginBottom: 20 }}>
+        <span className="small">使用门槛：订单满</span>
+        <input className="input" style={{ maxWidth: 110 }} type="number" min={0} placeholder="不限" value={minOrder} onChange={(e) => setMinOrder(e.target.value)} />
+        <span className="small">元（按抵扣基数，即先券后积分口径）才能使用积分抵扣（留空 = 不限制）</span>
       </div>
 
       <h2 className="section-title">赚分倍率（等级 / 会员日 / 活动 三者取最高，只乘积分不乘成长值）</h2>

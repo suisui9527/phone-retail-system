@@ -9,6 +9,7 @@ import api, {
   type Purchase,
   type PurchaseReturnOrder,
   type ReturnOrder,
+  type ReturnedSerial,
   type SerialTraceResult,
   type StockRow,
   type StocktakeDetail,
@@ -18,7 +19,7 @@ import api, {
 } from '../api';
 import { Empty, Modal } from '../components/ui';
 
-type SubTab = 'stock' | 'purchase' | 'transfer' | 'returns' | 'movements' | 'purchases' | 'trace' | 'types' | 'stale' | 'alerts';
+type SubTab = 'stock' | 'purchase' | 'transfer' | 'returns' | 'movements' | 'purchases' | 'trace' | 'types' | 'returned' | 'stale' | 'alerts';
 
 function isSerialManaged(p: Product): boolean {
   return p.serialManaged === true || p.hasSerial === true;
@@ -64,6 +65,7 @@ export default function InventoryPage(props: {
         <button type="button" className={tab === 'purchases' ? 'active' : ''} onClick={() => setTab('purchases')}>入库单</button>
         <button type="button" className={tab === 'trace' ? 'active' : ''} onClick={() => setTab('trace')}>串码轨迹</button>
         <button type="button" className={tab === 'types' ? 'active' : ''} onClick={() => setTab('types')}>机器类型</button>
+        <button type="button" className={tab === 'returned' ? 'active' : ''} onClick={() => setTab('returned')}>退货机转库存</button>
         <button type="button" className={tab === 'stale' ? 'active' : ''} onClick={() => setTab('stale')}>库龄积压</button>
         <button type="button" className={tab === 'alerts' ? 'active' : ''} onClick={() => setTab('alerts')}>
           库存预警{alertTotal > 0 ? <span className="tag tag-red" style={{ marginLeft: 6 }}>{alertTotal}</span> : null}
@@ -91,6 +93,7 @@ export default function InventoryPage(props: {
       )}
       {tab === 'trace' && <SerialTraceTab />}
       {tab === 'types' && <UnitTypesTab storeId={concreteStoreId} toast={toast} />}
+      {tab === 'returned' && <ReturnedSerialsTab storeId={storeId} toast={toast} />}
       {tab === 'stale' && <StaleTab toast={toast} />}
       {tab === 'alerts' && <AlertsTab stores={stores} storeId={storeId} toast={toast} />}
     </div>
@@ -2615,6 +2618,97 @@ function StocktakeDetailModal(props: { id: string; toast: (m: string) => void; o
 }
 
 /* ---------------- 库龄积压（第八批） ---------------- */
+
+/* ---------------- 退货机转库存（第二十七批） ----------------
+ * 销售退货回库的串码被置「售后中」隔离：数量在库但不可配串/销售。
+ * 在此勾选确认后清除隔离态恢复可售（与售后页「退货机转库存」共用同一组接口）。 */
+function ReturnedSerialsTab(props: { storeId: string; toast: (m: string) => void }) {
+  const [rows, setRows] = useState<ReturnedSerial[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const r = await api.returnedSerials(props.storeId);
+      setRows(r.serials || []);
+      setPicked(new Set());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '退货机列表加载失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [props.storeId]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const toggle = (serial: string) => {
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(serial)) next.delete(serial);
+      else next.add(serial);
+      return next;
+    });
+  };
+
+  const release = async () => {
+    if (!picked.size) return props.toast('请先勾选要转库存的退货机');
+    setBusy(true);
+    try {
+      const r = await api.releaseReturnedSerials([...picked]);
+      props.toast(`已确认 ${r.released} 台退货机转库存，恢复可售`);
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '转库存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (loading) return <div className="empty">正在加载退货机…</div>;
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="card" style={{ marginBottom: 12 }}>
+        <div className="bold" style={{ marginBottom: 6 }}>待转库存退货机（共 {rows.length} 台）</div>
+        <p className="small muted" style={{ margin: '0 0 10px' }}>
+          销售退货回库的机器会被先隔离：库存数量已回库，但系统配串会跳过、收银台也不能销售。检查无误后勾选确认转库存，才恢复正常可售。
+        </p>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button className="btn btn-red btn-sm" type="button" disabled={busy || !picked.size} onClick={() => void release()}>
+            确认转库存（已选 {picked.size} 台）
+          </button>
+          <button className="btn btn-sm" type="button" onClick={() => setPicked(new Set(rows.map((r) => r.serial)))}>全选</button>
+          <button className="btn btn-sm" type="button" onClick={() => void load()}>刷新</button>
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table className="tbl">
+          <thead>
+            <tr><th></th><th>串码</th><th>商品</th><th>门店</th><th>退货单号</th><th>退货时间</th></tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id}>
+                <td><input type="checkbox" checked={picked.has(r.serial)} onChange={() => toggle(r.serial)} /></td>
+                <td className="bold">{r.serial}</td>
+                <td>{r.product_name}</td>
+                <td>{r.store_name}</td>
+                <td>{r.return_no || '—'}</td>
+                <td>{r.returned_at ? new Date(r.returned_at).toLocaleString('zh-CN') : '—'}</td>
+              </tr>
+            ))}
+            {!rows.length && <tr><td colSpan={6}>暂无待转库存的退货机</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 function StaleTab(props: { toast: (m: string) => void }) {
   const [days, setDays] = useState(90);
