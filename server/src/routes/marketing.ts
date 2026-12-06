@@ -72,6 +72,40 @@ export function couponInValidity(coupon: any, today: string): boolean {
   return true;
 }
 
+/** 券的指定商品 id 集合（第十六批多选）：优先 productIds（JSON 数组字符串），回退旧 productId 单选。 */
+export function couponProductIds(coupon: any): string[] {
+  const raw = coupon?.productIds;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        const out = arr.map((x) => String(x)).filter(Boolean);
+        if (out.length) return out;
+      }
+    } catch { /* 落到单选回退 */ }
+  }
+  if (Array.isArray(raw) && raw.length) return raw.map((x: any) => String(x)).filter(Boolean);
+  return coupon?.productId ? [String(coupon.productId)] : [];
+}
+
+/**
+ * 会员券的生效限制（第十六批快照口径）：发放时已把模板限制快照到会员券，
+ * 改模板不影响已发券；快照为空（存量券）时回退模板现值。
+ * 返回一个只替换了限制字段（scope/productId/productIds/category/brand）的券对象，
+ * 面额/门槛/有效期等仍取模板现值。
+ */
+export function couponWithMemberRestriction(memberCoupon: any, coupon: any): any {
+  if (!memberCoupon || !memberCoupon.scopeSnap) return coupon;
+  return {
+    ...coupon,
+    scope: memberCoupon.scopeSnap,
+    productIds: memberCoupon.productIdsSnap ?? '',
+    productId: null,
+    category: memberCoupon.categorySnap ?? '',
+    brand: memberCoupon.brandSnap ?? '',
+  };
+}
+
 /**
  * 发一张券到会员账户（指定发放/按等级/领券中心/新人礼/推荐/抽奖/买即赠共用）：
  * 校验券启用、总量与每人限领；不满足返回 false（不抛错，由调用方计 skipped）。
@@ -113,6 +147,11 @@ export async function grantCouponToMember(
     sourceLabel,
     grantOrderId,
     grantedBy,
+    // 使用产品限制快照（第十六批）：发放这一刻的模板限制，之后改模板不影响这张已发券
+    scopeSnap: coupon.scope ?? 'all',
+    productIdsSnap: typeof coupon.productIds === 'string' ? coupon.productIds : '',
+    categorySnap: coupon.category ?? '',
+    brandSnap: coupon.brand ?? '',
   });
   return true;
 }
@@ -137,16 +176,19 @@ async function requireMember(q: any, tid: string, memberId: string) {
   return rows[0];
 }
 
-/** 券对一单的适用金额基数：全场=整单小计；指定商品=该商品行金额；指定品类=该品类行金额。 */
+/** 券对一单的适用金额基数：全场=整单小计；指定商品（多选）/指定品类/指定品牌=对应行金额。 */
 export function calcCouponDiscountYuan(
   coupon: any,
-  items: { productId: string; category: string; qty: number; priceYuan: number }[],
+  items: { productId: string; category: string; brand?: string; qty: number; priceYuan: number }[],
 ): number {
   let base = 0;
   if (coupon.scope === 'product') {
-    base = items.filter((i) => i.productId === coupon.productId).reduce((a, i) => a + i.priceYuan * i.qty, 0);
+    const ids = new Set(couponProductIds(coupon));
+    base = items.filter((i) => ids.has(i.productId)).reduce((a, i) => a + i.priceYuan * i.qty, 0);
   } else if (coupon.scope === 'category') {
     base = items.filter((i) => i.category === coupon.category).reduce((a, i) => a + i.priceYuan * i.qty, 0);
+  } else if (coupon.scope === 'brand') {
+    base = items.filter((i) => (i.brand ?? '') === (coupon.brand ?? '')).reduce((a, i) => a + i.priceYuan * i.qty, 0);
   } else {
     base = items.reduce((a, i) => a + i.priceYuan * i.qty, 0);
   }
@@ -183,7 +225,8 @@ export async function validateMemberCouponForCheckout(
   const coupon = await requireCoupon(q, tenantId, memberCoupon.couponId);
   if (!coupon.active) fail('这张优惠券已停用，不能使用');
   if (!couponInValidity(coupon, today)) fail('这张优惠券不在有效期内');
-  return { memberCoupon, coupon };
+  // 限制字段以会员券快照为准（第十六批）：改模板不影响已发券；存量券无快照时即模板现值
+  return { memberCoupon, coupon: couponWithMemberRestriction(memberCoupon, coupon) };
 }
 
 /** checkout 用：把一张会员持券标记为已核销（供 checkout 结算成功后调用）。 */
@@ -457,6 +500,8 @@ function couponOut(c: any, issued = 0, used = 0) {
     thresholdYuan: num(c.thresholdAmount),
     scope: c.scope,
     productId: c.productId,
+    productIds: couponProductIds(c),
+    brand: c.brand ?? '',
     category: c.category,
     totalQty: num(c.totalQty),
     perMemberLimit: num(c.perMemberLimit),
@@ -509,15 +554,24 @@ marketingRouter.post(
     const kind = s(b.kind) || 'full';
     if (!['full', 'cash', 'discount'].includes(kind)) fail('券类型只能是 full / cash / discount');
     const scope = s(b.scope) || 'all';
-    if (!['all', 'product', 'category'].includes(scope)) fail('适用范围只能是 all / product / category');
-    const productId = idOrNull(b.productId);
-    if (scope === 'product' && !productId) fail('指定商品范围时请填写商品 id');
+    if (!['all', 'product', 'category', 'brand'].includes(scope)) fail('适用范围只能是 all / product / category / brand');
+    // 指定商品：多选（第十六批）。兼容旧入参 productId 单选。
+    const toIdList = (v: any): string[] =>
+      Array.isArray(v) ? [...new Set<string>(v.map((x: any) => String(x)).filter((x: string) => !!x))] : [];
+    let productIdList: string[] = toIdList(b.productIds).length ? toIdList(b.productIds) : toIdList(b.product_ids);
+    const legacyProductId = idOrNull(b.productId);
+    if (scope === 'product') {
+      if (!productIdList.length && legacyProductId) productIdList = [legacyProductId];
+      if (!productIdList.length) fail('指定商品范围时请选择至少一个商品');
+    }
     if (scope === 'category' && !s(b.category)) fail('指定品类范围时请填写品类');
-    if (productId) {
+    if (scope === 'brand' && !s(b.brand)) fail('指定品牌范围时请填写品牌');
+    const productId = scope === 'product' ? (productIdList[0] ?? null) : legacyProductId;
+    for (const pid of productIdList) {
       const p = await db
         .select()
         .from(products)
-        .where(and(eq(products.id, productId), eq(products.tenantId, tid)))
+        .where(and(eq(products.id, pid), eq(products.tenantId, tid)))
         .limit(1);
       if (!p.length) fail('适用商品不存在', 404);
     }
@@ -532,6 +586,8 @@ marketingRouter.post(
       thresholdAmount: yuan(b.thresholdYuan).toFixed(2),
       scope,
       productId,
+      productIds: scope === 'product' ? JSON.stringify(productIdList) : '',
+      brand: scope === 'brand' ? s(b.brand) : '',
       category: s(b.category),
       totalQty: Math.max(0, Math.floor(num(b.totalQty))),
       perMemberLimit: Math.max(0, Math.floor(num(b.perMemberLimit))),
@@ -671,7 +727,14 @@ marketingRouter.get(
       : [];
     const couponMap = new Map(coupons.map((c: any) => [c.id, c]));
     const memberMap = new Map(mems.map((m: any) => [m.id, m]));
-    const prodIds = [...new Set(coupons.map((c: any) => c.productId).filter(Boolean))];
+    const prodIds = [
+      ...new Set(
+        rows.flatMap((r: any) => {
+          const c = couponMap.get(r.couponId);
+          return c ? couponProductIds(couponWithMemberRestriction(r, c)) : [];
+        }),
+      ),
+    ];
     const prods = prodIds.length
       ? await db.select().from(products).where(inArray(products.id, prodIds))
       : [];
@@ -679,12 +742,16 @@ marketingRouter.get(
     const effectiveStatus = (r: any, c: any): string => {
       if (r.status === 'used') return 'used';
       if (r.status === 'disabled') return 'disabled';
+      if (c && c.validFrom && today < c.validFrom) return 'pending';
       if (c && c.validTo && today > c.validTo) return 'expired';
       return 'unused';
     };
     let out = rows.map((r: any) => {
       const c = couponMap.get(r.couponId);
       const m = memberMap.get(r.memberId);
+      // 限制字段以会员券快照为准（第十六批），与结账校验同一口径
+      const eff = c ? couponWithMemberRestriction(r, c) : null;
+      const effProductIds = eff ? couponProductIds(eff) : [];
       return {
         id: r.id,
         couponId: r.couponId,
@@ -694,10 +761,13 @@ marketingRouter.get(
         valueYuan: num(c?.valueAmount),
         rateBp: num(c?.rateBp),
         thresholdYuan: num(c?.thresholdAmount),
-        scope: c?.scope ?? '',
-        productId: c?.productId ?? null,
-        productName: c?.productId ? productMap.get(c.productId) ?? '' : '',
-        category: c?.category ?? '',
+        scope: eff?.scope ?? '',
+        productId: effProductIds[0] ?? null,
+        productIds: effProductIds,
+        productName: effProductIds.length ? productMap.get(effProductIds[0]) ?? '' : '',
+        productNames: effProductIds.map((pid) => productMap.get(pid) ?? '').filter(Boolean),
+        brand: eff?.brand ?? '',
+        category: eff?.category ?? '',
         validFrom: c?.validFrom ?? '',
         validTo: c?.validTo ?? '',
         memberId: r.memberId,

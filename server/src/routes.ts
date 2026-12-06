@@ -78,6 +78,7 @@ import {
   applyGiftRulesForOrder,
   applyNewMemberRewards,
   calcCouponDiscountYuan,
+  couponProductIds,
   getActiveFlashForProducts,
   markMemberCouponUsed,
   marketingRouter,
@@ -177,13 +178,16 @@ function localDateStr(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** 券适用金额基数：全场=整单小计；指定商品/品类=对应行金额（与 marketing.ts 的 calcCouponDiscountYuan 同口径）。 */
-function couponBase(coupon: any, lines: { productId: string; category: string; qty: number; priceYuan: number }[]): number {
+/** 券适用金额基数：全场=整单小计；指定商品（多选）/品类/品牌=对应行金额（与 marketing.ts 的 calcCouponDiscountYuan 同口径）。 */
+function couponBase(coupon: any, lines: { productId: string; category: string; brand?: string; qty: number; priceYuan: number }[]): number {
   let base = 0;
   if (coupon.scope === 'product') {
-    base = lines.filter((i) => i.productId === coupon.productId).reduce((a, i) => a + i.priceYuan * i.qty, 0);
+    const ids = new Set(couponProductIds(coupon));
+    base = lines.filter((i) => ids.has(i.productId)).reduce((a, i) => a + i.priceYuan * i.qty, 0);
   } else if (coupon.scope === 'category') {
     base = lines.filter((i) => i.category === coupon.category).reduce((a, i) => a + i.priceYuan * i.qty, 0);
+  } else if (coupon.scope === 'brand') {
+    base = lines.filter((i) => (i.brand ?? '') === (coupon.brand ?? '')).reduce((a, i) => a + i.priceYuan * i.qty, 0);
   } else {
     base = lines.reduce((a, i) => a + i.priceYuan * i.qty, 0);
   }
@@ -2960,7 +2964,7 @@ router.post(
     const flashRemain = new Map<string, { flashId: string; flashPriceYuan: number; remain: number }>();
     for (const f of flashes) flashRemain.set(f.productId, { flashId: f.flashId, flashPriceYuan: f.flashPriceYuan, remain: f.remainingQty });
     // 校验商品 / 库存 / 串号，并按抢购价拆分行（抢购行与原价行分开记）
-    const effLines: { productId: string; category: string; qty: number; priceYuan: number; serials: string[] }[] = [];
+    const effLines: { productId: string; category: string; brand: string; qty: number; priceYuan: number; serials: string[] }[] = [];
     const flashUsed: { flashId: string; qty: number }[] = [];
     for (const it of items) {
       if (!it.productId || !Number.isInteger(it.qty) || it.qty <= 0 || num(it.price) < 0) return err(res, 400, '订单明细不正确');
@@ -2985,11 +2989,11 @@ router.post(
       const nFlash = fl ? Math.min(fl.remain, it.qty) : 0;
       if (fl && nFlash > 0) fl.remain -= nFlash;
       if (nFlash > 0 && fl) {
-        effLines.push({ productId: it.productId, category: pr[0].category || '', qty: nFlash, priceYuan: fl.flashPriceYuan, serials: ss.slice(0, nFlash) });
+        effLines.push({ productId: it.productId, category: pr[0].category || '', brand: pr[0].brand || '', qty: nFlash, priceYuan: fl.flashPriceYuan, serials: ss.slice(0, nFlash) });
         flashUsed.push({ flashId: fl.flashId, qty: nFlash });
       }
       if (it.qty - nFlash > 0) {
-        effLines.push({ productId: it.productId, category: pr[0].category || '', qty: it.qty - nFlash, priceYuan: round2(num(it.price)), serials: ss.slice(nFlash) });
+        effLines.push({ productId: it.productId, category: pr[0].category || '', brand: pr[0].brand || '', qty: it.qty - nFlash, priceYuan: round2(num(it.price)), serials: ss.slice(nFlash) });
       }
     }
     let subtotal = 0;
@@ -3001,7 +3005,13 @@ router.post(
       const todayStr = typeof today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(today) ? today : localDateStr();
       const { coupon } = await validateMemberCouponForCheckout(db, tid, String(memberCouponId), member.id, todayStr);
       const base = couponBase(coupon, effLines);
-      if (base <= 0) return err(res, 400, '购物车里没有这张券适用的商品');
+      if (base <= 0) {
+        // 使用产品限制不满足时给明确中文提示（第十六批）
+        if (coupon.scope === 'product') return err(res, 400, '这张券只能用于购买指定商品');
+        if (coupon.scope === 'category') return err(res, 400, '这张券只能用于购买指定品类的商品');
+        if (coupon.scope === 'brand') return err(res, 400, '这张券只能用于购买指定品牌的商品');
+        return err(res, 400, '购物车里没有这张券适用的商品');
+      }
       if (num(coupon.thresholdAmount) > 0 && base < num(coupon.thresholdAmount))
         return err(res, 400, `这张券需满 ${num(coupon.thresholdAmount)} 元才能用（当前适用金额 ${base} 元）`);
       couponDiscount = calcCouponDiscountYuan(coupon, effLines);

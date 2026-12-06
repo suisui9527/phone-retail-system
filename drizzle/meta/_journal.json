@@ -112,6 +112,13 @@
       "when": 1796552513404,
       "tag": "0015_rent_rule_threshold_metric",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1796554328641,
+      "tag": "0016_batch16_coupon_product_restriction",
+      "breakpoints": true
     }
   ],
   "version": "7"

@@ -38,6 +38,8 @@ interface CartLine {
   productId: string;
   name: string;
   spec?: string;
+  category?: string;
+  brand?: string;
   price: number;
   qty: number;
   serial?: string;
@@ -168,11 +170,11 @@ export default function PosPage(props: {
     const today = todayLocal();
     void apiRaw
       .get<R>(`/api/marketing/list-member-coupons?memberId=${encodeURIComponent(member.id)}&status=unused&today=${today}&limit=100`)
-      .then((r) => setMemberCoupons(asArray<R>(r)))
+      .then((r) => setMemberCoupons(asArray<R>((r as R)?.coupons)))
       .catch(() => setMemberCoupons([]));
     void apiRaw
       .get<R>(`/api/marketing/list-bookings?memberId=${encodeURIComponent(member.id)}&status=booked&limit=100`)
-      .then((r) => setBookings(asArray<R>(r)))
+      .then((r) => setBookings(asArray<R>((r as R)?.bookings)))
       .catch(() => setBookings([]));
   }, [member]);
 
@@ -223,6 +225,8 @@ export default function PosPage(props: {
           productId: p.id,
           name: p.name,
           spec: p.spec,
+          category: p.category,
+          brand: p.brand,
           price: unitPrice(p),
           qty: 1,
           serialManaged: false,
@@ -239,6 +243,8 @@ export default function PosPage(props: {
         productId: p.id,
         name: p.name,
         spec: p.spec,
+        category: p.category,
+        brand: p.brand,
         price: unitPrice(p),
         qty: 1,
         serial,
@@ -607,14 +613,39 @@ export default function PosPage(props: {
                   onChange={(e) => setMemberCouponId(e.target.value)}
                 >
                   <option value="">不使用</option>
-                  {memberCoupons.map((c) => (
-                    <option key={rs(c, 'id')} value={rs(c, 'id')}>
-                      {rs(c, 'couponName', 'coupon_name', 'name')}
-                      {rn(c, 'valueYuan', 'value_cents', 'faceYuan', 'face_cents') > 0
-                        ? ` · 面额 ${fmtMoney(rn(c, 'valueYuan', 'value_cents', 'faceYuan', 'face_cents'))}`
-                        : ''}
-                    </option>
-                  ))}
+                  {memberCoupons.map((c) => {
+                    // 按当前购物车评估使用产品限制/门槛（与服务端 couponBase 同口径），不可用的标注原因并禁选
+                    const scope = rs(c, 'scope');
+                    const idArr = Array.isArray(c.productIds)
+                      ? (c.productIds as unknown[]).map((x) => String(x))
+                      : rs(c, 'productId', 'product_id')
+                        ? [rs(c, 'productId', 'product_id')]
+                        : [];
+                    let base = 0;
+                    for (const line of cart) {
+                      const amt = line.price * line.qty;
+                      if (scope === 'product') { if (idArr.includes(line.productId)) base += amt; }
+                      else if (scope === 'category') { if ((line.category || '') === rs(c, 'category')) base += amt; }
+                      else if (scope === 'brand') { if ((line.brand || '') === rs(c, 'brand')) base += amt; }
+                      else base += amt;
+                    }
+                    const threshold = rn(c, 'thresholdYuan', 'threshold_cents', 'thresholdAmount');
+                    let reason = '';
+                    if (base <= 0) {
+                      reason = scope === 'product' ? '仅限指定商品' : scope === 'category' ? '仅限指定品类' : scope === 'brand' ? '仅限指定品牌' : '购物车无适用商品';
+                    } else if (threshold > 0 && base < threshold) {
+                      reason = `适用金额未达门槛 ${fmtMoney(threshold)}`;
+                    }
+                    return (
+                      <option key={rs(c, 'id')} value={rs(c, 'id')} disabled={!!reason}>
+                        {rs(c, 'couponName', 'coupon_name', 'name')}
+                        {rn(c, 'valueYuan', 'value_cents', 'faceYuan', 'face_cents') > 0
+                          ? ` · 面额 ${fmtMoney(rn(c, 'valueYuan', 'value_cents', 'faceYuan', 'face_cents'))}`
+                          : ''}
+                        {reason ? `（${reason}，不可用）` : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             )}
@@ -698,7 +729,7 @@ export default function PosPage(props: {
       )}
 
       {success && (
-        <Modal title="收款成功" onClose={continueBilling}>
+        <Modal title="收款成功" onClose={continueBilling} dismissable>
           <div className="success-box">
             <div className="big">✓ 结算完成</div>
             <div className="order-no">单号：{success.orderNo}</div>

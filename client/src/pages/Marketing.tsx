@@ -129,6 +129,19 @@ function CouponsSection(_props: { toast: (m: string) => void }) {
           { label: '类型', render: (r) => COUPON_KIND[str(r, 'kind')] || str(r, 'kind') || '—' },
           { label: '面值', num: true, render: (r) => (str(r, 'kind') === 'discount' ? `${num(r, 'rate_bp', 'rateBp') / 100} 折` : yuanOf(r, 'value_cents', 'valueYuan')) },
           { label: '门槛', num: true, render: (r) => yuanOf(r, 'threshold_cents', 'thresholdYuan') },
+          {
+            label: '使用限制',
+            render: (r) => {
+              const sc = str(r, 'scope');
+              if (sc === 'product') {
+                const ids = Array.isArray(r.productIds) ? (r.productIds as unknown[]) : [];
+                return `指定商品 ${ids.length} 个`;
+              }
+              if (sc === 'category') return `品类：${str(r, 'category') || '—'}`;
+              if (sc === 'brand') return `品牌：${str(r, 'brand') || '—'}`;
+              return '不限';
+            },
+          },
           { label: '总量', render: (r) => (num(r, 'total_qty', 'totalQty') === 0 ? '不限' : String(num(r, 'total_qty', 'totalQty'))) },
           { label: '已发放', render: (r) => String(num(r, 'issuedCount', 'issued_count')) },
           { label: '已核销', render: (r) => String(num(r, 'usedCount', 'used_count')) },
@@ -205,12 +218,41 @@ function CouponForm(props: { initial: R | null; onClose: () => void; onSaved: ()
   const [validFrom, setValidFrom] = useState(str(props.initial, 'valid_from', 'validFrom'));
   const [validTo, setValidTo] = useState(str(props.initial, 'valid_to', 'validTo'));
   const [claimable, setClaimable] = useState(props.initial?.claimable !== false);
+  // 使用产品限制（第十六批）：不限 / 指定商品（多选）/ 指定品类 / 指定品牌
+  const [scope, setScope] = useState(str(props.initial, 'scope') || 'all');
+  const [productIds, setProductIds] = useState<string[]>(() => {
+    const raw = (props.initial as R | null)?.productIds;
+    if (Array.isArray(raw)) return raw.map((x) => String(x)).filter(Boolean);
+    const single = str(props.initial, 'product_id', 'productId');
+    return single ? [single] : [];
+  });
+  const [category, setCategory] = useState(str(props.initial, 'category'));
+  const [brand, setBrand] = useState(str(props.initial, 'brand'));
+  const [products, setProducts] = useState<R[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void apiRaw.get<R>('/api/products').then((r) => setProducts(arrOf(r))).catch(() => setProducts([]));
+  }, []);
+  const brandOptions = [...new Set(products.map((p) => str(p, 'brand')).filter(Boolean))];
+  const toggleProduct = (id: string) =>
+    setProductIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
       setError('请填写优惠券名称');
+      return;
+    }
+    if (scope === 'product' && productIds.length === 0) {
+      setError('请选择至少一个指定商品');
+      return;
+    }
+    if (scope === 'category' && !category) {
+      setError('请选择指定品类');
+      return;
+    }
+    if (scope === 'brand' && !brand.trim()) {
+      setError('请填写指定品牌');
       return;
     }
     setBusy(true);
@@ -222,7 +264,10 @@ function CouponForm(props: { initial: R | null; onClose: () => void; onSaved: ()
         valueYuan: kind === 'discount' ? 0 : Number(value) || 0,
         rateBp: kind === 'discount' ? Math.round(Number(rate) * 100) : undefined,
         thresholdYuan: Number(threshold) || 0,
-        scope: 'all',
+        scope,
+        ...(scope === 'product' ? { productIds } : {}),
+        ...(scope === 'category' ? { category } : {}),
+        ...(scope === 'brand' ? { brand: brand.trim() } : {}),
         totalQty: Number(totalQty) || 0,
         perMemberLimit: Number(perLimit) || 0,
         validFrom: validFrom || undefined, validTo: validTo || undefined,
@@ -283,6 +328,59 @@ function CouponForm(props: { initial: R | null; onClose: () => void; onSaved: ()
             <label><input type="checkbox" checked={claimable} onChange={(e) => setClaimable(e.target.checked)} /> 开放自领（领券中心）</label>
           </div>
         </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>使用产品限制</label>
+            <select className="select" value={scope} onChange={(e) => setScope(e.target.value)}>
+              <option value="all">不限（全场可用）</option>
+              <option value="product">指定商品</option>
+              <option value="category">指定品类</option>
+              <option value="brand">指定品牌</option>
+            </select>
+          </div>
+          {scope === 'category' && (
+            <div className="field">
+              <label>指定品类 *</label>
+              <select className="select" value={category} onChange={(e) => setCategory(e.target.value)}>
+                <option value="">请选择</option>
+                {['手机', '平板', '配件', '穿戴设备', '服务', '其他'].map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            </div>
+          )}
+          {scope === 'brand' && (
+            <div className="field">
+              <label>指定品牌 *</label>
+              <input className="input" list="coupon-brand-list" value={brand} onChange={(e) => setBrand(e.target.value)} placeholder="如：华为" />
+              <datalist id="coupon-brand-list">
+                {brandOptions.map((b) => (
+                  <option key={b} value={b} />
+                ))}
+              </datalist>
+            </div>
+          )}
+        </div>
+        {scope === 'product' && (
+          <div className="field">
+            <label>指定商品 *（可多选，已选 {productIds.length} 个）</label>
+            <div style={{ maxHeight: 160, overflowY: 'auto', border: '1px solid var(--border, #ddd)', borderRadius: 6, padding: 8 }}>
+              {products.length === 0 && <span className="small muted">暂无商品</span>}
+              {products.map((p) => (
+                <label key={str(p, 'id')} style={{ display: 'block', padding: '2px 0' }}>
+                  <input
+                    type="checkbox"
+                    checked={productIds.includes(str(p, 'id'))}
+                    onChange={() => toggleProduct(str(p, 'id'))}
+                  />{' '}
+                  {str(p, 'name')}
+                  {str(p, 'brand') ? ` · ${str(p, 'brand')}` : ''}
+                  {str(p, 'category') ? ` · ${str(p, 'category')}` : ''}
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="form-grid">
           <div className="field">
             <label>有效期开始</label>

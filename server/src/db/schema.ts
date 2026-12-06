@@ -1485,8 +1485,10 @@ export const mktCoupons = pgTable('mkt_coupons', {
   valueAmount: numeric('value_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 满减/代金面额
   rateBp: integer('rate_bp').default(0).notNull(), // 折扣券折扣（万分比，如 8500 = 85 折）
   thresholdAmount: numeric('threshold_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 使用门槛，0 = 无门槛
-  scope: varchar('scope', { length: 16 }).default('all').notNull(), // all | product | category
+  scope: varchar('scope', { length: 16 }).default('all').notNull(), // all | product | category | brand（第十六批加 brand）
   productId: uuid('product_id'),
+  productIds: text('product_ids').default('').notNull(), // 指定商品多选（第十六批）：JSON 数组字符串；空 = 回退 productId 单选
+  brand: varchar('brand', { length: 255 }).default('').notNull(), // 指定品牌（第十六批，scope=brand 时用）
   category: varchar('category', { length: 64 }).default('').notNull(),
   totalQty: integer('total_qty').default(0).notNull(), // 0 = 不限总量
   perMemberLimit: integer('per_member_limit').default(0).notNull(), // 0 = 不限每人
@@ -1503,6 +1505,11 @@ export const mktMemberCoupons = pgTable('mkt_member_coupons', {
   couponId: uuid('coupon_id').notNull(),
   memberId: uuid('member_id').notNull(),
   status: varchar('status', { length: 32 }).default('unused').notNull(), // unused | used | disabled（过期按券有效期实时判定）
+  // 使用产品限制快照（第十六批）：发放时从券模板快照，改模板不影响已发券；scopeSnap 为空 = 存量券，回退模板现值
+  scopeSnap: varchar('scope_snap', { length: 16 }).default('').notNull(),
+  productIdsSnap: text('product_ids_snap').default('').notNull(),
+  categorySnap: varchar('category_snap', { length: 64 }).default('').notNull(),
+  brandSnap: varchar('brand_snap', { length: 255 }).default('').notNull(),
   source: varchar('source', { length: 32 }).default('manual').notNull(), // manual | level | claim | gift | newmember | referral | lottery
   sourceLabel: varchar('source_label', { length: 255 }).default('').notNull(),
   grantedBy: varchar('granted_by', { length: 255 }).default('').notNull(),
