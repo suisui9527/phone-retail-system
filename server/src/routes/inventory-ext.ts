@@ -34,7 +34,7 @@ import {
   tenantSettings,
   transferOrders,
 } from '../db/schema';
-import { fail, postFlow, serialStatusLabel, tenant, wrap } from './common';
+import { allocateSerials, fail, postFlow, serialStatusLabel, tenant, wrap } from './common';
 
 export const inventoryExtRouter = express.Router();
 inventoryExtRouter.use(requireAuth);
@@ -156,6 +156,23 @@ inventoryExtRouter.get(
         age_days: ageDaysOf(r.createdAt), created_at: iso(r.createdAt),
       })),
     });
+  }),
+);
+
+/* ---------------- 系统配串（第二十批）：POS 按库龄最长自动分配 ----------------
+ * exclude：购物车已占用的串码（逗号分隔），依次往后分配；返回 serials 不足 qty 时前端提示库存不足。 */
+inventoryExtRouter.get(
+  '/inventory/allocate-serials',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (!req.query.storeId || !req.query.productId) fail('请传 storeId 与 productId');
+    await needStore(tid, req.query.storeId);
+    await needProduct(tid, req.query.productId);
+    const qty = Math.max(1, Math.floor(Number(req.query.qty) || 1));
+    const exclude = s(req.query.exclude).split(',').map((x) => x.trim()).filter(Boolean);
+    const serials = await allocateSerials(db, tid, String(req.query.storeId), String(req.query.productId), qty, exclude);
+    return res.json({ serials, short: serials.length < qty });
   }),
 );
 

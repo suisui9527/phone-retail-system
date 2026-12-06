@@ -8,7 +8,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { err, num, requireTenant, round2 } from '../auth';
 import { db } from '../db';
-import { opLogs, serials, serialStatusEvents, stores } from '../db/schema';
+import { opLogs, purchaseReturnItems, purchaseReturns, returnOrders, serials, serialStatusEvents, stores, transferOrders } from '../db/schema';
 
 export { and, desc, eq, gte, inArray, lte, sql };
 export { db, err, num, round2 };
@@ -394,6 +394,69 @@ export async function setSerialBizStatus(
     sourceId: opts.sourceId ?? null,
     remark: opts.remark ?? null,
   });
+}
+
+/* ---------------- 强制配串（第二十批，用户强制规则） ---------------- */
+
+function parseSerialsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.map((x) => String(x)).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 被待确认单据锁定的串码集合：调拨/退库 pending 单的 serials + 采购退货 pending 单明细 serials。 */
+export async function lockedSerialSetCommon(q: any, tid: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const [t, r] = await Promise.all([
+    q.select().from(transferOrders).where(and(eq(transferOrders.tenantId, tid), eq(transferOrders.status, 'pending'))),
+    q.select().from(returnOrders).where(and(eq(returnOrders.tenantId, tid), eq(returnOrders.status, 'pending'))),
+  ]);
+  for (const o of [...t, ...r]) for (const s of parseSerialsJson(o.serials)) out.add(s);
+  const prs = await q.select().from(purchaseReturns).where(and(eq(purchaseReturns.tenantId, tid), eq(purchaseReturns.status, 'pending')));
+  if (prs.length) {
+    const items = await q.select().from(purchaseReturnItems).where(inArray(purchaseReturnItems.returnId, prs.map((x: any) => x.id)));
+    for (const it of items) for (const s of parseSerialsJson(it.serials)) out.add(s);
+  }
+  return out;
+}
+
+/** 系统配串：该店该商品在库、业务态为空、未被待确认单锁定的串码，按入库时间（库龄）从长到短取前 qty 台。
+ *  POS 展示与结账校验共用同一口径，保证「显示的分配」与「服务端认的分配」一致。 */
+export async function allocateSerials(
+  q: any,
+  tid: string,
+  storeId: string,
+  productId: string,
+  qty: number,
+  exclude: string[] = [],
+): Promise<string[]> {
+  if (qty <= 0) return [];
+  const locked = await lockedSerialSetCommon(q, tid);
+  const ex = new Set(exclude);
+  const rows = await q
+    .select()
+    .from(serials)
+    .where(
+      and(
+        eq(serials.tenantId, tid),
+        eq(serials.storeId, storeId),
+        eq(serials.productId, productId),
+        eq(serials.status, 'in_stock'),
+        eq(serials.bizStatus, ''),
+      ),
+    )
+    .orderBy(serials.createdAt);
+  const picked: string[] = [];
+  for (const r of rows) {
+    if (locked.has(r.serial) || ex.has(r.serial)) continue;
+    picked.push(r.serial);
+    if (picked.length >= qty) break;
+  }
+  return picked;
 }
 
 /* ---------------- 操作日志（第十一批） ---------------- */

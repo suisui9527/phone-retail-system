@@ -10,6 +10,7 @@ import api, {
   type Staff,
   type StockRow,
   type Store,
+  type AuthUser,
 } from '../api';
 import { Empty, Modal } from '../components/ui';
 
@@ -44,6 +45,7 @@ interface CartLine {
   qty: number;
   serial?: string;
   serialManaged: boolean;
+  serialOverrideReason?: string; // 管理员改配原因（第二十批）
 }
 
 function isSerialManaged(p: Product): boolean {
@@ -72,7 +74,17 @@ export default function PosPage(props: {
   const [error, setError] = useState('');
 
   const [cart, setCart] = useState<CartLine[]>([]);
-  const [serialPicker, setSerialPicker] = useState<Product | null>(null);
+  // 强制配串（第二十批）：打开的是「系统分配结果」弹窗，而非自由选串
+  const [serialPicker, setSerialPicker] = useState<{ product: Product; allocated: string } | null>(null);
+  const [allocating, setAllocating] = useState(false);
+  const [showReassign, setShowReassign] = useState(false);
+  const [reassignSerial, setReassignSerial] = useState('');
+  const [reassignReason, setReassignReason] = useState('');
+  const [auth, setAuth] = useState<AuthUser | null>(null);
+  useEffect(() => {
+    api.authState().then(setAuth).catch(() => undefined);
+  }, []);
+  const isAdmin = auth?.role !== 'store_admin';
 
   const [memberPhone, setMemberPhone] = useState('');
   const [member, setMember] = useState<Member | null>(null);
@@ -208,7 +220,23 @@ export default function PosPage(props: {
       return;
     }
     if (isSerialManaged(p)) {
-      setSerialPicker(p);
+      // 系统按库龄最长自动配串（第二十批）：购物车已占用的串码依次往后排
+      const exclude = cart.filter((c) => c.productId === p.id && c.serial).map((c) => c.serial!);
+      setAllocating(true);
+      api
+        .allocateSerials(activeStoreId, p.id, 1, exclude)
+        .then((r) => {
+          if (!r.serials.length) {
+            toast('该商品在本店暂无可分配串码（在库不足，或都在待确认单据中锁定）');
+            return;
+          }
+          setShowReassign(false);
+          setReassignSerial('');
+          setReassignReason('');
+          setSerialPicker({ product: p, allocated: r.serials[0] });
+        })
+        .catch((e) => toast(e instanceof Error ? e.message : '配串失败'))
+        .finally(() => setAllocating(false));
       return;
     }
     setCart((prev) => {
@@ -235,7 +263,7 @@ export default function PosPage(props: {
     });
   };
 
-  const pickSerial = (p: Product, serial: string) => {
+  const pickSerial = (p: Product, serial: string, overrideReason?: string) => {
     setCart((prev) => [
       ...prev,
       {
@@ -249,6 +277,7 @@ export default function PosPage(props: {
         qty: 1,
         serial,
         serialManaged: true,
+        ...(overrideReason ? { serialOverrideReason: overrideReason } : {}),
       },
     ]);
     setSerialPicker(null);
@@ -335,6 +364,7 @@ export default function PosPage(props: {
           qty: c.qty,
           price: c.price,
           ...(c.serial ? { serial: c.serial } : {}),
+          ...(c.serialOverrideReason ? { serialOverrideReason: c.serialOverrideReason } : {}),
         })),
         ...(member ? { memberPhone: member.phone } : {}),
         ...(discountNum > 0 ? { discount: discountNum } : {}),
@@ -468,6 +498,7 @@ export default function PosPage(props: {
                   <span className="bold">
                     {c.name}
                     {c.serial && <span className="muted small"> · IMEI {c.serial}</span>}
+                    {c.serialOverrideReason && <span className="red small"> · 已改配（{c.serialOverrideReason}）</span>}
                   </span>
                   <span className="bold">{fmtMoney(c.price * c.qty)}</span>
                 </div>
@@ -706,25 +737,57 @@ export default function PosPage(props: {
       </div>
 
       {serialPicker && (
-        <Modal title={`选择串号 — ${serialPicker.name}`} onClose={() => setSerialPicker(null)}>
-          {(() => {
-            const list = availableSerials(serialPicker.id);
-            if (list.length === 0) {
-              return <Empty text="该商品在本店暂无在库串号。" />;
-            }
-            return (
-              <div className="serial-list">
-                {list.map((s) => (
-                  <div className="serial-item" key={s}>
-                    <span style={{ wordBreak: 'break-all' }}>IMEI {s}</span>
-                    <button className="btn btn-sm btn-red" type="button" onClick={() => pickSerial(serialPicker, s)}>
-                      选择
-                    </button>
-                  </div>
-                ))}
+        <Modal title={`系统配串 — ${serialPicker.product.name}`} onClose={() => setSerialPicker(null)}>
+          <div>
+            <p className="muted" style={{ lineHeight: 1.7 }}>
+              系统已按<strong>库龄最长优先</strong>自动分配串码，请按此串码取机销售（不可自由改选）：
+            </p>
+            <div className="success-box" style={{ margin: '10px 0' }}>
+              <div className="big" style={{ wordBreak: 'break-all' }}>IMEI {serialPicker.allocated}</div>
+            </div>
+            <button
+              className="btn btn-red btn-block"
+              type="button"
+              onClick={() => pickSerial(serialPicker.product, serialPicker.allocated)}
+            >
+              确认取机，加入购物车
+            </button>
+            {isAdmin && !showReassign && (
+              <button className="btn btn-block" type="button" style={{ marginTop: 8 }} onClick={() => setShowReassign(true)}>
+                改配其他串码（管理员）
+              </button>
+            )}
+            {isAdmin && showReassign && (
+              <div style={{ marginTop: 12 }}>
+                <label className="small muted">改配串码（本店在库）</label>
+                <select className="input" value={reassignSerial} onChange={(e) => setReassignSerial(e.target.value)}>
+                  <option value="">请选择要改配的串码…</option>
+                  {availableSerials(serialPicker.product.id)
+                    .filter((x) => x !== serialPicker.allocated)
+                    .map((x) => (
+                      <option key={x} value={x}>{x}</option>
+                    ))}
+                </select>
+                <label className="small muted" style={{ marginTop: 8, display: 'block' }}>改配原因（必填，写入操作日志）</label>
+                <input
+                  className="input"
+                  placeholder="如：分配的机器外包装破损，先卖另一台"
+                  value={reassignReason}
+                  onChange={(e) => setReassignReason(e.target.value)}
+                />
+                <button
+                  className="btn btn-block"
+                  type="button"
+                  style={{ marginTop: 8 }}
+                  disabled={!reassignSerial || !reassignReason.trim()}
+                  onClick={() => pickSerial(serialPicker.product, reassignSerial, reassignReason.trim())}
+                >
+                  确认改配并加入购物车
+                </button>
               </div>
-            );
-          })()}
+            )}
+            {!isAdmin && <p className="muted small" style={{ marginTop: 8 }}>如分配的机器有问题，请联系商户管理员改配。</p>}
+          </div>
         </Modal>
       )}
 

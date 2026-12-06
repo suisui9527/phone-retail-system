@@ -69,6 +69,7 @@ import {
 } from './db/schema';
 import {
   assertSerialFormat,
+  allocateSerials,
   assertSerialNoDupInBatch,
   assertSerialsNotArchived,
   fail,
@@ -3088,6 +3089,9 @@ router.post(
     // 校验商品 / 库存 / 串号，并按抢购价拆分行（抢购行与原价行分开记）
     const effLines: { productId: string; category: string; brand: string; qty: number; priceYuan: number; serials: string[] }[] = [];
     const flashUsed: { flashId: string; qty: number }[] = [];
+    // 强制配串（第二十批）：同单同商品多行时，后一行在前面已分配的基础上续配
+    const allocatedByProduct = new Map<string, string[]>();
+    const serialOverrides: { productName: string; expected: string[]; submitted: string[]; reason: string }[] = [];
     for (const it of items) {
       if (!it.productId || !Number.isInteger(it.qty) || it.qty <= 0 || num(it.price) < 0) return err(res, 400, '订单明细不正确');
       const pr = await db.select().from(products).where(and(eq(products.id, it.productId), eq(products.tenantId, tid))).limit(1);
@@ -3102,6 +3106,20 @@ router.post(
             .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, storeId), eq(serials.productId, it.productId)))
             .limit(1);
           if (!row.length) return err(res, 400, `串号 ${s} 不在库`);
+        }
+        // 强制配串校验：提交串码必须与系统按库龄分配的一致（扫码录入别的串码同样拦截）；
+        // 仅商户管理员可改配，且必须填改配原因（结账成功后写操作日志）。
+        const priorAllocated = allocatedByProduct.get(String(it.productId)) ?? [];
+        const expected = await allocateSerials(db, tid, storeId, String(it.productId), ss.length, priorAllocated);
+        allocatedByProduct.set(String(it.productId), [...priorAllocated, ...expected]);
+        const sameSet = expected.length === ss.length && expected.every((x) => ss.includes(x));
+        if (!sameSet) {
+          const reason = typeof it.serialOverrideReason === 'string' ? it.serialOverrideReason.trim() : '';
+          if (req.user!.role !== 'store_admin' && reason) {
+            serialOverrides.push({ productName: pr[0].name, expected, submitted: [...ss], reason });
+          } else {
+            return err(res, 400, `串码须按系统分配取机：商品「${pr[0].name}」应取 ${expected.join('、') || '（无可用串码）'}（库龄最长优先），不能改用 ${ss.join('、')}；如确需改配，请由商户管理员操作并填写改配原因`);
+          }
         }
       } else {
         const st = await db.select().from(stock).where(and(eq(stock.storeId, storeId), eq(stock.productId, it.productId))).limit(1);
@@ -3269,6 +3287,16 @@ router.post(
       }
       return { orderNo: no, pointsEarned, total, cashDue, giftCoupons, tierMultiplier: memberMultiplier, pointsPerYuanOff };
     });
+    // 改配留痕（第二十批）：结账成功后逐条写操作日志
+    for (const ov of serialOverrides) {
+      await writeOpLog(db, {
+        tenantId: tid,
+        accountId: req.user!.accountId,
+        action: 'serial_reassign',
+        targetType: 'order',
+        summary: `改配串码 订单 ${result.orderNo} · ${ov.productName}：应取 ${ov.expected.join('、')}，实际取 ${ov.submitted.join('、')}，原因：${ov.reason}（操作人 ${req.user!.username}）`,
+      });
+    }
     return res.status(201).json(result);
   }),
 );

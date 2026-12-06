@@ -662,6 +662,10 @@ export const api = {
     get<{ serials: Record<string, unknown>[] }>(
       `/api/inventory/serials-by-status?status=${encodeURIComponent(status)}${storeId ? `&storeId=${encodeURIComponent(storeId)}` : ''}`,
     ),
+  allocateSerials: (storeId: string, productId: string, qty: number, exclude: string[] = []) =>
+    get<{ serials: string[]; short: boolean }>(
+      `/api/inventory/allocate-serials?storeId=${encodeURIComponent(storeId)}&productId=${encodeURIComponent(productId)}&qty=${qty}${exclude.length ? `&exclude=${encodeURIComponent(exclude.join(','))}` : ''}`,
+    ),
   checkSerials: (serials: string[]) =>
     post<{ existing: { serial: string; status: string }[] }>('/api/inventory/check-serials', { serials }),
 
