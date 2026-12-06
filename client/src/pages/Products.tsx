@@ -21,6 +21,7 @@ interface FormState {
   brand: string;
   category: string;
   costPrice: string;
+  assessCostPrice: string;
   retailPrice: string;
   serialManaged: boolean;
 }
@@ -32,6 +33,7 @@ const EMPTY_FORM: FormState = {
   brand: '',
   category: '手机',
   costPrice: '',
+  assessCostPrice: '',
   retailPrice: '',
   serialManaged: false,
 };
@@ -44,6 +46,7 @@ function toForm(p: Product): FormState {
     brand: p.brand || '',
     category: p.category || '手机',
     costPrice: typeof p.costPrice === 'number' ? String(p.costPrice) : '',
+    assessCostPrice: typeof p.assessCostPrice === 'number' ? String(p.assessCostPrice) : '',
     retailPrice: String(unitPrice(p)),
     serialManaged: isSerialManaged(p),
   };
@@ -207,6 +210,11 @@ function ProductForm(props: {
       setError('请填写正确的成本价');
       return;
     }
+    const assessCostPrice = form.assessCostPrice.trim() === '' ? null : Number(form.assessCostPrice);
+    if (assessCostPrice !== null && (!Number.isFinite(assessCostPrice) || assessCostPrice < 0)) {
+      setError('请填写正确的考核成本价（可留空）');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
@@ -217,6 +225,7 @@ function ProductForm(props: {
         brand: form.brand.trim(),
         category: form.category,
         costPrice: Number.isFinite(costPrice) ? costPrice : 0,
+        assessCostPrice,
         retailPrice,
         serialManaged: form.serialManaged,
       };
@@ -262,6 +271,10 @@ function ProductForm(props: {
           <div className="field">
             <label htmlFor="pf-cost">成本价（元）</label>
             <input id="pf-cost" className="input" type="number" min={0} step="0.01" value={form.costPrice} onChange={(e) => set({ costPrice: e.target.value })} placeholder="0.00" />
+          </div>
+          <div className="field">
+            <label htmlFor="pf-assess">考核成本价（元，留空=按实际成本）</label>
+            <input id="pf-assess" className="input" type="number" min={0} step="0.01" value={form.assessCostPrice} onChange={(e) => set({ assessCostPrice: e.target.value })} placeholder="留空则按实际成本核算考核毛利" />
           </div>
           <div className="field">
             <label htmlFor="pf-retail">零售价（元） *</label>

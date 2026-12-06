@@ -26,6 +26,7 @@ import {
   tenants,
 } from '../db/schema';
 import { express, fail, num, postFlow, round2, tenant, wrap } from './common';
+import { deleteUpload, resolveUploadPath, saveUpload, uploadExists } from './uploads';
 
 export const subsidyRouter = express.Router();
 subsidyRouter.use(requireAuth);
@@ -775,8 +776,91 @@ subsidyRouter.get(
         reviewStatus: r.reviewStatus,
         reviewNote: r.reviewNote,
         createdAt: iso(r.createdAt),
+        has_file: uploadExists(r.blobKey),
+        file_url: `/api/subsidy/attachment-file?id=${r.id}`,
       })),
     });
+  }),
+);
+
+/* ---------------- 附件上传/预览/删除（第九批：本地存储，登录鉴权） ---------------- */
+
+const ATTACH_KINDS = ['发票照片', '身份证照片', '旧机回收证明', '其他'];
+
+subsidyRouter.post(
+  '/add-subsidy-attachment',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body ?? {};
+    const orderId = reqId(b.orderId, '订单 id');
+    await requireSubsidyOrder(db, tid, orderId);
+    const kind = ATTACH_KINDS.includes(s(b.kind)) ? s(b.kind) : '其他';
+    const dataBase64 = s(b.dataBase64 || b.data_base64);
+    if (!dataBase64) fail('请选择要上传的图片文件');
+    const buf = Buffer.from(dataBase64.replace(/^data:[^;]+;base64,/, ''), 'base64');
+    if (buf.length === 0) fail('文件内容为空');
+    if (buf.length > 10 * 1024 * 1024) fail('单个文件不能超过 10MB');
+    let ext = '';
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) ext = '.jpg';
+    else if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) ext = '.png';
+    else fail('只支持 jpg / png 图片');
+    const key = saveUpload('subsidy', tid, ext, buf);
+    const fileName = s(b.fileName || b.file_name) || `附件${ext}`;
+    const [row] = await db
+      .insert(subsidyAttachments)
+      .values({ tenantId: tid, orderId, kind, blobKey: key, fileName, reviewStatus: 'pending' })
+      .returning();
+    return res.json({
+      attachment: {
+        id: row.id,
+        orderId: row.orderId,
+        kind: row.kind,
+        fileName: row.fileName,
+        reviewStatus: row.reviewStatus,
+        reviewNote: row.reviewNote,
+        createdAt: iso(row.createdAt),
+        has_file: true,
+        file_url: `/api/subsidy/attachment-file?id=${row.id}`,
+      },
+    });
+  }),
+);
+
+subsidyRouter.get(
+  '/attachment-file',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const id = reqId((req.query as any).id, '附件 id');
+    const [row] = await db
+      .select()
+      .from(subsidyAttachments)
+      .where(and(eq(subsidyAttachments.tenantId, tid), eq(subsidyAttachments.id, id)))
+      .limit(1);
+    if (!row) fail('附件不存在', 404);
+    const abs = resolveUploadPath(row.blobKey);
+    if (!uploadExists(row.blobKey)) fail('附件文件不存在（可能已被清理）', 404);
+    return res.sendFile(abs);
+  }),
+);
+
+subsidyRouter.post(
+  '/delete-subsidy-attachment',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body ?? {};
+    const id = reqId(b.attachmentId ?? b.id, '附件 id');
+    const [row] = await db
+      .select()
+      .from(subsidyAttachments)
+      .where(and(eq(subsidyAttachments.tenantId, tid), eq(subsidyAttachments.id, id)))
+      .limit(1);
+    if (!row) fail('附件不存在', 404);
+    deleteUpload(row.blobKey);
+    await db.delete(subsidyAttachments).where(eq(subsidyAttachments.id, id));
+    return res.json({ ok: true });
   }),
 );
 

@@ -419,6 +419,7 @@ function TransferForm(props: { accounts: R[]; onClose: () => void; onSaved: () =
 function DocsSection(_props: { toast: (m: string) => void }) {
   const [docs, setDocs] = useState<R[]>([]);
   const [status, setStatus] = useState('');
+  const [ticketFilter, setTicketFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -429,7 +430,7 @@ function DocsSection(_props: { toast: (m: string) => void }) {
     setLoading(true);
     setError('');
     try {
-      const res = await apiRaw.get<R>(`/api/finance/list-fin-docs${qs({ status: status || undefined, limit: 200 })}`);
+      const res = await apiRaw.get<R>(`/api/finance/list-fin-docs${qs({ status: status || undefined, ticketStatus: ticketFilter || undefined, limit: 200 })}`);
       setDocs(arrOf(res, 'docs'));
     } catch (e) {
       setError(errMsg(e));
@@ -440,7 +441,17 @@ function DocsSection(_props: { toast: (m: string) => void }) {
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status]);
+  }, [status, ticketFilter]);
+
+  const setTicket = async (doc: R, ticketStatus: string) => {
+    try {
+      await apiRaw.post('/api/finance/set-fin-doc-ticket-status', { docId: str(doc, 'id'), ticketStatus });
+      toast('收票状态已更新');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
 
   const act = async (doc: R, action: 'submit' | 'post' | 'red', extra?: Record<string, unknown>) => {
     const id = str(doc, 'id');
@@ -493,6 +504,12 @@ function DocsSection(_props: { toast: (m: string) => void }) {
             <option key={k} value={k}>{v}</option>
           ))}
         </select>
+        <select className="select" style={{ maxWidth: 140 }} value={ticketFilter} onChange={(e) => setTicketFilter(e.target.value)}>
+          <option value="">全部收票状态</option>
+          <option value="未收票">未收票</option>
+          <option value="已收票">已收票</option>
+          <option value="不适用">不适用</option>
+        </select>
         <div className="spacer" />
         <button className="btn btn-red btn-sm" type="button" onClick={() => setShowForm(true)}>新建手工单据</button>
       </div>
@@ -504,6 +521,21 @@ function DocsSection(_props: { toast: (m: string) => void }) {
           { label: '类型', render: (r) => DOC_TYPE_LABEL[str(r, 'doc_type', 'docType')] || str(r, 'doc_type', 'docType') || '—' },
           { label: '金额', num: true, render: (r) => yuanOf(r, 'amount_cents', 'amountYuan') },
           { label: '状态', render: (r) => <Tag text={DOC_STATUS_LABEL[str(r, 'status')] || str(r, 'status') || '—'} tone={str(r, 'status') === 'posted' ? 'green' : str(r, 'status') === 'red' ? 'red' : 'amber'} /> },
+          {
+            label: '收票状态',
+            render: (r) => (
+              <select
+                className="select"
+                style={{ maxWidth: 110 }}
+                value={str(r, 'ticket_status', 'ticketStatus') || '未收票'}
+                onChange={(e) => void setTicket(r, e.target.value)}
+              >
+                <option value="未收票">未收票</option>
+                <option value="已收票">已收票</option>
+                <option value="不适用">不适用</option>
+              </select>
+            ),
+          },
           { label: '备注', render: (r) => str(r, 'note') || '—' },
           {
             label: '操作',
@@ -553,6 +585,7 @@ function DocForm(props: { onClose: () => void; onSaved: () => void }) {
   const [docType, setDocType] = useState<string>('receipt');
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
+  const [ticketStatus, setTicketStatus] = useState('未收票');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
@@ -565,7 +598,7 @@ function DocForm(props: { onClose: () => void; onSaved: () => void }) {
     setBusy(true);
     setError('');
     try {
-      await apiRaw.post('/api/finance/create-fin-doc', { docType, amountYuan: n, note: note.trim() || undefined });
+      await apiRaw.post('/api/finance/create-fin-doc', { docType, amountYuan: n, note: note.trim() || undefined, ticketStatus });
       props.onSaved();
     } catch (err) {
       setError(errMsg(err));
@@ -592,6 +625,14 @@ function DocForm(props: { onClose: () => void; onSaved: () => void }) {
         <div className="field">
           <label>备注</label>
           <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>收票状态</label>
+          <select className="select" value={ticketStatus} onChange={(e) => setTicketStatus(e.target.value)}>
+            <option value="未收票">未收票</option>
+            <option value="已收票">已收票</option>
+            <option value="不适用">不适用</option>
+          </select>
         </div>
         <p className="muted small">草稿不产生流水与凭证；提交并审核通过后记账才生成。</p>
         <div className="form-actions">
@@ -1131,6 +1172,7 @@ function ExpensesSection(_props: { toast: (m: string) => void }) {
   const [cats, setCats] = useState<R[]>([]);
   const [expenses, setExpenses] = useState<R[]>([]);
   const [month, setMonth] = useState(todayStr().slice(0, 7));
+  const [ticketFilter, setTicketFilter] = useState('');
   const [budgets, setBudgets] = useState<R[]>([]);
   const [amort, setAmort] = useState<R[]>([]);
   const [total, setTotal] = useState(0);
@@ -1146,7 +1188,7 @@ function ExpensesSection(_props: { toast: (m: string) => void }) {
     try {
       const [c, e, b, a] = await Promise.all([
         apiRaw.get<R>('/api/finance/list-expense-categories'),
-        apiRaw.get<R>(`/api/finance/list-expenses${qs({ month, limit: 200 })}`),
+        apiRaw.get<R>(`/api/finance/list-expenses${qs({ month, ticketStatus: ticketFilter || undefined, limit: 200 })}`),
         apiRaw.get<R>(`/api/finance/list-budgets${qs({ month })}`),
         apiRaw.get<R>('/api/finance/get-amortization'),
       ]);
@@ -1164,12 +1206,21 @@ function ExpensesSection(_props: { toast: (m: string) => void }) {
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [month]);
+  }, [month, ticketFilter]);
   const voidExpense = async (ex: R) => {
     if (!window.confirm('确认作废这笔费用单吗？已付款的将自动冲回。')) return;
     try {
       await apiRaw.post('/api/finance/void-expense', { expenseId: str(ex, 'id') });
       toast('费用单已作废');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const setExpenseTicket = async (ex: R, ticketStatus: string) => {
+    try {
+      await apiRaw.post('/api/finance/set-expense-ticket-status', { expenseId: str(ex, 'id'), ticketStatus });
+      toast('收票状态已更新');
       await load();
     } catch (e) {
       toast(errMsg(e));
@@ -1182,6 +1233,12 @@ function ExpensesSection(_props: { toast: (m: string) => void }) {
       <div className="toolbar">
         <label className="muted small">月份</label>
         <input className="input" style={{ maxWidth: 160 }} type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+        <select className="select" style={{ maxWidth: 140 }} value={ticketFilter} onChange={(e) => setTicketFilter(e.target.value)}>
+          <option value="">全部收票状态</option>
+          <option value="未收票">未收票</option>
+          <option value="已收票">已收票</option>
+          <option value="不适用">不适用</option>
+        </select>
         <div className="spacer" />
         <button className="btn btn-sm" type="button" onClick={() => setShowCatForm(true)}>新增费用类别</button>
         <button className="btn btn-sm" type="button" onClick={() => setShowBudgetForm(true)}>设置预算</button>
@@ -1197,6 +1254,21 @@ function ExpensesSection(_props: { toast: (m: string) => void }) {
           { label: '金额', num: true, render: (r) => yuanOf(r, 'amount_cents', 'amountYuan') },
           { label: '摊销月数', render: (r) => String(num(r, 'amortize_months', 'amortizeMonths') || 1) },
           { label: '备注', render: (r) => str(r, 'note') || '—' },
+          {
+            label: '收票状态',
+            render: (r) => (
+              <select
+                className="select"
+                style={{ maxWidth: 110 }}
+                value={str(r, 'ticket_status', 'ticketStatus') || '未收票'}
+                onChange={(e) => void setExpenseTicket(r, e.target.value)}
+              >
+                <option value="未收票">未收票</option>
+                <option value="已收票">已收票</option>
+                <option value="不适用">不适用</option>
+              </select>
+            ),
+          },
           { label: '状态', render: (r) => <Tag text={str(r, 'status') === 'voided' ? '已作废' : '正常'} tone={str(r, 'status') === 'voided' ? 'red' : 'green'} /> },
           {
             label: '操作',
@@ -1372,6 +1444,7 @@ function ExpenseForm(props: { cats: R[]; onClose: () => void; onSaved: () => voi
   const [months, setMonths] = useState('1');
   const [expenseDate, setExpenseDate] = useState(todayStr());
   const [note, setNote] = useState('');
+  const [ticketStatus, setTicketStatus] = useState('未收票');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
@@ -1391,6 +1464,7 @@ function ExpenseForm(props: { cats: R[]; onClose: () => void; onSaved: () => voi
         expenseDate,
         amortizeMonths: Math.max(1, Math.min(60, Number(months) || 1)),
         note: note.trim() || undefined,
+        ticketStatus,
       });
       props.onSaved();
     } catch (err) {
@@ -1443,6 +1517,14 @@ function ExpenseForm(props: { cats: R[]; onClose: () => void; onSaved: () => voi
         <div className="field">
           <label>备注</label>
           <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>收票状态</label>
+          <select className="select" value={ticketStatus} onChange={(e) => setTicketStatus(e.target.value)}>
+            <option value="未收票">未收票</option>
+            <option value="已收票">已收票</option>
+            <option value="不适用">不适用</option>
+          </select>
         </div>
         <div className="form-actions">
           <button className="btn" type="button" onClick={props.onClose}>取消</button>

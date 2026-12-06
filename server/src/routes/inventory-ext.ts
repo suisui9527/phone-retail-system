@@ -8,7 +8,7 @@
  * 恒为 0 的量：调拨在途 / 采购在途——采购与调拨即时到账、无在途单据，接口如实返回 0。
  * 记账统一走 postFlow（common.ts 占位实现，财务模块落地前调用会抛错并回滚事务，见文档说明）。
  */
-import { and, asc, desc, eq, inArray, like, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, like, lte, or, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { assertStoreInTenant, num, requireAuth, round2 } from '../auth';
 import { db } from '../db';
@@ -21,6 +21,7 @@ import {
   members,
   orders,
   products,
+  purchaseItems,
   purchases,
   safetyStockConfigs,
   safetyStockHistory,
@@ -28,6 +29,8 @@ import {
   stock,
   stockMovements,
   stores,
+  tenantSettings,
+  transferOrders,
 } from '../db/schema';
 import { fail, postFlow, tenant, wrap } from './common';
 
@@ -885,5 +888,195 @@ inventoryExtRouter.post(
     });
     const names = await storeNames(tid);
     return res.json(logisticsRow(updated, names));
+  }),
+);
+
+/* ---------------- 第八批：串码批量追踪 / 调拨在途 / 库龄积压 ---------------- */
+
+/** 单码轨迹摘要（批量追踪用）：档案 + 入库/售出锚点 + 流水条数与最近一条。 */
+async function traceSummary(tid: string, serial: string, names: Map<string, string>) {
+  const rows = await db
+    .select()
+    .from(serials)
+    .where(and(eq(serials.tenantId, tid), eq(serials.serial, serial)))
+    .limit(1);
+  if (!rows.length) return { serial, found: false, message: '未找到该串码档案' };
+  const rec = rows[0];
+  const prodRows = await db.select().from(products).where(eq(products.id, rec.productId)).limit(1);
+  let purchaseSupplier = '';
+  let purchaseAt = '';
+  if (rec.purchaseId) {
+    const pr = await db.select().from(purchases).where(eq(purchases.id, rec.purchaseId)).limit(1);
+    if (pr.length) {
+      purchaseSupplier = pr[0].supplier ?? '';
+      purchaseAt = iso(pr[0].createdAt);
+    }
+  }
+  let saleOrderNo = '';
+  if (rec.orderId) {
+    const orows = await db.select().from(orders).where(eq(orders.id, rec.orderId)).limit(1);
+    if (orows.length) saleOrderNo = orows[0].orderNo;
+  }
+  const mvs = await db
+    .select()
+    .from(stockMovements)
+    .where(and(eq(stockMovements.tenantId, tid), eq(stockMovements.serial, serial)))
+    .orderBy(desc(stockMovements.createdAt))
+    .limit(1);
+  return {
+    serial,
+    found: true,
+    product_name: prodRows.length ? prodRows[0].name : '',
+    store_name: names.get(rec.storeId) ?? '',
+    status: rec.status,
+    status_label: rec.status === 'sold' ? '已售出' : rec.status === 'missing' ? '盘点缺失' : '在库',
+    created_at: iso(rec.createdAt),
+    purchase_supplier: purchaseSupplier,
+    purchase_at: purchaseAt,
+    sale_order_no: saleOrderNo,
+    last_event_type: mvs.length ? mvs[0].type : '',
+    last_event_at: mvs.length ? iso(mvs[0].createdAt) : '',
+  };
+}
+
+inventoryExtRouter.get(
+  '/inventory/serial-traces',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const raw = s(req.query.serials);
+    const list = [...new Set(raw.split(/[\s,，;；]+/).map((x) => x.trim()).filter(Boolean))];
+    if (!list.length) fail('请输入至少一个串码');
+    if (list.length > 100) fail('一次最多查询 100 个串码');
+    const names = await storeNames(tid);
+    const results = [];
+    for (const serial of list) results.push(await traceSummary(tid, serial, names));
+    return res.json({ results });
+  }),
+);
+
+/* 调拨在途汇总（只读）：pending 调拨单按 调出店 × 调入店 × 商品 汇总待确认数量。 */
+inventoryExtRouter.get(
+  '/inventory/transfer-in-transit',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db
+      .select()
+      .from(transferOrders)
+      .where(and(eq(transferOrders.tenantId, tid), eq(transferOrders.status, 'pending')))
+      .orderBy(desc(transferOrders.createdAt));
+    const names = await storeNames(tid);
+    const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+    const prodNames = new Map(prodRows.map((p) => [p.id, p.name]));
+    const agg = new Map<string, any>();
+    for (const r of rows) {
+      let qty = r.qty;
+      try {
+        const v = JSON.parse(r.serials || '[]');
+        if (Array.isArray(v) && v.length) qty = v.length;
+      } catch {
+        /* 保持 qty */
+      }
+      const key = `${r.fromStoreId}|${r.toStoreId}|${r.productId}`;
+      const cur = agg.get(key) || {
+        from_store_id: r.fromStoreId,
+        from_store_name: names.get(r.fromStoreId) ?? '',
+        to_store_id: r.toStoreId,
+        to_store_name: names.get(r.toStoreId) ?? '',
+        product_id: r.productId,
+        product_name: prodNames.get(r.productId) ?? '',
+        qty: 0,
+        orders: 0,
+      };
+      cur.qty += qty;
+      cur.orders += 1;
+      agg.set(key, cur);
+    }
+    return res.json({ rows: [...agg.values()], total_orders: rows.length });
+  }),
+);
+
+/* 库龄积压清单：串码机逐台（按建档时间）；数量机按入库批次近似（标注 approx）。
+ * 阈值天数：query days 优先，否则商户配置 stale_days（默认 90）。 */
+inventoryExtRouter.get(
+  '/inventory/stale-stock',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    let days = Math.floor(Number(req.query.days ?? NaN));
+    if (!Number.isFinite(days) || days <= 0) {
+      const cfg = await db
+        .select()
+        .from(tenantSettings)
+        .where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, 'stale_days')))
+        .limit(1);
+      days = cfg.length ? Math.floor(Number(cfg[0].value)) || 90 : 90;
+    }
+    const storeId = s(req.query.storeId);
+    const cutoff = new Date(Date.now() - days * 24 * 3600 * 1000);
+    const names = await storeNames(tid);
+    const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+    const prodById = new Map(prodRows.map((p) => [p.id, p]));
+    const dayAge = (d: Date) => Math.floor((Date.now() - d.getTime()) / (24 * 3600 * 1000));
+
+    // 串码机逐台
+    const serialConds = [eq(serials.tenantId, tid), eq(serials.status, 'in_stock'), lte(serials.createdAt, cutoff)];
+    if (storeId && storeId !== 'all') serialConds.push(eq(serials.storeId, storeId));
+    const staleSerials = await db.select().from(serials).where(and(...serialConds)).orderBy(asc(serials.createdAt)).limit(1000);
+    const serialRows = staleSerials.map((r) => ({
+      kind: 'serial',
+      serial: r.serial,
+      product_id: r.productId,
+      product_name: prodById.get(r.productId)?.name ?? '',
+      store_id: r.storeId,
+      store_name: names.get(r.storeId) ?? '',
+      qty: 1,
+      age_days: r.createdAt ? dayAge(new Date(r.createdAt)) : 0,
+      since: iso(r.createdAt),
+      approx: false,
+    }));
+
+    // 数量机按批次近似：老批次累计量（截断到当前库存量）
+    const stockConds = [eq(stock.tenantId, tid), sql`${stock.qty} > 0`];
+    if (storeId && storeId !== 'all') stockConds.push(eq(stock.storeId, storeId));
+    const stockRows = await db.select().from(stock).where(and(...stockConds));
+    const batchRows = await db
+      .select({ productId: purchaseItems.productId, qty: purchaseItems.qty, storeId: purchases.storeId, createdAt: purchases.createdAt })
+      .from(purchaseItems)
+      .innerJoin(purchases, eq(purchaseItems.purchaseId, purchases.id))
+      .where(eq(purchases.tenantId, tid))
+      .orderBy(asc(purchases.createdAt));
+    const oldByKey = new Map<string, { qty: number; oldest: Date }>();
+    for (const b of batchRows) {
+      if (!b.createdAt || new Date(b.createdAt) > cutoff) continue;
+      const key = `${b.storeId}|${b.productId}`;
+      const cur = oldByKey.get(key) || { qty: 0, oldest: new Date(b.createdAt) };
+      cur.qty += b.qty;
+      if (new Date(b.createdAt) < cur.oldest) cur.oldest = new Date(b.createdAt);
+      oldByKey.set(key, cur);
+    }
+    const batchOut: any[] = [];
+    for (const st of stockRows) {
+      const p = prodById.get(st.productId);
+      if (!p || p.serialManaged) continue;
+      const old = oldByKey.get(`${st.storeId}|${st.productId}`);
+      if (!old) continue;
+      const approxQty = Math.min(st.qty, old.qty);
+      if (approxQty <= 0) continue;
+      batchOut.push({
+        kind: 'batch',
+        serial: '',
+        product_id: st.productId,
+        product_name: p.name,
+        store_id: st.storeId,
+        store_name: names.get(st.storeId) ?? '',
+        qty: approxQty,
+        age_days: dayAge(old.oldest),
+        since: iso(old.oldest),
+        approx: true,
+      });
+    }
+    return res.json({ days, rows: [...serialRows, ...batchOut] });
   }),
 );

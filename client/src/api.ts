@@ -108,6 +108,7 @@ export interface Product {
   brand?: string;
   category?: string;
   costPrice?: number;
+  assessCostPrice?: number | null; // 考核成本价（第八批）；空 = 按实际成本
   price?: number;
   retailPrice?: number;
   serialManaged?: boolean;
@@ -204,9 +205,34 @@ export interface Purchase {
   supplier?: string;
   remark?: string;
   totalCost?: number;
+  status?: string; // done 已入库 | pending 待审核 | rejected 已驳回（第八批）
+  auditedBy?: string | null;
+  auditedAt?: string | null;
   createdAt?: string;
   items?: { productId?: string; productName?: string; qty: number; costPrice: number; serials?: string[] }[];
   [key: string]: unknown;
+}
+
+export interface StocktakeOrder {
+  id: string;
+  stocktake_no: string;
+  store_id: string;
+  store_name: string;
+  status: 'draft' | 'pending' | 'confirmed' | 'rejected';
+  created_at?: string;
+}
+
+export interface StocktakeDetail extends StocktakeOrder {
+  items: {
+    id: string;
+    product_id: string;
+    product_name: string;
+    serial_managed: boolean;
+    system_qty: number;
+    counted_qty: number | null;
+    serials: string[];
+    counted_serials: string[];
+  }[];
 }
 
 export interface StockRow {
@@ -431,6 +457,7 @@ export const api = {
     costPrice: number;
     retailPrice: number;
     serialManaged: boolean;
+    assessCostPrice?: number | null;
   }) => post<Product>('/api/products', body),
   updateProduct: (id: string, body: Partial<Product>) => patch<Product>(`/api/products/${id}`, body),
   members: (search = '') =>
@@ -525,6 +552,24 @@ export const api = {
   deleteRegion: (id: string) => del<{ ok: boolean }>(`/api/regions/${id}`),
   stocktake: (body: { storeId: string; productId: string; qty: number }) =>
     post<void>('/api/stocktake', body),
+  auditPurchase: (id: string, approve: boolean) =>
+    post<{ ok: boolean; status: string }>(`/api/purchases/${id}/audit`, { approve }),
+  stocktakes: (storeId = 'all') => get<StocktakeOrder[]>(`/api/stocktakes?storeId=${encodeURIComponent(storeId)}`),
+  createStocktake: (storeId: string) => post<{ id: string; stocktake_no: string }>('/api/stocktakes', { storeId }),
+  stocktakeDetail: (id: string) => get<StocktakeDetail>(`/api/stocktakes/${id}`),
+  saveStocktakeItems: (id: string, items: { itemId: string; countedQty?: number; countedSerials?: string[] }[]) =>
+    post<{ ok: boolean }>(`/api/stocktakes/${id}/items`, { items }),
+  submitStocktake: (id: string) => post<{ ok: boolean }>(`/api/stocktakes/${id}/submit`, {}),
+  confirmStocktake: (id: string) => post<{ ok: boolean }>(`/api/stocktakes/${id}/confirm`, {}),
+  rejectStocktake: (id: string) => post<{ ok: boolean }>(`/api/stocktakes/${id}/reject`, {}),
+  serialTraces: (serials: string) =>
+    get<{ results: Record<string, unknown>[] }>(`/api/inventory/serial-traces?serials=${encodeURIComponent(serials)}`),
+  transferInTransit: () =>
+    get<{ rows: Record<string, unknown>[]; total_orders: number }>('/api/inventory/transfer-in-transit'),
+  staleStock: (days?: number) =>
+    get<{ days: number; rows: Record<string, unknown>[] }>(`/api/inventory/stale-stock${days ? `?days=${days}` : ''}`),
+  staleSetting: () => get<{ stale_days: number }>('/api/inventory/stale-setting'),
+  saveStaleSetting: (staleDays: number) => put<{ stale_days: number }>('/api/inventory/stale-setting', { staleDays }),
   movements: (storeId = 'all', productId = '') =>
     get<Movement[]>(
       `/api/movements?storeId=${encodeURIComponent(storeId)}${productId ? `&productId=${encodeURIComponent(productId)}` : ''}`,

@@ -87,6 +87,8 @@ function SalesReport(props: { storeId: string }) {
           { label: '销售额', value: fmtMoney(num(summary, 'sales_cents', 'salesYuan')) },
           { label: '订单数', value: String(num(summary, 'order_count', 'orderCount')) },
           { label: '考核毛利', value: fmtMoney(num(summary, 'assess_gross_cents', 'assessGrossYuan')) },
+          { label: '考核毛利（考核成本口径）', value: fmtMoney(num(summary, 'eval_gross_cents', 'evalGrossYuan')) },
+          { label: '实际毛利', value: fmtMoney(num(summary, 'gross_cents', 'grossYuan')) },
           { label: '考核成本', value: fmtMoney(num(summary, 'assess_cost_cents', 'assessCostYuan')) },
           { label: '赠品成本', value: fmtMoney(num(summary, 'gift_cost_cents', 'giftCostYuan')) },
           { label: '优惠承担', value: fmtMoney(num(summary, 'burden_cents', 'burdenYuan')) },
@@ -104,6 +106,7 @@ function SalesReport(props: { storeId: string }) {
               { label: '销售额', num: true, render: (r) => yuanOf(r, 'sales_cents', 'salesYuan') },
               { label: '订单数', render: (r) => String(num(r, 'order_count', 'orderCount')) },
               { label: '考核毛利', num: true, render: (r) => yuanOf(r, 'assess_gross_cents', 'assessGrossYuan') },
+              { label: '考核毛利（考核成本口径）', num: true, render: (r) => yuanOf(r, 'eval_gross_cents', 'evalGrossYuan') },
             ]}
             rows={byStore}
           />

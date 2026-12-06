@@ -8,12 +8,14 @@ import api, {
   type Purchase,
   type SerialTraceResult,
   type StockRow,
+  type StocktakeDetail,
+  type StocktakeOrder,
   type Store,
   type TransferOrder,
 } from '../api';
 import { Empty, Modal } from '../components/ui';
 
-type SubTab = 'stock' | 'purchase' | 'transfer' | 'movements' | 'purchases' | 'trace';
+type SubTab = 'stock' | 'purchase' | 'transfer' | 'movements' | 'purchases' | 'trace' | 'stale';
 
 function isSerialManaged(p: Product): boolean {
   return p.serialManaged === true || p.hasSerial === true;
@@ -49,6 +51,7 @@ export default function InventoryPage(props: {
         <button type="button" className={tab === 'movements' ? 'active' : ''} onClick={() => setTab('movements')}>流水台账</button>
         <button type="button" className={tab === 'purchases' ? 'active' : ''} onClick={() => setTab('purchases')}>入库单</button>
         <button type="button" className={tab === 'trace' ? 'active' : ''} onClick={() => setTab('trace')}>串码轨迹</button>
+        <button type="button" className={tab === 'stale' ? 'active' : ''} onClick={() => setTab('stale')}>库龄积压</button>
       </div>
 
       {tab === 'stock' && <StockTab storeId={storeId} concreteStoreId={concreteStoreId} toast={toast} />}
@@ -59,8 +62,9 @@ export default function InventoryPage(props: {
         <TransferTab stores={stores} fromStoreId={concreteStoreId} toast={toast} />
       )}
       {tab === 'movements' && <MovementsTab storeId={storeId} />}
-      {tab === 'purchases' && <PurchasesTab storeId={storeId} />}
+      {tab === 'purchases' && <PurchasesTab storeId={storeId} toast={toast} />}
       {tab === 'trace' && <SerialTraceTab />}
+      {tab === 'stale' && <StaleTab toast={toast} />}
     </div>
   );
 }
@@ -115,10 +119,12 @@ function StockTab(props: { storeId: string; concreteStoreId: string; toast: (m: 
 
   if (loading) return <div className="empty">正在加载库存…</div>;
   if (error) return <div className="error-box">{error}</div>;
-  if (rows.length === 0) return <Empty text="暂无库存，请先采购入库。" />;
 
   return (
     <>
+      {rows.length === 0 ? (
+        <Empty text="暂无库存，请先采购入库。" />
+      ) : (
       <div className="table-wrap">
         <table className="tbl">
           <thead>
@@ -165,6 +171,7 @@ function StockTab(props: { storeId: string; concreteStoreId: string; toast: (m: 
           </tbody>
         </table>
       </div>
+      )}
 
       {takeRow && (
         <Modal title={`盘点 — ${takeRow.productName || takeRow.productId}`} onClose={() => setTakeRow(null)}>
@@ -194,6 +201,8 @@ function StockTab(props: { storeId: string; concreteStoreId: string; toast: (m: 
           </form>
         </Modal>
       )}
+
+      <StocktakeOrdersSection storeId={props.concreteStoreId} toast={props.toast} onChanged={() => void load()} />
     </>
   );
 }
@@ -382,13 +391,13 @@ function NormalPurchaseTab(props: { storeId: string; storeName: string; toast: (
     setBusy(true);
     setError('');
     try {
-      await api.createPurchase({
+      const created = await api.createPurchase({
         storeId: props.storeId,
         supplier: supplier.trim(),
         remark: remark.trim(),
         items,
       });
-      props.toast('采购入库成功');
+      props.toast((created as { pending?: boolean }).pending ? '已提交，等待商户管理员审核入库' : '采购入库成功');
       setRows([{ key: `r${Date.now()}`, productId: '', qty: '1', costPrice: '', serials: [''] }]);
       setSupplier('');
       setRemark('');
@@ -695,13 +704,13 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
     setBusy(true);
     setError('');
     try {
-      await api.createPurchase({
+      const created = await api.createPurchase({
         storeId: props.storeId,
         supplier: supplier.trim(),
         remark: remark.trim(),
         items,
       });
-      props.toast('批量入库成功');
+      props.toast((created as { pending?: boolean }).pending ? '已提交，等待商户管理员审核入库' : '批量入库成功');
       setGroups([{ key: `g${Date.now()}`, productId: '', costPrice: '', serials: [], draft: '' }]);
       setDupSkipped(0);
       setExistSkipped(0);
@@ -1309,12 +1318,58 @@ function TransferTab(props: { stores: Store[]; fromStoreId: string; toast: (m: s
         <span className="small muted" style={{ marginLeft: 8 }}>提交后只生成调拨单，调入店确认后才真正挪库存。</span>
       </div>
     </form>
+    <InTransitSummary refreshKey={listKey} />
     <TransferOrdersList toast={props.toast} refreshKey={listKey} />
     </div>
   );
 }
 
 /* ---------------- 调拨单列表（确认流） ---------------- */
+
+/* 调拨在途汇总（第八批，只读）：待确认调拨按门店/商品汇总。 */
+function InTransitSummary(props: { refreshKey: number }) {
+  const [rows, setRows] = useState<Record<string, unknown>[]>([]);
+  const [total, setTotal] = useState(0);
+  useEffect(() => {
+    api
+      .transferInTransit()
+      .then((r) => {
+        setRows(r.rows || []);
+        setTotal(r.total_orders || 0);
+      })
+      .catch(() => setRows([]));
+  }, [props.refreshKey]);
+  if (!rows.length) return null;
+  return (
+    <div style={{ marginTop: 18 }}>
+      <h2 className="section-title">调拨在途（待确认 {total} 单）</h2>
+      <div className="table-wrap">
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th>调出门店</th>
+              <th>调入门店</th>
+              <th>商品</th>
+              <th className="num">在途数量</th>
+              <th className="num">单数</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={i}>
+                <td>{String(r.from_store_name || '')}</td>
+                <td>{String(r.to_store_name || '')}</td>
+                <td>{String(r.product_name || '')}</td>
+                <td className="num">{String(r.qty ?? 0)}</td>
+                <td className="num">{String(r.orders ?? 0)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 function TransferOrdersList(props: { toast: (m: string) => void; refreshKey: number }) {
   const [scope, setScope] = useState<'all' | 'pending_mine' | 'created_mine'>('all');
@@ -1502,34 +1557,54 @@ function MovementsTab(props: { storeId: string }) {
 
 /* ---------------- 入库单 ---------------- */
 
-function PurchasesTab(props: { storeId: string }) {
+function PurchasesTab(props: { storeId: string; toast: (m: string) => void }) {
   const [list, setList] = useState<Purchase[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setList(asArray<Purchase>(await api.purchases(props.storeId)));
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : '入库单加载失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [props.storeId]);
 
   useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    api
-      .purchases(props.storeId)
-      .then((l) => {
-        if (alive) setList(asArray<Purchase>(l));
-      })
-      .catch((e: unknown) => {
-        if (alive) setError(e instanceof Error ? e.message : '入库单加载失败');
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [props.storeId]);
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    api.authState().then((s) => setIsAdmin(s.user?.role !== 'store_admin')).catch(() => setIsAdmin(false));
+  }, []);
+
+  const audit = async (p: Purchase, approve: boolean) => {
+    try {
+      await api.auditPurchase(p.id, approve);
+      props.toast(approve ? '采购单已审核通过并入库' : '采购单已驳回');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '审核失败');
+    }
+  };
 
   if (loading) return <div className="empty">正在加载入库单…</div>;
   if (error) return <div className="error-box">{error}</div>;
   if (list.length === 0) return <Empty text="暂无入库单。" />;
+
+  const statusTag = (p: Purchase) =>
+    p.status === 'pending' ? (
+      <span className="tag tag-amber">待审核</span>
+    ) : p.status === 'rejected' ? (
+      <span className="tag tag-red">已驳回</span>
+    ) : (
+      <span className="tag tag-green">已入库</span>
+    );
 
   return (
     <div className="table-wrap">
@@ -1540,6 +1615,7 @@ function PurchasesTab(props: { storeId: string }) {
             <th>供应商</th>
             <th>门店</th>
             <th className="num">总成本</th>
+            <th>状态</th>
             <th>操作</th>
           </tr>
         </thead>
@@ -1556,6 +1632,7 @@ function PurchasesTab(props: { storeId: string }) {
                   <td>{p.supplier || '—'}</td>
                   <td>{p.storeName || '—'}</td>
                   <td className="num bold">{fmtMoney(total)}</td>
+                  <td>{statusTag(p)}</td>
                   <td>
                     <button
                       className="btn btn-sm"
@@ -1564,11 +1641,23 @@ function PurchasesTab(props: { storeId: string }) {
                     >
                       {open ? '收起明细' : '查看明细'}
                     </button>
+                    {p.status === 'pending' && isAdmin && (
+                      <>
+                        {' '}
+                        <button className="btn btn-sm" type="button" onClick={() => void audit(p, true)}>
+                          审核入库
+                        </button>{' '}
+                        <button className="btn btn-sm" type="button" onClick={() => void audit(p, false)}>
+                          驳回
+                        </button>
+                      </>
+                    )}
+                    {p.status === 'pending' && !isAdmin && <span className="small muted"> 等待商户管理员审核</span>}
                   </td>
                 </tr>
                 {open && (
                   <tr key={`${p.id}-detail`}>
-                    <td colSpan={5} style={{ background: '#fafafa' }}>
+                    <td colSpan={6} style={{ background: '#fafafa' }}>
                       {p.remark && <p className="small muted">备注：{p.remark}</p>}
                       {(p.items || []).length === 0 ? (
                         <p className="muted small">无明细。</p>
@@ -1628,20 +1717,31 @@ function SerialTraceTab() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<SerialTraceResult | null>(null);
+  const [batch, setBatch] = useState<Record<string, unknown>[] | null>(null);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    const q = input.trim();
-    if (!q) {
+    const tokens = [...new Set(input.split(/[\s,，;；]+/).map((x) => x.trim()).filter(Boolean))];
+    if (!tokens.length) {
       setError('请输入串码（IMEI）');
       return;
     }
     setLoading(true);
     setError('');
     setResult(null);
+    setBatch(null);
     try {
-      const r = await api.serialTrace(q);
-      setResult(r);
+      if (tokens.length > 1) {
+        if (tokens.length > 100) {
+          setError('一次最多查询 100 个串码');
+          return;
+        }
+        const r = await api.serialTraces(tokens.join(','));
+        setBatch(r.results || []);
+      } else {
+        const r = await api.serialTrace(tokens[0]);
+        setResult(r);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '查询失败');
     } finally {
@@ -1657,7 +1757,7 @@ function SerialTraceTab() {
         <input
           className="input"
           style={{ minWidth: 260 }}
-          placeholder="输入串码 / IMEI 后点查询"
+          placeholder="输入串码 / IMEI 后点查询（多个可用逗号/空格/换行分隔，上限 100）"
           value={input}
           onChange={(e) => setInput(e.target.value)}
         />
@@ -1667,7 +1767,44 @@ function SerialTraceTab() {
       </form>
 
       {error && <div className="error-box">{error}</div>}
-      {!error && !result && !loading && <Empty text="输入任意一台机的串码，就能看到它从入库到售出、售后的全程轨迹。" />}
+      {!error && !result && !batch && !loading && <Empty text="输入任意一台机的串码，就能看到它从入库到售出、售后的全程轨迹；批量粘贴多个串码可一次看摘要。" />}
+
+      {batch && (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>串码</th>
+                <th>商品</th>
+                <th>当前门店</th>
+                <th>状态</th>
+                <th>入库</th>
+                <th>售出订单</th>
+                <th>最近动态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {batch.map((r, i) => (
+                <tr key={i}>
+                  <td className="bold">{String(r.serial || '')}</td>
+                  {r.found ? (
+                    <>
+                      <td>{String(r.product_name || '—')}</td>
+                      <td>{String(r.store_name || '—')}</td>
+                      <td>{String(r.status_label || '')}</td>
+                      <td>{r.purchase_at ? fmtTraceTime(String(r.purchase_at)) : '—'}{r.purchase_supplier ? ` · ${String(r.purchase_supplier)}` : ''}</td>
+                      <td>{String(r.sale_order_no || '—')}</td>
+                      <td>{r.last_event_at ? `${fmtTraceTime(String(r.last_event_at))} ${TRACE_TYPE_LABEL[String(r.last_event_type)] ?? String(r.last_event_type || '')}` : '—'}</td>
+                    </>
+                  ) : (
+                    <td colSpan={6} className="muted">未找到该串码档案</td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {p && (
         <>
@@ -1731,6 +1868,386 @@ function SerialTraceTab() {
             </div>
           )}
         </>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- 盘点单（第八批）：建单 → 录实盘 → 提交 → 管理员确认调账 ---------------- */
+
+const STOCKTAKE_STATUS_LABEL: Record<string, string> = {
+  draft: '草稿',
+  pending: '待审核',
+  confirmed: '已确认调账',
+  rejected: '已驳回',
+};
+
+function StocktakeOrdersSection(props: { storeId: string; toast: (m: string) => void; onChanged: () => void }) {
+  const [list, setList] = useState<StocktakeOrder[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setList(asArray<StocktakeOrder>(await api.stocktakes(props.storeId || 'all')));
+    } catch {
+      setList([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [props.storeId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    api.authState().then((s) => setIsAdmin(s.user?.role !== 'store_admin')).catch(() => setIsAdmin(false));
+  }, []);
+
+  const create = async () => {
+    if (!props.storeId) {
+      props.toast('请先选择一家门店');
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await api.createStocktake(props.storeId);
+      props.toast(`盘点单 ${r.stocktake_no} 已创建，请录入实盘结果`);
+      await load();
+      setDetailId(r.id);
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '创建盘点单失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const act = async (o: StocktakeOrder, kind: 'confirm' | 'reject') => {
+    try {
+      if (kind === 'confirm') await api.confirmStocktake(o.id);
+      else await api.rejectStocktake(o.id);
+      props.toast(kind === 'confirm' ? '盘点单已确认，库存已按实盘调整' : '盘点单已驳回');
+      await load();
+      props.onChanged();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '操作失败');
+    }
+  };
+
+  return (
+    <div style={{ marginTop: 22 }}>
+      <div className="toolbar">
+        <h2 className="section-title" style={{ margin: 0 }}>盘点单（审核制）</h2>
+        <div className="spacer" />
+        <button className="btn btn-red btn-sm" type="button" onClick={() => void create()} disabled={busy}>
+          新建盘点单（当前门店）
+        </button>
+      </div>
+      <p className="page-sub">流程：建单（快照系统库存）→ 逐项录实盘（串号商品逐码勾选）→ 提交 → 商户管理员确认后才调账；确认前不改库存。行内「盘点」按钮是旧的即时盘点，仅限数量商品。</p>
+      {loading ? (
+        <div className="empty">正在加载盘点单…</div>
+      ) : list.length === 0 ? (
+        <Empty text="暂无盘点单。" />
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>盘点单号</th>
+                <th>门店</th>
+                <th>状态</th>
+                <th>创建时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((o) => (
+                <tr key={o.id}>
+                  <td className="bold">{o.stocktake_no}</td>
+                  <td>{o.store_name || '—'}</td>
+                  <td>{STOCKTAKE_STATUS_LABEL[o.status] || o.status}</td>
+                  <td>{o.created_at ? fmtTraceTime(String(o.created_at)) : '—'}</td>
+                  <td>
+                    <button className="btn btn-sm" type="button" onClick={() => setDetailId(o.id)}>
+                      {o.status === 'draft' ? '录入实盘' : '查看'}
+                    </button>
+                    {o.status === 'pending' && isAdmin && (
+                      <>
+                        {' '}
+                        <button className="btn btn-sm" type="button" onClick={() => void act(o, 'confirm')}>确认调账</button>{' '}
+                        <button className="btn btn-sm" type="button" onClick={() => void act(o, 'reject')}>驳回</button>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {detailId && (
+        <StocktakeDetailModal
+          id={detailId}
+          toast={props.toast}
+          onClose={() => setDetailId(null)}
+          onChanged={async () => {
+            await load();
+            props.onChanged();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function StocktakeDetailModal(props: { id: string; toast: (m: string) => void; onClose: () => void; onChanged: () => void }) {
+  const [detail, setDetail] = useState<StocktakeDetail | null>(null);
+  const [qtyMap, setQtyMap] = useState<Record<string, string>>({});
+  const [serialSel, setSerialSel] = useState<Record<string, string[]>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const d = await api.stocktakeDetail(props.id);
+      setDetail(d);
+      const q: Record<string, string> = {};
+      const ss: Record<string, string[]> = {};
+      for (const it of d.items) {
+        if (it.counted_qty != null) q[it.id] = String(it.counted_qty);
+        ss[it.id] = it.counted_serials || [];
+      }
+      setQtyMap(q);
+      setSerialSel(ss);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '加载失败');
+    }
+  }, [props.id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (!detail) {
+    return (
+      <Modal title="盘点单" onClose={props.onClose}>
+        {error ? <div className="error-box">{error}</div> : <div className="empty">正在加载…</div>}
+      </Modal>
+    );
+  }
+  const editable = detail.status === 'draft';
+
+  const save = async (submit: boolean) => {
+    setBusy(true);
+    setError('');
+    try {
+      const items = detail.items.map((it) =>
+        it.serial_managed
+          ? { itemId: it.id, countedSerials: serialSel[it.id] || [] }
+          : { itemId: it.id, countedQty: Math.max(0, Math.floor(Number(qtyMap[it.id] ?? it.system_qty) || 0)) },
+      );
+      await api.saveStocktakeItems(detail.id, items);
+      if (submit) {
+        await api.submitStocktake(detail.id);
+        props.toast('盘点单已提交，等待管理员确认调账');
+      } else {
+        props.toast('实盘结果已保存');
+      }
+      props.onChanged();
+      props.onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`盘点单 ${detail.stocktake_no} · ${STOCKTAKE_STATUS_LABEL[detail.status] || detail.status}`} onClose={props.onClose}>
+      {error && <div className="error-box">{error}</div>}
+      <div style={{ maxHeight: '55vh', overflowY: 'auto' }}>
+        {detail.items.map((it) => (
+          <div key={it.id} style={{ borderBottom: '1px solid #eee', padding: '8px 0' }}>
+            <div>
+              <span className="bold">{it.product_name}</span>
+              <span className="muted small">　系统库存 {it.system_qty}{it.serial_managed ? ' 台' : ' 件'}</span>
+            </div>
+            {it.serial_managed ? (
+              <div className="inline-row" style={{ gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+                {it.serials.map((sn) => {
+                  const checked = (serialSel[it.id] || []).includes(sn);
+                  return (
+                    <label key={sn} className="small">
+                      <input
+                        type="checkbox"
+                        disabled={!editable}
+                        checked={checked}
+                        onChange={(e) => {
+                          const cur = serialSel[it.id] || [];
+                          setSerialSel({ ...serialSel, [it.id]: e.target.checked ? [...cur, sn] : cur.filter((x) => x !== sn) });
+                        }}
+                      />{' '}
+                      {sn}
+                    </label>
+                  );
+                })}
+                {it.serials.length === 0 && <span className="muted small">无在库串码</span>}
+                <span className="small muted">已点 {(serialSel[it.id] || []).length} 台，未点到的确认时按缺失处理</span>
+              </div>
+            ) : (
+              <label className="small">
+                实盘数量{' '}
+                <input
+                  className="input"
+                  style={{ width: 100, display: 'inline-block' }}
+                  type="number"
+                  min={0}
+                  disabled={!editable}
+                  value={qtyMap[it.id] ?? ''}
+                  placeholder={String(it.system_qty)}
+                  onChange={(e) => setQtyMap({ ...qtyMap, [it.id]: e.target.value })}
+                />
+              </label>
+            )}
+          </div>
+        ))}
+        {detail.items.length === 0 && <Empty text="该门店暂无可盘点商品。" />}
+      </div>
+      {editable && (
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn" type="button" disabled={busy} onClick={() => void save(false)}>保存草稿</button>
+          <button className="btn btn-red" type="button" disabled={busy} onClick={() => void save(true)}>保存并提交审核</button>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/* ---------------- 库龄积压（第八批） ---------------- */
+
+function StaleTab(props: { toast: (m: string) => void }) {
+  const [days, setDays] = useState(90);
+  const [daysInput, setDaysInput] = useState('90');
+  const [rows, setRows] = useState<Record<string, unknown>[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [isAdmin, setIsAdmin] = useState(false);
+
+  const load = useCallback(async (d?: number) => {
+    setLoading(true);
+    try {
+      const r = await api.staleStock(d);
+      setRows(r.rows || []);
+      setDays(r.days);
+      setDaysInput(String(r.days));
+    } catch {
+      setRows([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const s = await api.staleSetting();
+        await load(s.stale_days);
+      } catch {
+        await load();
+      }
+    })();
+  }, [load]);
+
+  useEffect(() => {
+    api.authState().then((s) => setIsAdmin(s.user?.role !== 'store_admin')).catch(() => setIsAdmin(false));
+  }, []);
+
+  const saveDays = async () => {
+    const v = Math.floor(Number(daysInput));
+    if (!Number.isFinite(v) || v < 1) {
+      props.toast('阈值天数不正确');
+      return;
+    }
+    try {
+      if (isAdmin) await api.saveStaleSetting(v);
+      await load(v);
+      props.toast(`积压阈值已设为 ${v} 天`);
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '保存失败');
+    }
+  };
+
+  const exportCsv = () => {
+    const header = '类型,串码,商品,门店,数量,在库天数,入库/批次时间,是否近似';
+    const lines = rows.map((r) =>
+      [
+        r.kind === 'serial' ? '串码机' : '数量机（批次近似）',
+        String(r.serial || ''),
+        String(r.product_name || ''),
+        String(r.store_name || ''),
+        String(r.qty ?? 0),
+        String(r.age_days ?? 0),
+        String(r.since || '').slice(0, 10),
+        r.approx ? '近似' : '精确',
+      ].join(','),
+    );
+    const blob = new Blob([`﻿${header}\n${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '库龄积压清单.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div>
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <span>在库超过</span>
+        <input className="input" style={{ maxWidth: 90 }} type="number" min={1} value={daysInput} onChange={(e) => setDaysInput(e.target.value)} />
+        <span>天的库存</span>
+        <button className="btn btn-sm" type="button" onClick={() => void saveDays()}>应用{isAdmin ? '并保存' : ''}</button>
+        <div className="spacer" />
+        <button className="btn btn-sm" type="button" onClick={exportCsv} disabled={!rows.length}>导出 CSV</button>
+      </div>
+      <p className="page-sub">串码机逐台按建档时间算库龄；数量机无逐件时间，按入库批次近似（老批次量截断到当前库存，标注「近似」）。当前阈值 {days} 天。</p>
+      {loading ? (
+        <div className="empty">正在加载积压清单…</div>
+      ) : rows.length === 0 ? (
+        <Empty text="暂无超阈值的积压库存。" />
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>类型</th>
+                <th>串码</th>
+                <th>商品</th>
+                <th>门店</th>
+                <th className="num">数量</th>
+                <th className="num">在库天数</th>
+                <th>起算时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, i) => (
+                <tr key={i}>
+                  <td>{r.kind === 'serial' ? '串码机' : '数量机（近似）'}</td>
+                  <td>{String(r.serial || '—')}</td>
+                  <td className="bold">{String(r.product_name || '')}</td>
+                  <td>{String(r.store_name || '')}</td>
+                  <td className="num">{String(r.qty ?? 0)}</td>
+                  <td className="num">{String(r.age_days ?? 0)} 天</td>
+                  <td>{String(r.since || '').slice(0, 10)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

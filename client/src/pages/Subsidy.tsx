@@ -384,39 +384,139 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
   );
 }
 
+const ATTACH_KINDS = ['发票照片', '身份证照片', '旧机回收证明', '其他'];
+const ATTACH_REVIEW_LABEL: Record<string, string> = { pending: '待审核', approved: '已通过', rejected: '已驳回' };
+
 function AttachmentsModal(props: { order: R; onClose: () => void }) {
   const [list, setList] = useState<R[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  useEffect(() => {
-    apiRaw
-      .get<R>(`/api/subsidy/list-subsidy-attachments${qs({ orderId: str(props.order, 'id') })}`)
-      .then((r) => setList(arrOf(r, 'attachments')))
-      .catch((e: unknown) => setError(errMsg(e)))
-      .finally(() => setLoading(false));
+  const [kind, setKind] = useState('发票照片');
+  const [uploading, setUploading] = useState(false);
+  const { toast, node: toastNode } = useToast();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r = await apiRaw.get<R>(`/api/subsidy/list-subsidy-attachments${qs({ orderId: str(props.order, 'id') })}`);
+      setList(arrOf(r, 'attachments'));
+    } catch (e: unknown) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
   }, [props.order]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const onFile = (f: File | undefined) => {
+    if (!f) return;
+    if (!/\.(jpe?g|png)$/i.test(f.name)) {
+      setError('只支持 jpg / png 图片');
+      return;
+    }
+    if (f.size > 10 * 1024 * 1024) {
+      setError('单个文件不能超过 10MB');
+      return;
+    }
+    setError('');
+    setUploading(true);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const dataUrl = String(reader.result || '');
+        await apiRaw.post('/api/subsidy/add-subsidy-attachment', {
+          orderId: str(props.order, 'id'),
+          kind,
+          fileName: f.name,
+          dataBase64: dataUrl.split(',')[1] || '',
+        });
+        toast('附件已上传');
+        await load();
+      } catch (e) {
+        setError(errMsg(e));
+      } finally {
+        setUploading(false);
+      }
+    };
+    reader.onerror = () => {
+      setUploading(false);
+      setError('读取文件失败');
+    };
+    reader.readAsDataURL(f);
+  };
+
+  const del = async (r: R) => {
+    if (!window.confirm('确认删除这个附件吗？文件将一并删除。')) return;
+    try {
+      await apiRaw.post('/api/subsidy/delete-subsidy-attachment', { attachmentId: str(r, 'id') });
+      toast('附件已删除');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+
   return (
     <Modal title={`订单附件 — ${str(props.order, 'order_no', 'orderNo') || ''}`} onClose={props.onClose}>
-      <UploadPendingNote where="国补订单附件暂不支持上传；" />
       {error && <div className="error-box">{error}</div>}
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <select className="select" style={{ maxWidth: 150 }} value={kind} onChange={(e) => setKind(e.target.value)}>
+          {ATTACH_KINDS.map((k) => (
+            <option key={k} value={k}>{k}</option>
+          ))}
+        </select>
+        <label className="btn btn-red btn-sm" style={{ cursor: 'pointer' }}>
+          {uploading ? '上传中…' : '上传图片（jpg/png ≤10MB）'}
+          <input
+            type="file"
+            accept="image/jpeg,image/png"
+            style={{ display: 'none' }}
+            disabled={uploading}
+            onChange={(e) => {
+              onFile(e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+        </label>
+        <span className="muted small">如激活照片、身份证正反面等；上传后走现有附件审核链。</span>
+      </div>
       {loading ? (
         <div className="empty">正在加载附件…</div>
       ) : list.length === 0 ? (
         <p className="muted small" style={{ lineHeight: 1.7 }}>该订单暂无附件记录。附件审核状态：{str(props.order, 'attach_review', 'attachReview') || '无附件'}。</p>
       ) : (
-        <Tbl
-          cols={[
-            { label: '种类', render: (r) => str(r, 'kind') || '—' },
-            { label: '文件名', render: (r) => str(r, 'file_name', 'fileName') || '—' },
-            { label: '审核状态', render: (r) => str(r, 'review_status', 'reviewStatus') || '—' },
-            { label: '审核备注', render: (r) => str(r, 'review_note', 'reviewNote') || '—' },
-          ]}
-          rows={list}
-        />
+        <div>
+          {list.map((r) => (
+            <div key={str(r, 'id')} className="inline-row" style={{ gap: 10, padding: '6px 0', borderBottom: '1px solid #eee', flexWrap: 'wrap' }}>
+              {r.has_file ? (
+                <img
+                  src={str(r, 'file_url', 'fileUrl')}
+                  alt={str(r, 'file_name', 'fileName')}
+                  style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 6, border: '1px solid #ddd' }}
+                />
+              ) : (
+                <span className="muted small">（无文件）</span>
+              )}
+              <span className="tag">{str(r, 'kind') || '其他'}</span>
+              <span>{str(r, 'file_name', 'fileName') || '—'}</span>
+              <span className="small muted">{ATTACH_REVIEW_LABEL[str(r, 'review_status', 'reviewStatus')] || str(r, 'review_status', 'reviewStatus')}</span>
+              {str(r, 'review_note', 'reviewNote') && <span className="small muted">{str(r, 'review_note', 'reviewNote')}</span>}
+              <span style={{ flex: 1 }} />
+              {r.has_file ? (
+                <a className="btn btn-sm" href={str(r, 'file_url', 'fileUrl')} target="_blank" rel="noreferrer">打开</a>
+              ) : null}
+              <button className="btn btn-sm" type="button" onClick={() => void del(r)}>删除</button>
+            </div>
+          ))}
+        </div>
       )}
       <div className="form-actions">
         <button className="btn btn-red" type="button" onClick={props.onClose}>关闭</button>
       </div>
+      {toastNode}
     </Modal>
   );
 }

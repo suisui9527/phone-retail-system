@@ -50,6 +50,8 @@ import {
   regions,
   roles,
   serials,
+  stocktakeItems,
+  stocktakeOrders,
   staff,
   stock,
   stockMovements,
@@ -301,6 +303,11 @@ const STORE_ADMIN_ALLOW: [string, RegExp][] = [
   ['GET', /^\/transfer-orders$/],
   ['POST', /^\/transfer-orders\/[^/]+\/(confirm|reject|cancel)$/],
   ['POST', /^\/stocktake$/],
+  ['POST', /^\/stocktakes$/],
+  ['GET', /^\/stocktakes$/],
+  ['GET', /^\/stocktakes\/[^/]+$/],
+  ['POST', /^\/stocktakes\/[^/]+\/items$/],
+  ['POST', /^\/stocktakes\/[^/]+\/submit$/],
   ['GET', /^\/orders$/],
   ['POST', /^\/orders\/checkout$/],
   ['POST', /^\/orders\/[^/]+\/void$/],
@@ -1146,7 +1153,7 @@ router.get(
     const conds = [eq(products.tenantId, tid)];
     if (search) conds.push(or(ilike(products.name, `%${search}%`), ilike(products.barcode, `%${search}%`), ilike(products.brand, `%${search}%`))!);
     const rows = await db.select().from(products).where(and(...conds)).orderBy(desc(products.createdAt));
-    return res.json(rows.map((p) => ({ ...p, costPrice: num(p.costPrice), retailPrice: num(p.retailPrice) })));
+    return res.json(rows.map((p) => ({ ...p, costPrice: num(p.costPrice), retailPrice: num(p.retailPrice), assessCostPrice: p.assessCostPrice == null ? null : num(p.assessCostPrice) })));
   }),
 );
 router.post(
@@ -1155,7 +1162,7 @@ router.post(
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
-    const { name, spec, barcode, brand, category, costPrice, retailPrice, serialManaged, serial_managed } = req.body || {};
+    const { name, spec, barcode, brand, category, costPrice, retailPrice, serialManaged, serial_managed, assessCostPrice } = req.body || {};
     if (!name) return err(res, 400, '请填写商品名称');
     const cats = ['手机', '平板', '配件', '穿戴设备', '服务', '其他'];
     if (category && !cats.includes(category)) return err(res, 400, '商品分类不正确');
@@ -1173,12 +1180,13 @@ router.post(
         brand: brand || null,
         category: category || '其他',
         costPrice: String(round2(num(costPrice))),
+        assessCostPrice: assessCostPrice === undefined || assessCostPrice === null || assessCostPrice === '' ? null : String(round2(num(assessCostPrice))),
         retailPrice: String(round2(num(retailPrice))),
         serialManaged: !!(serialManaged ?? serial_managed ?? false),
         active: true,
       })
       .returning();
-    return res.status(201).json({ ...p, costPrice: num(p.costPrice), retailPrice: num(p.retailPrice) });
+    return res.status(201).json({ ...p, costPrice: num(p.costPrice), retailPrice: num(p.retailPrice), assessCostPrice: p.assessCostPrice == null ? null : num(p.assessCostPrice) });
   }),
 );
 router.patch(
@@ -1189,7 +1197,7 @@ router.patch(
     if (!tid) return;
     const rows = await db.select().from(products).where(and(eq(products.id, req.params.id), eq(products.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该商品');
-    const { name, spec, barcode, brand, category, costPrice, retailPrice, serialManaged, serial_managed, active } = req.body || {};
+    const { name, spec, barcode, brand, category, costPrice, retailPrice, serialManaged, serial_managed, active, assessCostPrice } = req.body || {};
     if (barcode) {
       const dup = await db
         .select()
@@ -1207,13 +1215,16 @@ router.patch(
         ...(brand !== undefined ? { brand } : {}),
         ...(category !== undefined ? { category } : {}),
         ...(costPrice !== undefined ? { costPrice: String(round2(num(costPrice))) } : {}),
+        ...(assessCostPrice !== undefined
+          ? { assessCostPrice: assessCostPrice === null || assessCostPrice === '' ? null : String(round2(num(assessCostPrice))) }
+          : {}),
         ...(retailPrice !== undefined ? { retailPrice: String(round2(num(retailPrice))) } : {}),
         ...(serialManaged !== undefined || serial_managed !== undefined ? { serialManaged: !!(serialManaged ?? serial_managed) } : {}),
         ...(active !== undefined ? { active: !!active } : {}),
       })
       .where(eq(products.id, req.params.id))
       .returning();
-    return res.json({ ...p, costPrice: num(p.costPrice), retailPrice: num(p.retailPrice) });
+    return res.json({ ...p, costPrice: num(p.costPrice), retailPrice: num(p.retailPrice), assessCostPrice: p.assessCostPrice == null ? null : num(p.assessCostPrice) });
   }),
 );
 
@@ -1889,6 +1900,285 @@ router.post(
       return { oldQty, qty };
     });
     return res.json({ ok: true, ...result });
+  }),
+);
+
+/* ---------------- 盘点单（第八批）：录盘点结果 → 提交 → 审核确认后才调账 ---------------- */
+function stocktakeNo(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  return `PD${ymd}${Math.floor(100000 + Math.random() * 900000)}`;
+}
+
+const stocktakeOut = (o: typeof stocktakeOrders.$inferSelect, storeName: string) => ({
+  id: o.id,
+  stocktake_no: o.stocktakeNo,
+  store_id: o.storeId,
+  store_name: storeName,
+  status: o.status,
+  created_by: o.createdBy,
+  audited_by: o.auditedBy,
+  audited_at: o.auditedAt,
+  created_at: o.createdAt,
+});
+
+async function loadStocktake(tid: string, id: string) {
+  const rows = await db.select().from(stocktakeOrders).where(and(eq(stocktakeOrders.id, id), eq(stocktakeOrders.tenantId, tid)));
+  return rows[0] || null;
+}
+
+router.get(
+  '/stocktakes',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const conds = [eq(stocktakeOrders.tenantId, tid)];
+    const scopeSet = scopeStoreIds(req);
+    if (scopeSet) conds.push(inArray(stocktakeOrders.storeId, scopeSet));
+    else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(stocktakeOrders.storeId, req.query.storeId as string));
+    const rows = await db.select().from(stocktakeOrders).where(and(...conds)).orderBy(desc(stocktakeOrders.createdAt)).limit(200);
+    const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+    const names = new Map(storeRows.map((s) => [s.id, s.name]));
+    return res.json(rows.map((o) => stocktakeOut(o, names.get(o.storeId) ?? '')));
+  }),
+);
+
+router.post(
+  '/stocktakes',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const storeId = String((req.body || {}).storeId || '');
+    if (!storeId) return err(res, 400, '请选择门店');
+    if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
+    if (!storeInScope(req, storeId)) return err(res, 403, '门店账号只能盘点本店或授权门店');
+    const order = await db.transaction(async (tx) => {
+      const [o] = await tx
+        .insert(stocktakeOrders)
+        .values({ tenantId: tid, stocktakeNo: stocktakeNo(), storeId, status: 'draft', createdBy: req.user!.accountId })
+        .returning();
+      const stockRows = await tx.select().from(stock).where(and(eq(stock.tenantId, tid), eq(stock.storeId, storeId)));
+      const serialRows = await tx
+        .select()
+        .from(serials)
+        .where(and(eq(serials.tenantId, tid), eq(serials.storeId, storeId), eq(serials.status, 'in_stock')));
+      const prodIds = new Set<string>([...stockRows.map((r) => r.productId), ...serialRows.map((r) => r.productId)]);
+      for (const pid of prodIds) {
+        const st = stockRows.find((r) => r.productId === pid);
+        const sers = serialRows.filter((r) => r.productId === pid).map((r) => r.serial);
+        await tx.insert(stocktakeItems).values({
+          stocktakeId: o.id,
+          productId: pid,
+          systemQty: st ? st.qty : sers.length,
+          countedQty: null,
+          serials: JSON.stringify(sers),
+          countedSerials: '',
+        });
+      }
+      return o;
+    });
+    return res.status(201).json({ id: order.id, stocktake_no: order.stocktakeNo, status: order.status });
+  }),
+);
+
+router.get(
+  '/stocktakes/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadStocktake(tid, req.params.id);
+    if (!o) return err(res, 404, '盘点单不存在');
+    if (!storeInScope(req, o.storeId)) return err(res, 403, '门店账号只能查看本店或授权门店盘点单');
+    const items = await db.select().from(stocktakeItems).where(eq(stocktakeItems.stocktakeId, o.id));
+    const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+    const prodById = new Map(prodRows.map((p) => [p.id, p]));
+    const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+    const names = new Map(storeRows.map((s) => [s.id, s.name]));
+    return res.json({
+      ...stocktakeOut(o, names.get(o.storeId) ?? ''),
+      items: items.map((i) => ({
+        id: i.id,
+        product_id: i.productId,
+        product_name: prodById.get(i.productId)?.name ?? '',
+        serial_managed: !!prodById.get(i.productId)?.serialManaged,
+        system_qty: i.systemQty,
+        counted_qty: i.countedQty,
+        serials: parseSerialList(i.serials),
+        counted_serials: parseSerialList(i.countedSerials),
+      })),
+    });
+  }),
+);
+
+router.post(
+  '/stocktakes/:id/items',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadStocktake(tid, req.params.id);
+    if (!o) return err(res, 404, '盘点单不存在');
+    if (!storeInScope(req, o.storeId)) return err(res, 403, '门店账号只能盘点本店或授权门店');
+    if (o.status !== 'draft') return err(res, 400, '只有草稿状态的盘点单可以录入结果');
+    const items = (req.body || {}).items;
+    if (!Array.isArray(items)) return err(res, 400, '盘点结果格式不正确');
+    for (const it of items) {
+      const patch: Record<string, unknown> = {};
+      if (it.countedQty !== undefined) {
+        const q = Math.floor(Number(it.countedQty));
+        if (!Number.isFinite(q) || q < 0) return err(res, 400, '实盘数量不正确');
+        patch.countedQty = q;
+      }
+      if (it.countedSerials !== undefined) {
+        const list = (Array.isArray(it.countedSerials) ? it.countedSerials : [])
+          .map((x: any) => normalizeSerial(x))
+          .filter(Boolean);
+        assertSerialFormat(list);
+        patch.countedSerials = JSON.stringify([...new Set(list)]);
+        patch.countedQty = list.length;
+      }
+      if (Object.keys(patch).length) {
+        await db
+          .update(stocktakeItems)
+          .set(patch)
+          .where(and(eq(stocktakeItems.id, String(it.itemId)), eq(stocktakeItems.stocktakeId, o.id)));
+      }
+    }
+    return res.json({ ok: true });
+  }),
+);
+
+router.post(
+  '/stocktakes/:id/submit',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadStocktake(tid, req.params.id);
+    if (!o) return err(res, 404, '盘点单不存在');
+    if (!storeInScope(req, o.storeId)) return err(res, 403, '门店账号只能提交本店或授权门店盘点单');
+    if (o.status !== 'draft') return err(res, 400, '只有草稿状态的盘点单可以提交');
+    const items = await db.select().from(stocktakeItems).where(eq(stocktakeItems.stocktakeId, o.id));
+    if (items.some((i) => i.countedQty == null)) return err(res, 400, '还有商品未录入实盘结果，请先补齐');
+    await db.update(stocktakeOrders).set({ status: 'pending' }).where(eq(stocktakeOrders.id, o.id));
+    return res.json({ ok: true, status: 'pending' });
+  }),
+);
+
+router.post(
+  '/stocktakes/:id/confirm',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const o = await loadStocktake(tid, req.params.id);
+    if (!o) return err(res, 404, '盘点单不存在');
+    if (o.status !== 'pending') return err(res, 400, '只有待审核的盘点单可以确认');
+    const items = await db.select().from(stocktakeItems).where(eq(stocktakeItems.stocktakeId, o.id));
+    const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+    const prodById = new Map(prodRows.map((p) => [p.id, p]));
+    await db.transaction(async (tx) => {
+      for (const it of items) {
+        const p = prodById.get(it.productId);
+        if (!p) continue;
+        if (p.serialManaged) {
+          const expected = parseSerialList(it.serials);
+          const counted = parseSerialList(it.countedSerials);
+          // 实盘串码必须有档案且在本店在库（在其他门店/已售出/无档案 → 整单确认失败）
+          for (const cs of counted) {
+            const sr = await tx
+              .select()
+              .from(serials)
+              .where(and(eq(serials.tenantId, tid), eq(serials.serial, cs)))
+              .limit(1);
+            if (!sr.length) throw Object.assign(new Error(`串码 ${cs} 没有档案，无法确认盘点`), { status: 400 });
+            if (sr[0].status !== 'in_stock' || sr[0].storeId !== o.storeId) {
+              throw Object.assign(new Error(`串码 ${cs} 不在本店在库（当前状态 ${sr[0].status}），无法确认盘点`), { status: 400 });
+            }
+          }
+          const countedSet = new Set(counted);
+          const missing = expected.filter((x) => !countedSet.has(x));
+          for (const ms of missing) {
+            await tx
+              .update(serials)
+              .set({ status: 'missing' })
+              .where(and(eq(serials.tenantId, tid), eq(serials.serial, ms)));
+            await tx.insert(stockMovements).values({
+              tenantId: tid, storeId: o.storeId, productId: it.productId, type: 'stocktake',
+              qtyChange: -1, serial: ms, refId: o.id, remark: `盘点缺失 ${o.stocktakeNo}`,
+            });
+          }
+          if (missing.length) await adjustStock(tx, tid, o.storeId, it.productId, -missing.length);
+        } else {
+          const counted = it.countedQty ?? it.systemQty;
+          const delta = counted - it.systemQty;
+          if (delta !== 0) {
+            await adjustStock(tx, tid, o.storeId, it.productId, delta);
+            await tx.insert(stockMovements).values({
+              tenantId: tid, storeId: o.storeId, productId: it.productId, type: 'stocktake',
+              qtyChange: delta, serial: null, refId: o.id, remark: `盘点 ${o.stocktakeNo}：${it.systemQty} → ${counted}`,
+            });
+          }
+        }
+      }
+      await tx
+        .update(stocktakeOrders)
+        .set({ status: 'confirmed', auditedBy: req.user!.accountId, auditedAt: new Date() })
+        .where(eq(stocktakeOrders.id, o.id));
+    });
+    return res.json({ ok: true, status: 'confirmed' });
+  }),
+);
+
+router.post(
+  '/stocktakes/:id/reject',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const o = await loadStocktake(tid, req.params.id);
+    if (!o) return err(res, 404, '盘点单不存在');
+    if (o.status !== 'pending') return err(res, 400, '只有待审核的盘点单可以驳回');
+    await db
+      .update(stocktakeOrders)
+      .set({ status: 'rejected', auditedBy: req.user!.accountId, auditedAt: new Date() })
+      .where(eq(stocktakeOrders.id, o.id));
+    return res.json({ ok: true, status: 'rejected' });
+  }),
+);
+
+/* 库龄积压阈值配置（第八批）：天数存 tenant_settings.stale_days，默认 90 */
+router.get(
+  '/inventory/stale-setting',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db
+      .select()
+      .from(tenantSettings)
+      .where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, 'stale_days')))
+      .limit(1);
+    const v = rows.length ? Math.floor(Number(rows[0].value)) : NaN;
+    return res.json({ stale_days: Number.isFinite(v) && v > 0 ? v : 90 });
+  }),
+);
+
+router.put(
+  '/inventory/stale-setting',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const v = Math.floor(Number((req.body || {}).staleDays ?? (req.body || {}).stale_days ?? NaN));
+    if (!Number.isFinite(v) || v < 1 || v > 3650) return err(res, 400, '积压阈值天数不正确（1–3650）');
+    await setTenantSetting(db, tid, 'stale_days', String(v));
+    return res.json({ stale_days: v });
   }),
 );
 
