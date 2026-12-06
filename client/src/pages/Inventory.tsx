@@ -18,7 +18,7 @@ import api, {
 } from '../api';
 import { Empty, Modal } from '../components/ui';
 
-type SubTab = 'stock' | 'purchase' | 'transfer' | 'returns' | 'movements' | 'purchases' | 'trace' | 'stale' | 'alerts';
+type SubTab = 'stock' | 'purchase' | 'transfer' | 'returns' | 'movements' | 'purchases' | 'trace' | 'types' | 'stale' | 'alerts';
 
 function isSerialManaged(p: Product): boolean {
   return p.serialManaged === true || p.hasSerial === true;

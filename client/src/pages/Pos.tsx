@@ -82,7 +82,7 @@ export default function PosPage(props: {
   const [reassignReason, setReassignReason] = useState('');
   const [auth, setAuth] = useState<AuthUser | null>(null);
   useEffect(() => {
-    api.authState().then(setAuth).catch(() => undefined);
+    api.authState().then((st) => setAuth(st.user ?? null)).catch(() => undefined);
   }, []);
   const isAdmin = auth?.role !== 'store_admin';
 
@@ -220,7 +220,8 @@ export default function PosPage(props: {
       return;
     }
     if (isSerialManaged(p)) {
-      // 系统按库龄最长自动配串（第二十批）：购物车已占用的串码依次往后排
+      // 系统按库龄最长自动配串（第二十批）：购物车已占用的串码依次往后排；配串请求中防重复点击
+      if (allocating) return;
       const exclude = cart.filter((c) => c.productId === p.id && c.serial).map((c) => c.serial!);
       setAllocating(true);
       api
