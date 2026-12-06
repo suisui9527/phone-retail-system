@@ -126,6 +126,13 @@
       "when": 1796554968584,
       "tag": "0017_batch17_store_avg_costs",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796555505923,
+      "tag": "0018_batch18_cost_adjustments",
+      "breakpoints": true
     }
   ],
   "version": "7"

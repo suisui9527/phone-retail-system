@@ -84,6 +84,7 @@ export default function InventoryPage(props: {
         <div>
           <PurchasesTab storeId={storeId} toast={toast} />
           <PurchaseReturnsSection stores={stores} toast={toast} />
+          <PriceAdjustSection stores={stores} toast={toast} />
         </div>
       )}
       {tab === 'trace' && <SerialTraceTab />}
@@ -3214,6 +3215,276 @@ function AlertsTab(props: { stores: Store[]; storeId: string; toast: (m: string)
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/* ---------------- 价保 / 成本调整（第十八批） ----------------
+ * 价保单与成本调整单共用一张单据（类型区分），流程 草稿→提交→审核→办理；
+ * 办理后：生成供应商应收预挂，并调减在库实际成本（串码逐台留痕、非串码调门店均价）；
+ * 返利单只生成应收、不调成本。实际成本 = 采购成本 − 价保 − 成本调整。 */
+
+type CashbackDoc = {
+  id: string; doc_no: string; title: string; store_id: string; store_name: string;
+  biz_type: string; supplier: string; product_name: string; serial_no: string;
+  unit_adj_cents: number; qty: number; total_adj_cents: number; hang_cents: number;
+  status: string; created_at: string;
+};
+type CostAdjRow = {
+  id: string; store_name: string; kind: string; serial: string; doc_no: string;
+  biz_type: string; qty: number; amount: number; before_cost: number | null;
+  after_cost: number | null; created_at: string; product_id: string;
+};
+
+const CASHBACK_STATUS: Record<string, string> = { draft: '草稿', pending: '待审核', approved: '已审核', processed: '已办理' };
+const CASHBACK_TYPE: Record<string, string> = { price: '价保', adjust: '成本调整', rebate: '返利' };
+
+function PriceAdjustSection(props: { stores: Store[]; toast: (m: string) => void }) {
+  const [visible, setVisible] = useState(false);
+  const [rows, setRows] = useState<CashbackDoc[]>([]);
+  const [adjs, setAdjs] = useState<CostAdjRow[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [showForm, setShowForm] = useState(false);
+  const [acting, setActing] = useState('');
+  const [bizType, setBizType] = useState('price');
+  const [supplier, setSupplier] = useState('');
+  const [storeId, setStoreId] = useState('');
+  const [productId, setProductId] = useState('');
+  const [serialsText, setSerialsText] = useState('');
+  const [qty, setQty] = useState('1');
+  const [unitAdj, setUnitAdj] = useState('');
+  const [title, setTitle] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await apiRaw.get<{ cashbacks?: CashbackDoc[] }>('/api/purchase/list-pur-cashbacks?limit=100');
+      setRows(r?.cashbacks ?? []);
+      setVisible(true);
+      const a = await apiRaw.get<{ adjustments?: CostAdjRow[] }>('/api/purchase/list-cost-adjustments?limit=50');
+      setAdjs(a?.adjustments ?? []);
+    } catch {
+      setVisible(false);
+      setRows([]);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useEffect(() => {
+    if (!visible) return;
+    api.products('').then((l) => setProducts(asArray<Product>(l))).catch(() => setProducts([]));
+  }, [visible]);
+
+  if (!visible) return null;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const prod = products.find((p) => p.id === productId);
+    if (!storeId || !prod) {
+      setError('请选择门店与商品');
+      return;
+    }
+    const serials = splitSerialText(serialsText);
+    const q = serials.length > 0 ? serials.length : Math.floor(Number(qty) || 0);
+    if (q <= 0) {
+      setError('请输入数量');
+      return;
+    }
+    const ua = Number(unitAdj);
+    if (!Number.isFinite(ua) || ua <= 0) {
+      setError('请输入单台调减金额（元）');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/purchase/save-pur-cashback', {
+        bizType, supplier: supplier.trim(), storeId, productId: prod.id,
+        serialNo: serials.join(','), qty: q, unitAdjYuan: ua, title: title.trim(),
+      });
+      props.toast('单据已保存为草稿，提交并审核后办理生效');
+      setShowForm(false);
+      setSerialsText('');
+      setQty('1');
+      setUnitAdj('');
+      setTitle('');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const act = async (row: CashbackDoc, action: 'submit' | 'approve' | 'reject' | 'process') => {
+    if (action === 'process' && !window.confirm('办理后将调减在库实际成本并生成供应商应收，确定办理吗？')) return;
+    setActing(row.id + action);
+    try {
+      if (action === 'process') {
+        const r = await apiRaw.post<{ cost_adjusted?: { mode?: string; serials?: number; qty?: number; amount?: number } | null }>(
+          '/api/purchase/process-pur-cashback',
+          { id: row.id },
+        );
+        const ca = r?.cost_adjusted;
+        props.toast(ca ? `已办理，调减成本 ${ca.amount ?? 0} 元（${ca.mode === 'serial' ? `串码 ${ca.serials ?? 0} 台` : `数量 ${ca.qty ?? 0}`}）` : '已办理');
+      } else {
+        await apiRaw.post('/api/purchase/set-pur-cashback-status', { id: row.id, action });
+        props.toast(action === 'submit' ? '已提交审核' : action === 'approve' ? '已审核通过' : '已驳回回草稿');
+      }
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '操作失败');
+    } finally {
+      setActing('');
+    }
+  };
+
+  const prodName = (id: string) => products.find((p) => p.id === id)?.name ?? id;
+
+  return (
+    <div style={{ marginTop: 28 }}>
+      <div className="section-head">
+        <h3 className="section-title">价保 / 成本调整</h3>
+        <button className="btn btn-red btn-sm" type="button" onClick={() => setShowForm((v) => !v)}>
+          {showForm ? '收起' : '新建单据'}
+        </button>
+      </div>
+      <p className="page-sub">
+        供应商降价补差走价保单，盘亏外成本修正走成本调整单：草稿 → 提交 → 审核 → 办理。办理后调减在库实际成本
+        （串码逐台留痕、非串码调门店均价），已售出的不回溯；返利单只生成供应商应收、不调成本。
+      </p>
+      {showForm && (
+        <form className="card" onSubmit={submit} style={{ marginBottom: 16 }}>
+          <div className="form-grid">
+            <label>
+              单据类型
+              <select className="input" value={bizType} onChange={(e) => setBizType(e.target.value)}>
+                <option value="price">价保</option>
+                <option value="adjust">成本调整</option>
+                <option value="rebate">返利（不调成本）</option>
+              </select>
+            </label>
+            <label>
+              供应商
+              <input className="input" value={supplier} onChange={(e) => setSupplier(e.target.value)} placeholder="如：华为 MSC" />
+            </label>
+            <label>
+              门店
+              <select className="input" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+                <option value="">请选择门店</option>
+                {props.stores.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              商品
+              <select className="input" value={productId} onChange={(e) => setProductId(e.target.value)}>
+                <option value="">请选择商品</option>
+                {products.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}{p.spec ? ` ${p.spec}` : ''}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              单台调减金额（元）
+              <input className="input" value={unitAdj} onChange={(e) => setUnitAdj(e.target.value)} inputMode="decimal" placeholder="如：200" />
+            </label>
+            <label>
+              数量（不填串码时生效）
+              <input className="input" value={qty} onChange={(e) => setQty(e.target.value)} inputMode="numeric" />
+            </label>
+            <label>
+              标题
+              <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="可空，默认政策名·商品名" />
+            </label>
+          </div>
+          <label style={{ display: 'block', marginTop: 10 }}>
+            串码（可选，一行一个；填写后按串码逐台调减，数量以串码个数为准）
+            <textarea className="input" rows={3} value={serialsText} onChange={(e) => setSerialsText(e.target.value)} placeholder="15 位串码，一行一个" />
+          </label>
+          {error && <div className="error" style={{ marginTop: 10 }}>{error}</div>}
+          <div style={{ marginTop: 12 }}>
+            <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存草稿'}</button>
+          </div>
+        </form>
+      )}
+      {rows.length === 0 ? (
+        <Empty text="暂无价保/成本调整单。" />
+      ) : (
+        <div className="tbl-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>单号</th><th>类型</th><th>供应商</th><th>商品</th><th>门店</th>
+                <th className="num">单台调减</th><th className="num">数量</th><th className="num">总调减</th>
+                <th>状态</th><th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.doc_no}</td>
+                  <td>{CASHBACK_TYPE[r.biz_type] ?? r.biz_type}</td>
+                  <td>{r.supplier || '—'}</td>
+                  <td>{r.product_name || '—'}</td>
+                  <td>{r.store_name || '—'}</td>
+                  <td className="num">¥{Number(r.unit_adj_cents ?? 0).toFixed(2)}</td>
+                  <td className="num">{r.qty}</td>
+                  <td className="num">¥{Number(r.total_adj_cents ?? 0).toFixed(2)}</td>
+                  <td>{CASHBACK_STATUS[r.status] ?? r.status}</td>
+                  <td>
+                    {r.status === 'draft' && (
+                      <button className="btn btn-sm" type="button" disabled={acting === r.id + 'submit'} onClick={() => void act(r, 'submit')}>提交</button>
+                    )}
+                    {r.status === 'pending' && (
+                      <>
+                        <button className="btn btn-sm" type="button" disabled={acting === r.id + 'approve'} onClick={() => void act(r, 'approve')}>审核通过</button>{' '}
+                        <button className="btn btn-sm" type="button" disabled={acting === r.id + 'reject'} onClick={() => void act(r, 'reject')}>驳回</button>
+                      </>
+                    )}
+                    {r.status === 'approved' && (
+                      <button className="btn btn-red btn-sm" type="button" disabled={acting === r.id + 'process'} onClick={() => void act(r, 'process')}>办理</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {adjs.length > 0 && (
+        <div style={{ marginTop: 20 }}>
+          <h4 className="section-title" style={{ fontSize: 15 }}>成本调整记录</h4>
+          <div className="tbl-wrap">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>时间</th><th>来源单号</th><th>类型</th><th>商品</th><th>串码</th><th>门店</th>
+                  <th className="num">数量</th><th className="num">调减额</th><th className="num">成本变化</th>
+                </tr>
+              </thead>
+              <tbody>
+                {adjs.map((a) => (
+                  <tr key={a.id}>
+                    <td>{a.created_at ? a.created_at.slice(0, 16).replace('T', ' ') : '—'}</td>
+                    <td>{a.doc_no}</td>
+                    <td>{CASHBACK_TYPE[a.biz_type] ?? a.biz_type}</td>
+                    <td>{prodName(a.product_id)}</td>
+                    <td>{a.serial || '—'}</td>
+                    <td>{a.store_name || '—'}</td>
+                    <td className="num">{a.qty}</td>
+                    <td className="num">¥{Number(a.amount ?? 0).toFixed(2)}</td>
+                    <td className="num">{a.before_cost != null && a.after_cost != null ? `${Number(a.before_cost).toFixed(2)} → ${Number(a.after_cost).toFixed(2)}` : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

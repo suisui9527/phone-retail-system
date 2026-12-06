@@ -13,6 +13,7 @@ import express, { Request, Response } from 'express';
 import { assertStoreInTenant, num, requireAuth, round2 } from '../auth';
 import { db } from '../db';
 import {
+  costAdjustments,
   finBills,
   orderItems,
   orders,
@@ -386,7 +387,7 @@ purchaseRouter.post(
     if (!tid) return;
     const b = req.body || {};
     if (!b.storeId) fail('请选择门店');
-    if (!['rebate', 'price'].includes(s(b.bizType) || 'rebate')) fail('业务类型应为 rebate 或 price');
+    if (!['rebate', 'price', 'adjust'].includes(s(b.bizType) || 'rebate')) fail('业务类型应为 rebate、price 或 adjust');
     const qty = Number(b.qty) || 1;
     if (!Number.isInteger(qty) || qty < 1) fail('数量应为正整数');
     const unitAdj = round2(num(b.unitAdjYuan));
@@ -568,6 +569,7 @@ purchaseRouter.post(
     };
     let hangCount = 0;
     let billId: string | null = null;
+    let costAdj: any = null;
     await db.transaction(async (tx) => {
       if (perSerial) {
         const each = Math.floor((hang * 100) / serialList.length) / 100;
@@ -606,9 +608,151 @@ purchaseRouter.post(
         })
         .returning();
       billId = bill ? bill.id : null;
+      // 成本调减（第十八批）：价保/成本调整单办理后调减在库实际成本并留痕；返利单不调成本
+      // （返利是达量返还收入，不对应单台成本下降；口径：实际成本 = 采购成本 − 价保 − 成本调整）。
+      // 已售出串码/已出库数量不调（历史订单成本快照不回溯），只调当前在库部分。
+      if ((row.bizType === 'price' || row.bizType === 'adjust') && row.productId) {
+        let unitAdj = yuan(row.unitAdjYuan);
+        if (unitAdj <= 0 && hang > 0 && row.qty > 0) unitAdj = round2(hang / row.qty);
+        if (unitAdj > 0) {
+          const prodRows = await tx.select().from(products).where(eq(products.id, row.productId)).limit(1);
+          const prod = prodRows[0];
+          if (prod?.serialManaged) {
+            // 目标串码：单据列明的优先；未列明时取该店该商品在库最早入库的 qty 台
+            let targets: any[] = [];
+            if (serialList.length) {
+              targets = await tx
+                .select()
+                .from(serials)
+                .where(
+                  and(
+                    eq(serials.tenantId, tid), eq(serials.storeId, row.storeId),
+                    eq(serials.productId, row.productId), eq(serials.status, 'in_stock'),
+                    inArray(serials.serial, serialList),
+                  ),
+                );
+            } else {
+              targets = await tx
+                .select()
+                .from(serials)
+                .where(
+                  and(
+                    eq(serials.tenantId, tid), eq(serials.storeId, row.storeId),
+                    eq(serials.productId, row.productId), eq(serials.status, 'in_stock'),
+                  ),
+                )
+                .orderBy(serials.createdAt)
+                .limit(row.qty);
+            }
+            let appliedTotal = 0;
+            for (const sr of targets) {
+              let base = yuan(prod.costPrice);
+              if (sr.purchaseId) {
+                const pi = await tx
+                  .select()
+                  .from(purchaseItems)
+                  .where(and(eq(purchaseItems.purchaseId, sr.purchaseId), eq(purchaseItems.productId, row.productId)))
+                  .limit(1);
+                if (pi.length) base = yuan(pi[0].costPrice);
+              }
+              const prior = await tx
+                .select({ a: costAdjustments.amount })
+                .from(costAdjustments)
+                .where(and(eq(costAdjustments.tenantId, tid), eq(costAdjustments.kind, 'serial'), eq(costAdjustments.serial, sr.serial)));
+              const priorSum = prior.reduce((a: number, r: any) => a + num(r.a), 0);
+              const before = Math.max(0, round2(base - priorSum));
+              const applied = Math.min(unitAdj, before);
+              await tx.insert(costAdjustments).values({
+                tenantId: tid, storeId: row.storeId, productId: row.productId, kind: 'serial',
+                serialId: sr.id, serial: sr.serial, docId: row.id, docNo: row.docNo, bizType: row.bizType,
+                qty: 1, unitAmount: moneyStr(applied), amount: moneyStr(applied),
+                beforeCost: String(before), afterCost: String(round2(before - applied)),
+                createdBy: req.user?.accountId ?? null,
+              });
+              appliedTotal = round2(appliedTotal + applied);
+            }
+            costAdj = { mode: 'serial', serials: targets.length, amount: appliedTotal };
+          } else if (prod) {
+            const stRows = await tx
+              .select()
+              .from(stock)
+              .where(and(eq(stock.tenantId, tid), eq(stock.storeId, row.storeId), eq(stock.productId, row.productId)))
+              .limit(1);
+            const stockQty = stRows.length ? stRows[0].qty : 0;
+            const units = Math.min(row.qty, stockQty);
+            if (units > 0) {
+              const avg = (await getAvgCost(tx, row.storeId, row.productId)) ?? yuan(prod.costPrice);
+              const adjTotal = round2(unitAdj * units);
+              const newAvg = Math.max(0, Math.round(((avg * stockQty - adjTotal) / stockQty + Number.EPSILON) * 10000) / 10000);
+              const avgRows = await tx
+                .select()
+                .from(storeAvgCosts)
+                .where(and(eq(storeAvgCosts.storeId, row.storeId), eq(storeAvgCosts.productId, row.productId)))
+                .limit(1);
+              if (avgRows.length) {
+                await tx.update(storeAvgCosts).set({ avgCost: String(newAvg), updatedAt: new Date() }).where(eq(storeAvgCosts.id, avgRows[0].id));
+              } else {
+                await tx.insert(storeAvgCosts).values({ tenantId: tid, storeId: row.storeId, productId: row.productId, avgCost: String(newAvg) });
+              }
+              await tx.insert(costAdjustments).values({
+                tenantId: tid, storeId: row.storeId, productId: row.productId, kind: 'avg',
+                serialId: null, serial: '', docId: row.id, docNo: row.docNo, bizType: row.bizType,
+                qty: units, unitAmount: moneyStr(unitAdj), amount: moneyStr(adjTotal),
+                beforeCost: String(avg), afterCost: String(newAvg),
+                createdBy: req.user?.accountId ?? null,
+              });
+              costAdj = { mode: 'avg', qty: units, amount: adjTotal, avg_from: avg, avg_to: newAvg };
+            } else {
+              costAdj = { mode: 'avg', qty: 0, amount: 0, note: '该店该商品已无在库数量，未调减成本' };
+            }
+          }
+          if (costAdj) {
+            await writeOpLog(tx, {
+              tenantId: tid,
+              accountId: req.user?.accountId ?? null,
+              action: 'cost_adjust',
+              targetType: 'pur_cashback',
+              targetId: row.id,
+              summary: `${row.bizType === 'price' ? '价保单' : '成本调整单'} ${row.docNo} 办理调减成本 ${costAdj.amount ?? 0} 元（${costAdj.mode === 'serial' ? `串码 ${costAdj.serials} 台` : `均价 ${costAdj.avg_from ?? '-'} → ${costAdj.avg_to ?? '-'}`}）`,
+            });
+          }
+        }
+      }
       await tx.update(purCashbacks).set({ status: 'processed', processedAt: now, billId }).where(eq(purCashbacks.id, row.id));
     });
-    return res.json({ ok: true, hang_items: hangCount, bill_id: billId });
+    return res.json({ ok: true, hang_items: hangCount, bill_id: billId, cost_adjusted: costAdj });
+  }),
+);
+
+/* 成本调整记录（第十八批）：价保/成本调整单办理后落地的调减痕迹，可按商品/串码/门店追溯。 */
+purchaseRouter.get(
+  '/purchase/list-cost-adjustments',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const conds: any[] = [eq(costAdjustments.tenantId, tid)];
+    if (req.query.storeId) conds.push(eq(costAdjustments.storeId, String(req.query.storeId)));
+    if (req.query.productId) conds.push(eq(costAdjustments.productId, String(req.query.productId)));
+    if (req.query.serial) conds.push(eq(costAdjustments.serial, String(req.query.serial)));
+    if (req.query.docId) conds.push(eq(costAdjustments.docId, String(req.query.docId)));
+    const rows = await db
+      .select()
+      .from(costAdjustments)
+      .where(and(...conds))
+      .orderBy(desc(costAdjustments.createdAt))
+      .limit(limitOf(req, 200, 500));
+    const names = await storeNames(tid);
+    return res.json({
+      adjustments: rows.map((r) => ({
+        id: r.id, store_id: r.storeId, store_name: names.get(r.storeId) ?? '',
+        product_id: r.productId, kind: r.kind, serial: r.serial,
+        doc_no: r.docNo, biz_type: r.bizType, qty: r.qty,
+        unit_amount: yuan(r.unitAmount), amount: yuan(r.amount),
+        before_cost: r.beforeCost != null ? num(r.beforeCost) : null,
+        after_cost: r.afterCost != null ? num(r.afterCost) : null,
+        created_at: iso(r.createdAt),
+      })),
+    });
   }),
 );
 

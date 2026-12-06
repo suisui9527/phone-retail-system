@@ -14,6 +14,7 @@ import { assertStoreInTenant, num, requireAuth, round2, scopeStoreIds } from '..
 import { db } from '../db';
 import {
   asOrders,
+  costAdjustments,
   distOrders,
   invPriorityMarks,
   invPriorityRules,
@@ -1029,19 +1030,27 @@ async function computeStaleRows(tid: string, fixedDays: number | null, storeFilt
   const serialConds = [eq(serials.tenantId, tid), eq(serials.status, 'in_stock')];
   if (storeFilter) serialConds.push(inArray(serials.storeId, storeFilter));
   const inStockSerials = await db.select().from(serials).where(and(...serialConds)).orderBy(asc(serials.createdAt)).limit(5000);
-  // 串码入库成本：其入库批次的 purchase_items.costPrice（按 purchaseId+productId 查），缺失时回退商品成本价
+  // 串码入库成本：其入库批次的 purchase_items.costPrice（按 purchaseId+productId 查），缺失时回退商品成本价；
+  // 再减该串码累计价保/成本调整（第十八批，与结账实际成本同口径）
   const purchaseIds = [...new Set(inStockSerials.map((r) => r.purchaseId).filter(Boolean))] as string[];
   const costByPurchaseProduct = new Map<string, number>();
   if (purchaseIds.length) {
     const items = await db.select().from(purchaseItems).where(inArray(purchaseItems.purchaseId, purchaseIds));
     for (const it of items) costByPurchaseProduct.set(`${it.purchaseId}|${it.productId}`, yuan(it.costPrice));
   }
+  const adjBySerial = new Map<string, number>();
+  const adjRows = await db
+    .select({ serial: costAdjustments.serial, amount: costAdjustments.amount })
+    .from(costAdjustments)
+    .where(and(eq(costAdjustments.tenantId, tid), eq(costAdjustments.kind, 'serial')));
+  for (const a of adjRows) adjBySerial.set(a.serial, round2((adjBySerial.get(a.serial) ?? 0) + yuan(a.amount)));
   const serialRows: any[] = [];
   for (const r of inStockSerials) {
     if (!r.createdAt) continue;
     const age = dayAge(new Date(r.createdAt));
     if (age < daysFor(r.storeId, r.productId)) continue;
-    const cost = (r.purchaseId ? costByPurchaseProduct.get(`${r.purchaseId}|${r.productId}`) : undefined) ?? yuan(prodById.get(r.productId)?.costPrice ?? 0);
+    const rawCost = (r.purchaseId ? costByPurchaseProduct.get(`${r.purchaseId}|${r.productId}`) : undefined) ?? yuan(prodById.get(r.productId)?.costPrice ?? 0);
+    const cost = Math.max(0, round2(rawCost - (adjBySerial.get(r.serial) ?? 0)));
     serialRows.push({
       kind: 'serial',
       serial: r.serial,

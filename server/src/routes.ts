@@ -25,6 +25,7 @@ import {
 import { db, pool } from './db';
 import {
   accounts,
+  costAdjustments,
   finAccounts,
   finDeposits,
   finFlows,
@@ -1403,7 +1404,8 @@ function round4(n: number): number {
 }
 
 /* 成本结转（第五批）：算一行商品的实际成本合计（元）。
- * 串码机逐台取该串码入库批次（purchase_items）的成本；非串码机第十七批起改取门店
+ * 串码机逐台取该串码入库批次（purchase_items）的成本，再减该串码累计价保/成本调整
+ * （第十八批，实际成本 = 采购成本 − 供应商价保 − 成本调整）；非串码机第十七批起改取门店
  * 移动加权平均成本（store_avg_costs），无均价记录时回退最近入库批次成本
  * （同店优先，其次全商户最近一批），再查不到回退商品当前成本价。
  * 结账时写入 order_items.cost_total 快照，报表毛利读快照，不再用当前价回算历史。 */
@@ -1434,6 +1436,13 @@ async function lineCostSnapshot(
           .limit(1);
         if (pi.length) unit = num(pi[0].costPrice);
       }
+      // 价保/成本调整（第十八批）：单台实际成本 = 入库批次成本 − 该串码累计调减（不低于 0）
+      const adjRows = await tx
+        .select({ a: costAdjustments.amount })
+        .from(costAdjustments)
+        .where(and(eq(costAdjustments.tenantId, tid), eq(costAdjustments.kind, 'serial'), eq(costAdjustments.serial, s)));
+      const adjSum = adjRows.reduce((a: number, r: any) => a + num(r.a), 0);
+      if (adjSum > 0) unit = Math.max(0, round2(unit - adjSum));
       sum = round2(sum + unit);
     }
     return sum;

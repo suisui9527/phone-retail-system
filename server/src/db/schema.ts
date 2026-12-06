@@ -141,6 +141,30 @@ export const storeAvgCosts = pgTable(
   (t) => [unique('store_avg_costs_store_product_unique').on(t.storeId, t.productId)],
 );
 
+/* 成本调整记录（第十八批）：价保单/成本调整单办理后落地的成本调减痕迹，可追溯。
+ * kind='serial'：逐台串码调减（amount=该台实际调减额，结账串码成本=入库批次成本−该串码累计调减， floor 0）；
+ * kind='avg'：非串码按在库数量调减门店均价（amount=总调减额，before/after 为调整前后均价）。
+ * 实际成本口径 = 采购成本 − 供应商价保 − 成本调整；历史订单已快照成本不回溯。 */
+export const costAdjustments = pgTable('cost_adjustments', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  productId: uuid('product_id').notNull().references(() => products.id),
+  kind: varchar('kind', { length: 16 }).default('serial').notNull(), // serial 逐台 | avg 均价
+  serialId: uuid('serial_id'),
+  serial: varchar('serial', { length: 255 }).default('').notNull(),
+  docId: uuid('doc_id'), // 来源单据（pur_cashbacks.id）
+  docNo: varchar('doc_no', { length: 32 }).default('').notNull(),
+  bizType: varchar('biz_type', { length: 16 }).default('price').notNull(), // price 价保 | adjust 成本调整
+  qty: integer('qty').default(1).notNull(),
+  unitAmount: numeric('unit_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 单台/单件调减额（元）
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(), // 实际调减总额（元，成本触底时小于名义额）
+  beforeCost: numeric('before_cost', { precision: 14, scale: 4 }), // 调整前单台成本/均价
+  afterCost: numeric('after_cost', { precision: 14, scale: 4 }), // 调整后单台成本/均价
+  createdBy: uuid('created_by'),
+  createdAt: createdAt(),
+});
+
 export const serials = pgTable(
   'serials',
   {
