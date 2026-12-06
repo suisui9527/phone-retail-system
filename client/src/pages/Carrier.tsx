@@ -1187,6 +1187,7 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         ]}
         rows={schemes}
       />
+      <RuleCategoriesSection toast={toast} />
       <h2 className="section-title">佣金规则</h2>
       <Tbl
         loading={loading}
@@ -1543,9 +1544,116 @@ function SchemeForm(props: { initial?: R; onClose: () => void; onSaved: () => vo
   );
 }
 
+/* ---------------- 规则类别管理（第二十六批）：与规则表单的类别选择同源 ---------------- */
+function RuleCategoriesSection(props: { toast: (m: string) => void }) {
+  const [cats, setCats] = useState<R[]>([]);
+  const [name, setName] = useState('');
+  const [note, setNote] = useState('');
+  const [editId, setEditId] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editNote, setEditNote] = useState('');
+
+  const load = async () => {
+    try {
+      const r = await apiRaw.get<{ categories?: R[] }>('/api/carrier/list-carrier-rule-categories');
+      setCats(r?.categories ?? []);
+    } catch {
+      setCats([]);
+    }
+  };
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const save = async (body: R, okMsg: string) => {
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-rule-category', body);
+      props.toast(okMsg);
+      setEditId('');
+      void load();
+    } catch (e) {
+      props.toast(errMsg(e));
+    }
+  };
+
+  return (
+    <div style={{ marginBottom: 20 }}>
+      <h2 className="section-title">规则类别</h2>
+      <p className="muted small" style={{ marginBottom: 8 }}>佣金规则的分类（在规则表单的「规则类别」下拉里选）。改名会同步更新引用它的规则；停用后新规则不再可选，历史规则不受影响。</p>
+      <div className="table-wrap" style={{ marginBottom: 10 }}>
+        <table className="tbl">
+          <thead><tr><th>类别名称</th><th>备注</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>
+            {cats.map((c) => (
+              <tr key={str(c, 'id')}>
+                <td className="bold">
+                  {editId === str(c, 'id') ? (
+                    <input className="input" style={{ width: 160 }} value={editName} onChange={(e) => setEditName(e.target.value)} />
+                  ) : (
+                    str(c, 'name')
+                  )}
+                </td>
+                <td>
+                  {editId === str(c, 'id') ? (
+                    <input className="input" style={{ width: 200 }} value={editNote} onChange={(e) => setEditNote(e.target.value)} />
+                  ) : (
+                    str(c, 'note')
+                  )}
+                </td>
+                <td>{c.active === false ? '已停用' : '启用'}</td>
+                <td>
+                  {editId === str(c, 'id') ? (
+                    <>
+                      <button className="btn btn-sm btn-red" type="button" onClick={() => void save({ id: str(c, 'id'), name: editName.trim(), note: editNote }, '类别已保存')}>保存</button>{' '}
+                      <button className="btn btn-sm" type="button" onClick={() => setEditId('')}>取消</button>
+                    </>
+                  ) : (
+                    <>
+                      <button className="btn btn-sm" type="button" onClick={() => { setEditId(str(c, 'id')); setEditName(str(c, 'name')); setEditNote(str(c, 'note')); }}>编辑</button>{' '}
+                      <button className="btn btn-sm" type="button" onClick={() => void save({ id: str(c, 'id'), name: str(c, 'name'), note: str(c, 'note'), active: c.active === false }, c.active === false ? '类别已启用' : '类别已停用')}>
+                        {c.active === false ? '启用' : '停用'}
+                      </button>
+                    </>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {!cats.length && <tr><td colSpan={4}>暂无规则类别</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <input className="input" style={{ width: 180 }} placeholder="新类别名称" value={name} onChange={(e) => setName(e.target.value)} />
+        <input className="input" style={{ width: 220 }} placeholder="备注（可选）" value={note} onChange={(e) => setNote(e.target.value)} />
+        <button
+          className="btn btn-red btn-sm"
+          type="button"
+          onClick={() => {
+            if (!name.trim()) return props.toast('请填写类别名称');
+            void save({ name: name.trim(), note }, '类别已新增').then(() => {
+              setName('');
+              setNote('');
+            });
+          }}
+        >
+          新增类别
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSaved: () => void }) {
   const init = props.initial;
   const initCategoryId = init ? str(init, 'category_id', 'categoryId') : '';
+  const [categoryId, setCategoryId] = useState(initCategoryId);
+  const [categories, setCategories] = useState<R[]>([]);
+  useEffect(() => {
+    apiRaw
+      .get<{ categories?: R[] }>('/api/carrier/list-carrier-rule-categories')
+      .then((r) => setCategories(r?.categories ?? []))
+      .catch(() => setCategories([]));
+  }, []);
   const stores = useStores();
   const bizTypes = useBizTypes();
   const bizOptions = bizTypes.filter((c) => c.active !== false).map((c) => str(c, 'name')).filter(Boolean);
@@ -1570,7 +1678,7 @@ function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSav
     try {
       await apiRaw.post('/api/carrier/save-carrier-rule', {
         ...(init ? { id: str(init, 'id') } : {}),
-        ...(initCategoryId ? { categoryId: initCategoryId } : {}),
+        categoryId: categoryId || undefined,
         ...(schemeId ? { schemeId } : {}),
         operatorName: operatorName.trim() || undefined,
         bizType: bizType.trim() || undefined,
@@ -1599,6 +1707,20 @@ function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSav
             {props.schemes.map((s) => (
               <option key={str(s, 'id')} value={str(s, 'id')}>{str(s, 'name')}</option>
             ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>规则类别</label>
+          <select className="select" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
+            <option value="">不分类</option>
+            {categoryId && !categories.some((c) => str(c, 'id') === categoryId) && <option value={categoryId}>当前类别（不在列表中）</option>}
+            {categories
+              .filter((c) => c.active !== false || str(c, 'id') === categoryId)
+              .map((c) => (
+                <option key={str(c, 'id')} value={str(c, 'id')}>
+                  {str(c, 'name')}{c.active === false ? '（已停用）' : ''}
+                </option>
+              ))}
           </select>
         </div>
         <div className="form-grid">

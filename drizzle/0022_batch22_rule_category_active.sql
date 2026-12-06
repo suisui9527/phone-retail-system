@@ -1,0 +1,1 @@
+ALTER TABLE "carrier_rule_categories" ADD COLUMN "active" boolean DEFAULT true NOT NULL;

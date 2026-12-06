@@ -931,7 +931,7 @@ carrierRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const rows = await db.select().from(carrierRuleCategories).where(eq(carrierRuleCategories.tenantId, tid)).orderBy(carrierRuleCategories.id);
-    return res.json({ categories: rows.map((r) => ({ id: r.id, name: r.name, note: r.note })) });
+    return res.json({ categories: rows.map((r) => ({ id: r.id, name: r.name, note: r.note, active: r.active })) });
   }),
 );
 
@@ -951,7 +951,7 @@ carrierRouter.post(
         .where(and(eq(carrierRuleCategories.id, b.id), eq(carrierRuleCategories.tenantId, tid)))
         .limit(1);
       if (!rows.length) fail('这个类别不存在');
-      await db.update(carrierRuleCategories).set({ name, note }).where(eq(carrierRuleCategories.id, rows[0].id));
+      await db.update(carrierRuleCategories).set({ name, note, ...(b.active != null ? { active: !!b.active } : {}) }).where(eq(carrierRuleCategories.id, rows[0].id));
       // 类别改名同步到引用它的规则快照字段
       await db
         .update(carrierCommissionRules)

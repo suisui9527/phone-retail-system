@@ -975,6 +975,7 @@ export const carrierRuleCategories = pgTable('carrier_rule_categories', {
   tenantId: tenantId().references(() => tenants.id),
   name: varchar('name', { length: 255 }).notNull(),
   note: text('note').notNull().default(''),
+  active: boolean('active').default(true).notNull(), // 停用后规则表单不再可选（第二十六批）
   createdAt: createdAt(),
 });
 
