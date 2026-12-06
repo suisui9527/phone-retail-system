@@ -1493,6 +1493,16 @@ function InvoicesSection(_props: { toast: (m: string) => void }) {
       toast(errMsg(e));
     }
   };
+  const redInvoice = async (inv: R) => {
+    if (!window.confirm(`确认红冲发票 ${str(inv, 'invoice_no', 'invoiceNo') || ''}？将生成一张负数红冲票，原票置为已红冲。`)) return;
+    try {
+      await apiRaw.post('/api/finance/red-invoice', { invoiceId: str(inv, 'id') });
+      toast('发票已红冲');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
   return (
     <div>
       {error && <div className="error-box">{error}</div>}
@@ -1531,15 +1541,23 @@ function InvoicesSection(_props: { toast: (m: string) => void }) {
           { label: '金额', num: true, render: (r) => yuanOf(r, 'amount_cents', 'amountYuan') },
           { label: '税额', num: true, render: (r) => yuanOf(r, 'tax_cents', 'taxYuan') },
           { label: '开票日期', render: (r) => str(r, 'issue_date', 'issueDate') || '—' },
-          { label: '状态', render: (r) => <Tag text={str(r, 'status') || '—'} tone={str(r, 'status') === '已作废' ? 'red' : 'green'} /> },
+          { label: '状态', render: (r) => <Tag text={str(r, 'status') || '—'} tone={str(r, 'status') === '已作废' ? 'red' : str(r, 'status') === '已红冲' ? 'amber' : 'green'} /> },
+          { label: '备注', render: (r) => (str(r, 'red_of_id') ? '红冲票' : str(r, 'note') || '—') },
           {
             label: '操作',
-            render: (r) =>
-              direction === 'out' && str(r, 'status') !== '已作废' ? (
-                <button className="btn btn-sm" type="button" onClick={() => void setStatus(r, '已作废')}>作废</button>
-              ) : (
-                '—'
-              ),
+            render: (r) => {
+              const st = str(r, 'status');
+              const canAct = st !== '已作废' && st !== '已红冲' && !str(r, 'red_of_id');
+              if (!canAct) return '—';
+              return (
+                <>
+                  {direction === 'out' && (
+                    <button className="btn btn-sm" type="button" onClick={() => void setStatus(r, '已作废')}>作废</button>
+                  )}{' '}
+                  <button className="btn btn-sm" type="button" onClick={() => void redInvoice(r)}>红冲</button>
+                </>
+              );
+            },
           },
         ]}
         rows={invoices}

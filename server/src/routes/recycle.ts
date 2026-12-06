@@ -17,6 +17,8 @@ import {
   orderItems,
   orders,
   products,
+  purchaseItems,
+  purchases,
   recycleCancelFeedbacks,
   recycleOrders,
   recyclePurchases,
@@ -102,6 +104,33 @@ async function adjustStock(tx: any, tid: string, storeId: string, productId: str
   const next = rows[0].qty + delta;
   if (next < 0) fail('库存不足', 400);
   await tx.update(stock).set({ qty: next }).where(eq(stock.id, rows[0].id));
+}
+
+/* 成本快照（第五批，与 routes.ts checkout 同口径）：串码取入库批次成本，非串码取最近入库批次成本，
+ * 查不到回退商品当前成本价。以旧换新订单行也写快照，保证报表毛利口径统一。 */
+async function lineCostSnapshotR(tx: any, tid: string, storeId: string, productId: string, qty: number, imei: string): Promise<number> {
+  const prod = await tx.select().from(products).where(eq(products.id, productId)).limit(1);
+  const fallback = yuan(prod[0]?.costPrice);
+  if (imei) {
+    const sr = await tx.select().from(serials).where(and(eq(serials.tenantId, tid), eq(serials.serial, imei))).limit(1);
+    if (sr.length && sr[0].purchaseId) {
+      const pi = await tx
+        .select()
+        .from(purchaseItems)
+        .where(and(eq(purchaseItems.purchaseId, sr[0].purchaseId), eq(purchaseItems.productId, productId)))
+        .limit(1);
+      if (pi.length) return yuan(pi[0].costPrice);
+    }
+    return fallback;
+  }
+  const rows = await tx
+    .select({ c: purchaseItems.costPrice })
+    .from(purchaseItems)
+    .innerJoin(purchases, eq(purchaseItems.purchaseId, purchases.id))
+    .where(and(eq(purchases.tenantId, tid), eq(purchaseItems.productId, productId)))
+    .orderBy(desc(purchases.createdAt))
+    .limit(1);
+  return round2((rows.length ? yuan(rows[0].c) : fallback) * qty);
 }
 
 async function assertImeiNotInRecycleStock(tid: string, imei: string, tx?: any): Promise<void> {
@@ -889,9 +918,11 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
     if (!order) fail('以旧换新失败，请重试', 500);
     for (const item of items) {
       const p = productById.get(s(item.productId))!;
+      const itemCost = await lineCostSnapshotR(tx, tid, storeId, p.id, item.qty, s(item.imei));
       await tx.insert(orderItems).values({
         orderId: order.id, productId: p.id, qty: item.qty,
         price: String(priceYuanOf(item)), serial: s(item.imei) || null,
+        costTotal: String(itemCost), assessCostTotal: String(itemCost),
       });
     }
     for (const [pid, qty] of qtyByProduct) {

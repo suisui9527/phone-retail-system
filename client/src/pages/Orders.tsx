@@ -8,6 +8,7 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [voiding, setVoiding] = useState<Order | null>(null);
+  const [returning, setReturning] = useState<Order | null>(null);
   const [busy, setBusy] = useState(false);
   const [staffFilter, setStaffFilter] = useState('all');
   const { toast, node: toastNode } = useToast();
@@ -148,9 +149,14 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
                       </td>
                       <td>
                         {isPaid(o) && !isVoided(o) && (
-                          <button className="btn btn-sm" type="button" onClick={() => setVoiding(o)}>
-                            作废此单（退货）
-                          </button>
+                          <>
+                            <button className="btn btn-sm" type="button" onClick={() => setReturning(o)}>
+                              退货
+                            </button>{' '}
+                            <button className="btn btn-sm" type="button" onClick={() => setVoiding(o)}>
+                              作废此单（退货）
+                            </button>
+                          </>
                         )}
                       </td>
                     </tr>
@@ -167,9 +173,26 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
                                   {it.spec ? ` · ${it.spec}` : ''} × {it.qty} · 单价 {fmtMoney(it.price)} · 小计{' '}
                                   {fmtMoney(it.price * it.qty)}
                                   {it.serial && <span className="muted small">（IMEI：{it.serial}）</span>}
+                                  {!!it.returned_qty && (
+                                    <span className="tag tag-amber" style={{ marginLeft: 6 }}>已退 {it.returned_qty}</span>
+                                  )}
                                 </li>
                               ))}
                             </ul>
+                          )}
+                          {(o.returns || []).length > 0 && (
+                            <div style={{ marginTop: 6 }}>
+                              <p className="small bold" style={{ margin: '4px 0' }}>退货记录</p>
+                              <ul style={{ margin: '2px 0', paddingLeft: 18, lineHeight: 1.8 }}>
+                                {(o.returns || []).map((r) => (
+                                  <li key={r.id}>
+                                    {r.return_no} · 退款 {fmtMoney(r.cash_refund)}
+                                    {r.reason ? ` · ${r.reason}` : ''} ·{' '}
+                                    {r.items.map((ri) => `退 ${ri.qty} 件`).join('，')}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -180,6 +203,18 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
             </tbody>
           </table>
         </div>
+      )}
+
+      {returning && (
+        <ReturnModal
+          order={returning}
+          onClose={() => setReturning(null)}
+          onDone={async (msg) => {
+            toast(msg);
+            setReturning(null);
+            await load();
+          }}
+        />
       )}
 
       {voiding && (
@@ -201,5 +236,120 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
       )}
       {toastNode}
     </div>
+  );
+}
+
+/* 部分退货：按行选数量（串号商品逐台勾选），退款由服务端按整单比例分摊优惠/积分抵扣。 */
+function ReturnModal(props: { order: Order; onClose: () => void; onDone: (msg: string) => void }) {
+  const o = props.order;
+  const returnedSerials = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of o.returns || []) for (const ri of r.items) for (const s of ri.serials || []) set.add(s);
+    return set;
+  }, [o]);
+  const [qtyMap, setQtyMap] = useState<Record<string, string>>({});
+  const [serialSel, setSerialSel] = useState<Record<string, string[]>>({});
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async () => {
+    const items: { orderItemId: string; qty: number; serials?: string[] }[] = [];
+    for (const it of o.items || []) {
+      if (!it.id) continue;
+      const serialsAll = it.serial ? it.serial.split(',').map((x) => x.trim()).filter(Boolean) : [];
+      if (serialsAll.length) {
+        const sel = serialSel[it.id] || [];
+        if (sel.length) items.push({ orderItemId: it.id, qty: sel.length, serials: sel });
+      } else {
+        const q = Math.floor(Number(qtyMap[it.id] || 0));
+        if (q > 0) items.push({ orderItemId: it.id, qty: q });
+      }
+    }
+    if (!items.length) {
+      setError('请至少选择一行退货');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const r = await api.createOrderReturn(o.id, { items, reason: reason.trim() || undefined });
+      props.onDone(`退货完成（${r.returnNo}），退款 ${fmtMoney(r.cashRefund)}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '退货失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`退货 · ${o.orderNo || o.id}`} onClose={props.onClose}>
+      {error && <div className="error-box">{error}</div>}
+      <div style={{ lineHeight: 1.9 }}>
+        {(o.items || []).map((it, j) => {
+          const remain = it.qty - (it.returned_qty || 0);
+          const serialsAll = it.serial ? it.serial.split(',').map((x) => x.trim()).filter(Boolean) : [];
+          const availSerials = serialsAll.filter((s) => !returnedSerials.has(s));
+          return (
+            <div key={it.id || j} style={{ borderBottom: '1px solid #eee', padding: '6px 0' }}>
+              <div>
+                {it.productName || it.productId} · 单价 {fmtMoney(it.price)} · 共 {it.qty}
+                {it.returned_qty ? ` · 已退 ${it.returned_qty}` : ''} · 可退 {Math.max(0, remain)}
+              </div>
+              {serialsAll.length ? (
+                <div className="inline-row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                  {availSerials.map((s) => {
+                    const checked = (serialSel[it.id || ''] || []).includes(s);
+                    return (
+                      <label key={s} className="small">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const cur = serialSel[it.id || ''] || [];
+                            setSerialSel({
+                              ...serialSel,
+                              [it.id || '']: e.target.checked ? [...cur, s] : cur.filter((x) => x !== s),
+                            });
+                          }}
+                        />{' '}
+                        {s}
+                      </label>
+                    );
+                  })}
+                  {availSerials.length === 0 && <span className="muted small">串码已全部退回</span>}
+                </div>
+              ) : (
+                <label className="small">
+                  退货数量{' '}
+                  <input
+                    className="input"
+                    style={{ width: 90, display: 'inline-block' }}
+                    type="number"
+                    min={0}
+                    max={Math.max(0, remain)}
+                    value={qtyMap[it.id || ''] || ''}
+                    onChange={(e) => setQtyMap({ ...qtyMap, [it.id || '']: e.target.value })}
+                  />
+                </label>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <div className="field" style={{ marginTop: 10 }}>
+        <label>退货原因（可选）</label>
+        <input className="input" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="如：顾客不想要了" />
+      </div>
+      <p className="small muted">退款按行金额占整单比例分摊整单优惠与积分抵扣，提交后即时生效。</p>
+      <div className="form-actions">
+        <button className="btn" type="button" onClick={props.onClose}>
+          取消
+        </button>
+        <button className="btn btn-red" type="button" onClick={() => void submit()} disabled={busy}>
+          {busy ? '处理中…' : '确认退货'}
+        </button>
+      </div>
+    </Modal>
   );
 }

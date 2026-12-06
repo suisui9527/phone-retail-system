@@ -155,6 +155,45 @@ export const orderItems = pgTable('order_items', {
   qty: integer('qty').notNull(),
   price: numeric('price', { precision: 12, scale: 2 }).notNull(),
   serial: varchar('serial', { length: 255 }),
+  // 成本快照（第五批）：结账时按串码入库批次/最近入库批次结转的整行实际成本合计（元）；
+  // 空 = 历史订单（无快照），报表回退按商品当前成本价计算并在口径注释中注明。
+  costTotal: numeric('cost_total', { precision: 12, scale: 2 }),
+  // 考核成本快照（第八批）：整行考核成本合计（元）= 数量 ×（商品考核成本价，空时回退实际单位成本）；空 = 历史订单。
+  assessCostTotal: numeric('assess_cost_total', { precision: 12, scale: 2 }),
+});
+
+/* 退货单（第五批）：按订单行部分退货，建单即生效（无审批）。
+ * refund_total = 对订单总额的冲减（含优惠/积分抵扣分摊，与报表、totalSpent 同口径）；
+ * cash_refund = 实际退款金额（余额/现金退回顾客的钱）= refund_total 扣除订金抵扣占比后的部分，
+ * 无订金订单两者相等。points_used_back / points_earned_back 为按比例冲回的积分（累计法计算，全退时恰好全额）。 */
+export const orderReturns = pgTable('order_returns', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  returnNo: varchar('return_no', { length: 32 }).notNull(),
+  orderId: uuid('order_id').notNull().references(() => orders.id),
+  storeId: uuid('store_id').notNull(),
+  memberId: uuid('member_id'),
+  refundTotal: numeric('refund_total', { precision: 12, scale: 2 }).default('0').notNull(),
+  cashRefund: numeric('cash_refund', { precision: 12, scale: 2 }).default('0').notNull(),
+  pointsUsedBack: integer('points_used_back').default(0).notNull(),
+  pointsEarnedBack: integer('points_earned_back').default(0).notNull(),
+  reason: text('reason').notNull().default(''),
+  createdBy: uuid('created_by'),
+  createdAt: createdAt(),
+});
+
+export const orderReturnItems = pgTable('order_return_items', {
+  id: id(),
+  returnId: uuid('return_id').notNull().references(() => orderReturns.id),
+  orderItemId: uuid('order_item_id').notNull(),
+  productId: uuid('product_id').notNull(),
+  qty: integer('qty').notNull(),
+  price: numeric('price', { precision: 12, scale: 2 }).notNull(), // 原订单行单价快照（元）
+  lineAmount: numeric('line_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 本次退回部分的行金额（单价×退数，优惠前口径）
+  refundAmount: numeric('refund_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 本行实际退款（按整单比例分摊优惠/积分抵扣后）
+  serials: text('serials').notNull().default(''), // JSON 数组：本次退回的串码
+  costTotal: numeric('cost_total', { precision: 12, scale: 2 }), // 本行退回部分的成本快照合计（元）
+  assessCostTotal: numeric('assess_cost_total', { precision: 12, scale: 2 }), // 本行退回部分的考核成本快照合计（元，第八批）
 });
 
 export const members = pgTable(
@@ -312,9 +351,11 @@ export const invoices = pgTable('invoices', {
   orderId: uuid('order_id'),
   purchaseId: uuid('purchase_id'),
   partnerName: varchar('partner_name', { length: 60 }).default('').notNull(),
-  status: varchar('status', { length: 16 }).default('已开票').notNull(), // out: 已开票/已作废；in: 未核销/已核销/已作废
+  status: varchar('status', { length: 16 }).default('已开票').notNull(), // out: 已开票/已作废/已红冲；in: 未核销/已核销/已作废/已红冲
   issueDate: varchar('issue_date', { length: 10 }).default('').notNull(),
   note: text('note').default('').notNull(),
+  redOfId: uuid('red_of_id'), // 本票是红冲票时，指向被红冲的原票 id（第五批）
+  redInvoiceId: uuid('red_invoice_id'), // 原票被红冲后，指向生成的红冲负数票 id（第五批）
   createdAt: createdAt(),
 });
 

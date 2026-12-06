@@ -10,13 +10,18 @@
  *
  * 考核毛利口径（DATA-PLAN / artifact 源码 getSalesReport，附录 D“优惠券抵扣另加”是错的，不用）：
  *   毛利 = 销售额 − 成本；销售额 = 已付款订单 total（实收）；
- *   成本 = 明细行数量 × 商品当前成本价（与财务 getFinReport 利润表同一口径——
- *   本模块不另写财务汇总，财务汇总页直接复用 getFinReport 的口径）；
+ *   成本（第五批起）= 订单行成本快照 order_items.cost_total（结账时按串码入库批次/
+ *   最近入库批次结转）；无快照的历史订单行回退为 数量 × 商品当前成本价（口径过渡，
+ *   历史月份毛利仍会随成本价变动，待快照覆盖后自然消除）；
+ *   部分退货（第五批）按订单归属期冲减：销售额减退货单 refund_total、成本减退回行
+ *   成本快照、行数量/行金额按退回量净额计算（与财务 getFinReport 同口径）；
  *   考核毛利 = 毛利 − 赠品成本 − 订单优惠承担；
  *   订单优惠承担 = 整单优惠 discount（已含优惠券抵扣）＋ 积分抵现（pointsUsed，100 积分 = 1 元）；
  *   考核成本 = 成本 ＋ 赠品成本 ＋ 订单优惠承担；
- *   赠品成本 = 成交价 0 元行数量 × 商品成本价。
+ *   赠品成本 = 成交价 0 元行数量 × 成本（有快照读快照）。
  *   按商品行分组（品牌/品类/价位段）时优惠承担按行金额占比分摊（整单行金额为 0 时不分摊）。
+ *   考核成本口径（第八批）：另行并列 eval 口径 = 收入 − 考核成本结转（order_items.assess_cost_total
+ *   快照，商品考核成本价，空回退实际成本）− 赠品考核成本 − 优惠承担，原 assess 口径不动。
  * 分销口径单独定义：毛利 =（销售额 − 退货冲减）− 净销量成本；
  *   考核毛利 = 毛利 − 已给价保 − 已给返利；考核成本 = 成本 + 价保 + 返利（见 getDistReport）。
  *
@@ -43,6 +48,8 @@ import {
   carrierOrders,
   members,
   orderItems,
+  orderReturnItems,
+  orderReturns,
   orders,
   products,
   purchaseItems,
@@ -104,12 +111,16 @@ type OrderRow = typeof orders.$inferSelect;
 type OrderItemRow = typeof orderItems.$inferSelect;
 type ProductRow = typeof products.$inferSelect;
 
+type RetAgg = { qty: number; lineAmount: number; cost: number; assessCost: number };
 type SalesBundle = {
   orders: OrderRow[];
   itemsByOrder: Map<string, OrderItemRow[]>;
   productById: Map<string, ProductRow>;
   storeById: Map<string, typeof stores.$inferSelect>;
   memberName: Map<string, string>;
+  /** 部分退货冲减（第五批）：按订单汇总的退款额、按订单行汇总的退回量/行金额/成本。 */
+  refundByOrder: Map<string, number>;
+  retByItem: Map<string, RetAgg>;
 };
 
 async function loadSales(
@@ -143,34 +154,82 @@ async function loadSales(
   const prods = await db.select().from(products).where(eq(products.tenantId, tid));
   const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
   const memberRows = await db.select().from(members).where(eq(members.tenantId, tid));
+  // 部分退货（第五批）：按订单归属期冲减本期销售与成本
+  const refundByOrder = new Map<string, number>();
+  const retByItem = new Map<string, RetAgg>();
+  if (os.length) {
+    const rets = await db.select().from(orderReturns).where(inArray(orderReturns.orderId, os.map((o) => o.id)));
+    for (const r of rets) refundByOrder.set(r.orderId, round2((refundByOrder.get(r.orderId) ?? 0) + num(r.refundTotal)));
+    if (rets.length) {
+      const rItems = await db.select().from(orderReturnItems).where(inArray(orderReturnItems.returnId, rets.map((r) => r.id)));
+      for (const ri of rItems) {
+        const e = retByItem.get(ri.orderItemId) ?? { qty: 0, lineAmount: 0, cost: 0, assessCost: 0 };
+        e.qty += ri.qty;
+        e.lineAmount = round2(e.lineAmount + num(ri.lineAmount));
+        e.cost = round2(e.cost + num(ri.costTotal));
+        e.assessCost = round2(e.assessCost + num(ri.assessCostTotal));
+        retByItem.set(ri.orderItemId, e);
+      }
+    }
+  }
   return {
     orders: os,
     itemsByOrder,
     productById: new Map(prods.map((p) => [p.id, p])),
     storeById: new Map(storeRows.map((st) => [st.id, st])),
     memberName: new Map(memberRows.map((m) => [m.id, m.name])),
+    refundByOrder,
+    retByItem,
   };
 }
 
-/** 单张销售单的成本（明细行数量 × 商品当前成本价），与财务利润表同一口径。 */
+/** 订单行实际成本（净额）：优先读成本快照 cost_total，无快照回退 数量×当前成本价；再扣退回行成本快照。 */
+function lineCostOf(b: SalesBundle, i: OrderItemRow): number {
+  const base = i.costTotal != null ? num(i.costTotal) : i.qty * num(b.productById.get(i.productId)?.costPrice);
+  return round2(base - (b.retByItem.get(i.id)?.cost ?? 0));
+}
+/** 订单行考核成本（净额，第八批）：读 assess_cost_total 快照（空回退实际成本口径），扣退回行考核成本。 */
+function lineAssessCostOf(b: SalesBundle, i: OrderItemRow): number {
+  const base =
+    i.assessCostTotal != null
+      ? num(i.assessCostTotal)
+      : i.costTotal != null
+        ? num(i.costTotal)
+        : i.qty * num(b.productById.get(i.productId)?.costPrice);
+  return round2(base - (b.retByItem.get(i.id)?.assessCost ?? 0));
+}
+/** 订单行净数量 / 净行金额（扣部分退货）。 */
+function lineQtyEff(b: SalesBundle, i: OrderItemRow): number {
+  return i.qty - (b.retByItem.get(i.id)?.qty ?? 0);
+}
+function lineSalesEff(b: SalesBundle, i: OrderItemRow): number {
+  return round2(num(i.price) * i.qty - (b.retByItem.get(i.id)?.lineAmount ?? 0));
+}
+/** 订单净销售额 = 实收 − 部分退货退款。 */
+function effOrderTotal(b: SalesBundle, o: OrderRow): number {
+  return round2(num(o.total) - (b.refundByOrder.get(o.id) ?? 0));
+}
+/** 单张销售单的成本（行成本快照净额），与财务利润表同一口径。 */
 function orderCost(b: SalesBundle, orderId: string): number {
-  return round2(
-    (b.itemsByOrder.get(orderId) ?? []).reduce(
-      (sum, i) => sum + i.qty * num(b.productById.get(i.productId)?.costPrice),
-      0,
-    ),
-  );
+  return round2((b.itemsByOrder.get(orderId) ?? []).reduce((sum, i) => sum + lineCostOf(b, i), 0));
+}
+/** 单张销售单的考核成本结转（第八批口径）。 */
+function orderAssessCost(b: SalesBundle, orderId: string): number {
+  return round2((b.itemsByOrder.get(orderId) ?? []).reduce((sum, i) => sum + lineAssessCostOf(b, i), 0));
 }
 function orderQty(b: SalesBundle, orderId: string): number {
-  return (b.itemsByOrder.get(orderId) ?? []).reduce((sum, i) => sum + i.qty, 0);
+  return (b.itemsByOrder.get(orderId) ?? []).reduce((sum, i) => sum + lineQtyEff(b, i), 0);
 }
-/** 赠品成本 = 成交价 0 元行数量 × 商品成本价。 */
+/** 赠品成本 = 成交价 0 元行成本（有快照读快照）。 */
 function orderGiftCost(b: SalesBundle, orderId: string): number {
   return round2(
-    (b.itemsByOrder.get(orderId) ?? []).reduce(
-      (sum, i) => sum + (num(i.price) === 0 ? i.qty * num(b.productById.get(i.productId)?.costPrice) : 0),
-      0,
-    ),
+    (b.itemsByOrder.get(orderId) ?? []).reduce((sum, i) => sum + (num(i.price) === 0 ? lineCostOf(b, i) : 0), 0),
+  );
+}
+/** 赠品考核成本（第八批口径）。 */
+function orderGiftAssessCost(b: SalesBundle, orderId: string): number {
+  return round2(
+    (b.itemsByOrder.get(orderId) ?? []).reduce((sum, i) => sum + (num(i.price) === 0 ? lineAssessCostOf(b, i) : 0), 0),
   );
 }
 /** 订单优惠承担 = 整单优惠 discount（已含优惠券抵扣）＋ 积分抵现（pointsUsed，100 积分 = 1 元）。 */
@@ -178,8 +237,8 @@ function orderBurden(o: OrderRow): number {
   return round2(num(o.discount) + num(o.pointsUsed) / 100);
 }
 
-type BucketAcc = { sales: number; orders: Set<string>; qty: number; gross: number; cost: number; gift: number; burden: number };
-const newBucket = (): BucketAcc => ({ sales: 0, orders: new Set<string>(), qty: 0, gross: 0, cost: 0, gift: 0, burden: 0 });
+type BucketAcc = { sales: number; orders: Set<string>; qty: number; gross: number; cost: number; gift: number; burden: number; evalCost: number; evalGift: number };
+const newBucket = (): BucketAcc => ({ sales: 0, orders: new Set<string>(), qty: 0, gross: 0, cost: 0, gift: 0, burden: 0, evalCost: 0, evalGift: 0 });
 function bucketOut(key: string, label: string, acc: BucketAcc) {
   const n = acc.orders.size;
   return {
@@ -195,29 +254,35 @@ function bucketOut(key: string, label: string, acc: BucketAcc) {
     burden_cents: round2(acc.burden),
     assess_cost_cents: round2(acc.cost + acc.gift + acc.burden),
     assess_gross_cents: round2(acc.gross - acc.gift - acc.burden),
+    // 考核成本口径（第八批并列）：考核毛利 = 销售额 − 考核成本结转 − 赠品考核成本 − 优惠承担
+    eval_cost_cents: round2(acc.evalCost + acc.evalGift + acc.burden),
+    eval_gross_cents: round2(acc.sales - acc.evalCost - acc.evalGift - acc.burden),
   };
 }
-/** 按订单整单口径分桶（销售额 = 订单实收，毛利 = 实收 − 成本）。 */
+/** 按订单整单口径分桶（销售额 = 订单实收净额，毛利 = 实收 − 成本快照净额）。 */
 function bucketOrders(b: SalesBundle, keyOf: (o: OrderRow) => { key: string; label: string }) {
   const map = new Map<string, { label: string; acc: BucketAcc }>();
   for (const o of b.orders) {
     const { key, label } = keyOf(o);
     const e = map.get(key) ?? { label, acc: newBucket() };
     const cost = orderCost(b, o.id);
-    e.acc.sales = round2(e.acc.sales + num(o.total));
+    const sales = effOrderTotal(b, o);
+    e.acc.sales = round2(e.acc.sales + sales);
     e.acc.orders.add(o.id);
     e.acc.qty += orderQty(b, o.id);
-    e.acc.gross = round2(e.acc.gross + num(o.total) - cost);
+    e.acc.gross = round2(e.acc.gross + sales - cost);
     e.acc.cost = round2(e.acc.cost + cost);
     e.acc.gift = round2(e.acc.gift + orderGiftCost(b, o.id));
     e.acc.burden = round2(e.acc.burden + orderBurden(o));
+    e.acc.evalCost = round2(e.acc.evalCost + orderAssessCost(b, o.id));
+    e.acc.evalGift = round2(e.acc.evalGift + orderGiftAssessCost(b, o.id));
     map.set(key, e);
   }
   return map;
 }
-/** 按商品行分组并带考核口径：订单优惠承担按该组行金额占整单行金额的比例分摊。 */
+/** 按商品行分组并带考核口径：订单优惠承担按该组行金额占整单行金额的比例分摊；行口径均为退货净额。 */
 function groupItemsX(b: SalesBundle, nameOf: (p: ProductRow | undefined, i: OrderItemRow) => string) {
-  const map = new Map<string, { qty: number; sales: number; gross: number; orders: Set<string>; cost: number; gift: number; burden: number }>();
+  const map = new Map<string, { qty: number; sales: number; gross: number; orders: Set<string>; cost: number; gift: number; burden: number; evalCost: number; evalGift: number }>();
   for (const o of b.orders) {
     const items = b.itemsByOrder.get(o.id) ?? [];
     const lineTotal = round2(items.reduce((sum, i) => sum + num(i.price) * i.qty, 0));
@@ -225,15 +290,21 @@ function groupItemsX(b: SalesBundle, nameOf: (p: ProductRow | undefined, i: Orde
     for (const i of items) {
       const p = b.productById.get(i.productId);
       const name = nameOf(p, i);
-      const e = map.get(name) ?? { qty: 0, sales: 0, gross: 0, orders: new Set<string>(), cost: 0, gift: 0, burden: 0 };
-      const lineSales = round2(num(i.price) * i.qty);
-      const lineCost = round2(i.qty * num(p?.costPrice));
-      e.qty += i.qty;
+      const e = map.get(name) ?? { qty: 0, sales: 0, gross: 0, orders: new Set<string>(), cost: 0, gift: 0, burden: 0, evalCost: 0, evalGift: 0 };
+      const lineSales = lineSalesEff(b, i);
+      const lineCost = lineCostOf(b, i);
+      const lineEvalCost = lineAssessCostOf(b, i);
+      const burdenShare = lineTotal > 0 && burden > 0 ? (burden * num(i.price) * i.qty) / lineTotal : 0;
+      e.qty += lineQtyEff(b, i);
       e.sales = round2(e.sales + lineSales);
       e.cost = round2(e.cost + lineCost);
       e.gross = round2(e.gross + lineSales - lineCost);
-      if (num(i.price) === 0) e.gift = round2(e.gift + lineCost);
-      if (lineTotal > 0 && burden > 0) e.burden = round2(e.burden + (burden * lineSales) / lineTotal);
+      e.evalCost = round2(e.evalCost + lineEvalCost);
+      if (num(i.price) === 0) {
+        e.gift = round2(e.gift + lineCost);
+        e.evalGift = round2(e.evalGift + lineEvalCost);
+      }
+      if (burdenShare > 0) e.burden = round2(e.burden + burdenShare);
       e.orders.add(o.id);
       map.set(name, e);
     }
@@ -250,6 +321,8 @@ function groupItemsX(b: SalesBundle, nameOf: (p: ProductRow | undefined, i: Orde
       burden_cents: round2(e.burden),
       assess_cost_cents: round2(e.cost + e.gift + e.burden),
       assess_gross_cents: round2(e.gross - e.gift - e.burden),
+      eval_cost_cents: round2(e.evalCost + e.evalGift + e.burden),
+      eval_gross_cents: round2(e.sales - e.evalCost - e.evalGift - e.burden),
     }))
     .sort((a, c) => c.sales_cents - a.sales_cents);
 }
@@ -273,15 +346,19 @@ function summaryOf(b: SalesBundle) {
   let memberSales = 0;
   let giftTotal = 0;
   let burdenTotal = 0;
+  let evalCostTotal = 0;
+  let evalGiftTotal = 0;
   for (const o of b.orders) {
     costTotal = round2(costTotal + orderCost(b, o.id));
     qtyTotal += orderQty(b, o.id);
     discountTotal = round2(discountTotal + num(o.discount));
     giftTotal = round2(giftTotal + orderGiftCost(b, o.id));
     burdenTotal = round2(burdenTotal + orderBurden(o));
-    if (o.memberId != null) memberSales = round2(memberSales + num(o.total));
+    evalCostTotal = round2(evalCostTotal + orderAssessCost(b, o.id));
+    evalGiftTotal = round2(evalGiftTotal + orderGiftAssessCost(b, o.id));
+    if (o.memberId != null) memberSales = round2(memberSales + effOrderTotal(b, o));
   }
-  const salesTotal = round2(b.orders.reduce((sum, o) => sum + num(o.total), 0));
+  const salesTotal = round2(b.orders.reduce((sum, o) => sum + effOrderTotal(b, o), 0));
   return {
     sales_cents: salesTotal,
     order_count: b.orders.length,
@@ -295,6 +372,9 @@ function summaryOf(b: SalesBundle) {
     burden_cents: burdenTotal,
     assess_cost_cents: round2(costTotal + giftTotal + burdenTotal),
     assess_gross_cents: round2(salesTotal - costTotal - giftTotal - burdenTotal),
+    eval_cost_cents: round2(evalCostTotal + evalGiftTotal + burdenTotal),
+    eval_gross_cents: round2(salesTotal - evalCostTotal - evalGiftTotal - burdenTotal),
+    refund_cents: round2([...b.refundByOrder.values()].reduce((a, v) => a + v, 0)),
   };
 }
 
@@ -318,6 +398,7 @@ reportsRouter.get(
     const emptyBucket = (k: string) => ({
       key: k, label: k, sales_cents: 0, order_count: 0, qty: 0, gross_cents: 0, avg_order_cents: 0,
       cost_cents: 0, gift_cost_cents: 0, burden_cents: 0, assess_cost_cents: 0, assess_gross_cents: 0,
+      eval_cost_cents: 0, eval_gross_cents: 0,
     });
     if (toMs - fromMs > 400 * 86400000) {
       trend.push(
@@ -355,9 +436,9 @@ reportsRouter.get(
       for (const i of b.itemsByOrder.get(o.id) ?? []) {
         const p = b.productById.get(i.productId);
         const e = hotMap.get(i.productId) ?? { name: p?.name ?? '商品', spec: p?.spec ?? '', brand: p?.brand ?? '', qty: 0, sales: 0, gross: 0 };
-        e.qty += i.qty;
-        e.sales = round2(e.sales + num(i.price) * i.qty);
-        e.gross = round2(e.gross + (num(i.price) - num(p?.costPrice)) * i.qty);
+        e.qty += lineQtyEff(b, i);
+        e.sales = round2(e.sales + lineSalesEff(b, i));
+        e.gross = round2(e.gross + lineSalesEff(b, i) - lineCostOf(b, i));
         hotMap.set(i.productId, e);
       }
     }
@@ -379,9 +460,9 @@ reportsRouter.get(
         const idx = BANDS.findIndex((bd) => num(i.price) >= bd.min && num(i.price) < bd.max);
         const acc = bandAcc[idx];
         if (!acc) continue;
-        const lineCost = round2(i.qty * num(b.productById.get(i.productId)?.costPrice));
-        acc.qty += i.qty;
-        acc.sales = round2(acc.sales + num(i.price) * i.qty);
+        const lineCost = lineCostOf(b, i);
+        acc.qty += lineQtyEff(b, i);
+        acc.sales = round2(acc.sales + lineSalesEff(b, i));
         acc.cost = round2(acc.cost + lineCost);
         if (num(i.price) === 0) acc.gift = round2(acc.gift + lineCost);
         if (lineTotal > 0 && burden > 0) acc.burden = round2(acc.burden + (burden * num(i.price) * i.qty) / lineTotal);
@@ -461,9 +542,9 @@ reportsRouter.get(
           order_no: o.orderNo,
           store_name: b.storeById.get(o.storeId)?.name ?? '',
           member_name: o.memberId ? b.memberName.get(o.memberId) ?? '' : '',
-          total_cents: yuan(o.total),
+          total_cents: effOrderTotal(b, o),
           cost_cents: cost,
-          gross_cents: round2(num(o.total) - cost),
+          gross_cents: round2(effOrderTotal(b, o) - cost),
           discount_cents: yuan(o.discount),
           trade_in_cents: round2(num(o.tradeInCents) / 100),
           pay_method: o.payMethod ?? '',
@@ -472,7 +553,7 @@ reportsRouter.get(
           points_used: o.pointsUsed,
           coupon_cents: 0,
           assess_cost_cents: round2(cost + gift + burden),
-          assess_gross_cents: round2(num(o.total) - cost - gift - burden),
+          assess_gross_cents: round2(effOrderTotal(b, o) - cost - gift - burden),
           biz_type: '零售订单',
           activity_type: activity,
           created_at: iso(o.createdAt),
@@ -1198,7 +1279,7 @@ reportsRouter.post(
           let hasAttach = false;
           for (const i of oItems) {
             const p = productById.get(i.productId);
-            const lineCost = round2(i.qty * num(p?.costPrice));
+            const lineCost = i.costTotal != null ? num(i.costTotal) : round2(i.qty * num(p?.costPrice));
             e.qty += sign * i.qty;
             e.cost = round2(e.cost + sign * lineCost);
             if (num(i.price) === 0) e.gift = round2(e.gift + sign * lineCost);
@@ -1224,7 +1305,7 @@ reportsRouter.post(
             if (cf.productType === 'normal' && p?.serialManaged === true) continue;
             matched = true;
             const lineSales = round2(num(i.price) * i.qty);
-            const lineCost = round2(i.qty * num(p?.costPrice));
+            const lineCost = i.costTotal != null ? num(i.costTotal) : round2(i.qty * num(p?.costPrice));
             matchedSales = round2(matchedSales + lineSales);
             e.qty += sign * i.qty;
             e.cost = round2(e.cost + sign * lineCost);
@@ -1330,14 +1411,14 @@ reportsRouter.get(
       const primary = [...mains].sort((x, y) => num(y.price) * y.qty - num(x.price) * x.qty)[0]!;
       const attach = items.filter((i) => !mains.includes(i));
       const orderCostTotal = orderCost(b, o.id);
-      const orderGross = round2(num(o.total) - orderCostTotal);
+      const orderGross = round2(effOrderTotal(b, o) - orderCostTotal);
       const orderAssess = round2(orderGross - orderGiftCost(b, o.id) - orderBurden(o));
       for (const m of mains) {
         const p = b.productById.get(m.productId);
         const e = getVA(m.productId, `${p?.name ?? '商品'}${p?.spec ? ` ${p.spec}` : ''}`);
-        e.qty += m.qty;
-        e.mainSales = round2(e.mainSales + num(m.price) * m.qty);
-        e.mainGross = round2(e.mainGross + (num(m.price) - num(p?.costPrice)) * m.qty);
+        e.qty += lineQtyEff(b, m);
+        e.mainSales = round2(e.mainSales + lineSalesEff(b, m));
+        e.mainGross = round2(e.mainGross + lineSalesEff(b, m) - lineCostOf(b, m));
         e.orders.add(o.id);
         if (m.productId === primary.productId) {
           if (attach.length === 0) {
@@ -1350,7 +1431,7 @@ reportsRouter.get(
               const ap = b.productById.get(a.productId);
               const cat = ap?.category ?? '';
               const nm = `${ap?.name ?? ''} ${cat}`;
-              const aGross = round2((num(a.price) - num(ap?.costPrice)) * a.qty);
+              const aGross = round2(lineSalesEff(b, a) - lineCostOf(b, a));
               if (nm.includes('年包')) {
                 e.annualGross = round2(e.annualGross + aGross);
               } else if (nm.includes('官方')) {
@@ -1494,7 +1575,7 @@ reportsRouter.get(
       const b = await loadSales(t.id, null, monthStartMs, nowMs);
       let cost = 0;
       for (const o of b.orders) cost = round2(cost + orderCost(b, o.id));
-      const sales = round2(b.orders.reduce((sum, o) => sum + num(o.total), 0));
+      const sales = round2(b.orders.reduce((sum, o) => sum + effOrderTotal(b, o), 0));
       const car = await db
         .select()
         .from(carrierOrders)

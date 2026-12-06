@@ -28,6 +28,13 @@
       "when": 1796545913164,
       "tag": "0003_store_accounts_transfer_orders",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796547291791,
+      "tag": "0004_batch5_cost_returns_invoice_red",
+      "breakpoints": true
     }
   ],
   "version": "7"

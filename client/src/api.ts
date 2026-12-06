@@ -102,13 +102,34 @@ export interface Member {
 }
 
 export interface OrderItem {
+  id?: string;
   productId?: string;
   productName?: string;
   spec?: string;
   qty: number;
   price: number;
   serial?: string;
+  /** 已退数量（第五批部分退货） */
+  returned_qty?: number;
   [key: string]: unknown;
+}
+
+export interface OrderReturnItem {
+  order_item_id: string;
+  product_id: string;
+  qty: number;
+  refund_amount: number;
+  serials: string[];
+}
+
+export interface OrderReturn {
+  id: string;
+  return_no: string;
+  refund_total: number;
+  cash_refund: number;
+  reason?: string;
+  created_at?: string;
+  items: OrderReturnItem[];
 }
 
 export interface Order {
@@ -124,6 +145,9 @@ export interface Order {
   items?: OrderItem[];
   memberName?: string;
   memberPhone?: string;
+  /** 部分退货累计退款（第五批） */
+  refund_total?: number;
+  returns?: OrderReturn[];
   /** 收银员快照（checkout 带 staffId 后服务端写入） */
   staffName?: string;
   staffCode?: string;
@@ -387,6 +411,15 @@ export const api = {
     today?: string;
   }) => post<{ orderNo: string; pointsEarned: number; total: number; cashDue?: number; giftCoupons?: { name: string; count?: number }[] }>('/api/orders/checkout', body),
   voidOrder: (id: string) => post<void>(`/api/orders/${id}/void`),
+  createOrderReturn: (
+    orderId: string,
+    body: { items: { orderItemId: string; qty: number; serials?: string[] }[]; reason?: string },
+  ) =>
+    post<{ ok: boolean; returnNo: string; refundTotal: number; cashRefund: number }>(
+      `/api/orders/${orderId}/returns`,
+      body,
+    ),
+  orderReturns: (orderId: string) => get<OrderReturn[]>(`/api/orders/${orderId}/returns`),
   purchases: (storeId = 'all') =>
     get<Purchase[]>(`/api/purchases?storeId=${encodeURIComponent(storeId)}`),
   createPurchase: (body: {

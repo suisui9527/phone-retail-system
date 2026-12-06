@@ -30,6 +30,8 @@ import {
   mktFlashSales,
   mktMemberCoupons,
   orderItems,
+  orderReturnItems,
+  orderReturns,
   orders,
   products,
   purchaseItems,
@@ -112,6 +114,11 @@ function transferNo(): string {
   const d = new Date();
   const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
   return `DB${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
+}
+function returnNo(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  return `TH${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
 }
 async function storeNameOf(storeId: string | null): Promise<string | null> {
   if (!storeId) return null;
@@ -270,6 +277,7 @@ const STORE_ADMIN_ALLOW: [string, RegExp][] = [
   ['GET', /^\/orders$/],
   ['POST', /^\/orders\/checkout$/],
   ['POST', /^\/orders\/[^/]+\/void$/],
+  ['POST', /^\/orders\/[^/]+\/returns$/],
   ['GET', /^\/members$/],
   ['GET', /^\/members\/by-phone\/[^/]+$/],
   ['POST', /^\/members$/], // 收银台现场建会员（会员为商户内共享数据）
@@ -802,6 +810,57 @@ async function adjustStock(tx: any, tid: string, storeId: string, productId: str
   return next;
 }
 
+/* 成本结转（第五批）：算一行商品的实际成本合计（元）。
+ * 串码机逐台取该串码入库批次（purchase_items）的成本；非串码机取该商品最近入库批次成本
+ * （同店优先，其次全商户最近一批）；查不到采购记录时回退商品当前成本价。
+ * 结账时写入 order_items.cost_total 快照，报表毛利读快照，不再用当前价回算历史。 */
+async function lineCostSnapshot(
+  tx: any,
+  tid: string,
+  storeId: string,
+  productId: string,
+  qty: number,
+  serialList: string[],
+): Promise<number> {
+  const prod = await tx.select().from(products).where(eq(products.id, productId)).limit(1);
+  const fallback = num(prod[0]?.costPrice);
+  if (serialList.length) {
+    let sum = 0;
+    for (const s of serialList) {
+      const sr = await tx
+        .select()
+        .from(serials)
+        .where(and(eq(serials.tenantId, tid), eq(serials.serial, s)))
+        .limit(1);
+      let unit = fallback;
+      if (sr.length && sr[0].purchaseId) {
+        const pi = await tx
+          .select()
+          .from(purchaseItems)
+          .where(and(eq(purchaseItems.purchaseId, sr[0].purchaseId), eq(purchaseItems.productId, productId)))
+          .limit(1);
+        if (pi.length) unit = num(pi[0].costPrice);
+      }
+      sum = round2(sum + unit);
+    }
+    return sum;
+  }
+  const latestBatch = async (sameStore: boolean): Promise<number | null> => {
+    const conds = [eq(purchases.tenantId, tid), eq(purchaseItems.productId, productId)];
+    if (sameStore) conds.push(eq(purchases.storeId, storeId));
+    const rows = await tx
+      .select({ c: purchaseItems.costPrice })
+      .from(purchaseItems)
+      .innerJoin(purchases, eq(purchaseItems.purchaseId, purchases.id))
+      .where(and(...conds))
+      .orderBy(desc(purchases.createdAt))
+      .limit(1);
+    return rows.length ? num(rows[0].c) : null;
+  };
+  const unit = (await latestBatch(true)) ?? (await latestBatch(false)) ?? fallback;
+  return round2(unit * qty);
+}
+
 /* 采购入库 */
 router.post(
   '/purchases',
@@ -1196,10 +1255,55 @@ router.get(
     if (scopedStore) conds.push(eq(orders.storeId, scopedStore));
     else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(orders.storeId, req.query.storeId as string));
     const rows = await db.select().from(orders).where(and(...conds)).orderBy(desc(orders.createdAt));
+    // 退货记录（第五批）：随订单一并带出，含每行已退数量
+    const orderIds = rows.map((o) => o.id);
+    const retRows = orderIds.length
+      ? await db.select().from(orderReturns).where(inArray(orderReturns.orderId, orderIds)).orderBy(desc(orderReturns.createdAt))
+      : [];
+    const retItemRows = retRows.length
+      ? await db.select().from(orderReturnItems).where(inArray(orderReturnItems.returnId, retRows.map((r) => r.id)))
+      : [];
+    const retItemsByReturn = new Map<string, any[]>();
+    const returnedQtyByItem = new Map<string, number>();
+    for (const ri of retItemRows) {
+      const arr = retItemsByReturn.get(ri.returnId) ?? [];
+      arr.push(ri);
+      retItemsByReturn.set(ri.returnId, arr);
+      returnedQtyByItem.set(ri.orderItemId, (returnedQtyByItem.get(ri.orderItemId) ?? 0) + ri.qty);
+    }
+    const retsByOrder = new Map<string, any[]>();
+    for (const r of retRows) {
+      const arr = retsByOrder.get(r.orderId) ?? [];
+      arr.push({
+        id: r.id,
+        return_no: r.returnNo,
+        refund_total: num(r.refundTotal),
+        cash_refund: num(r.cashRefund),
+        reason: r.reason,
+        created_at: r.createdAt,
+        items: (retItemsByReturn.get(r.id) ?? []).map((ri) => ({
+          order_item_id: ri.orderItemId,
+          product_id: ri.productId,
+          qty: ri.qty,
+          refund_amount: num(ri.refundAmount),
+          serials: parseSerialList(ri.serials),
+        })),
+      });
+      retsByOrder.set(r.orderId, arr);
+    }
     const out: any[] = [];
     for (const o of rows) {
       const items = await db.select().from(orderItems).where(eq(orderItems.orderId, o.id));
-      out.push({ ...o, subtotal: num(o.subtotal), discount: num(o.discount), total: num(o.total), items: items.map((i) => ({ ...i, price: num(i.price) })) });
+      const rets = retsByOrder.get(o.id) ?? [];
+      out.push({
+        ...o,
+        subtotal: num(o.subtotal),
+        discount: num(o.discount),
+        total: num(o.total),
+        refund_total: round2(rets.reduce((a, r) => a + r.refund_total, 0)),
+        returns: rets,
+        items: items.map((i) => ({ ...i, price: num(i.price), returned_qty: returnedQtyByItem.get(i.id) ?? 0 })),
+      });
     }
     return res.json(out);
   }),
@@ -1345,7 +1449,17 @@ router.post(
         })
         .returning();
       for (const l of effLines) {
-        await tx.insert(orderItems).values({ orderId: o.id, productId: l.productId, qty: l.qty, price: String(round2(l.priceYuan)), serial: l.serials.length ? l.serials.join(',') : null });
+        // 成本快照：按串码批次/最近批次结转（第五批）；考核成本快照第八批起按商品考核价写，此处先与实际成本一致
+        const lineCost = await lineCostSnapshot(tx, tid, storeId, l.productId, l.qty, l.serials);
+        await tx.insert(orderItems).values({
+          orderId: o.id,
+          productId: l.productId,
+          qty: l.qty,
+          price: String(round2(l.priceYuan)),
+          serial: l.serials.length ? l.serials.join(',') : null,
+          costTotal: String(lineCost),
+          assessCostTotal: String(lineCost),
+        });
       }
       for (const it of items) {
         await adjustStock(tx, tid, storeId, it.productId, -it.qty);
@@ -1555,6 +1669,226 @@ router.post(
       await tx.update(orders).set({ status: 'voided' }).where(eq(orders.id, o.id));
     });
     return res.json({ ok: true });
+  }),
+);
+/* 部分退货（第五批）：按订单行退货，建单即生效。
+ * 退款按「行金额占整单小计比例」分摊整单优惠与积分抵扣，用累计法计算，
+ * 保证同一订单多次部分退货累计不超、全部退完时恰好退全额。
+ * 含订金抵扣的订单：订金部分不随退货返还（订金在预订时已单独入账），实际退款按
+ * （总额 − 订金）同比例计算；以旧换新订单不走部分退货（旧机联动复杂，请整单作废）。 */
+router.post(
+  '/orders/:id/returns',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(orders).where(and(eq(orders.id, req.params.id), eq(orders.tenantId, tid))).limit(1);
+    if (!rows.length) return err(res, 403, '无权操作该订单');
+    const o = rows[0];
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && o.storeId !== scopedStore) return err(res, 403, '门店账号只能退本店订单');
+    if (o.status !== 'paid') return err(res, 400, '仅已支付订单可退货');
+    const tins = await db.select().from(tradeIns).where(eq(tradeIns.orderId, o.id));
+    if (tins.length) return err(res, 400, '以旧换新订单暂不支持部分退货，请整单作废处理');
+    const reqItems = (req.body || {}).items;
+    if (!Array.isArray(reqItems) || !reqItems.length) return err(res, 400, '请选择要退货的订单行');
+    const reason = String((req.body || {}).reason || '').slice(0, 500);
+    const items = await db.select().from(orderItems).where(eq(orderItems.orderId, o.id));
+    const itemById = new Map(items.map((i) => [i.id, i]));
+    const priorRets = await db.select().from(orderReturns).where(eq(orderReturns.orderId, o.id));
+    const priorItems = priorRets.length
+      ? await db.select().from(orderReturnItems).where(inArray(orderReturnItems.returnId, priorRets.map((r) => r.id)))
+      : [];
+    const priorQtyByItem = new Map<string, number>();
+    const priorSerialsByItem = new Map<string, Set<string>>();
+    let priorLineAmt = 0;
+    for (const pi of priorItems) {
+      priorQtyByItem.set(pi.orderItemId, (priorQtyByItem.get(pi.orderItemId) ?? 0) + pi.qty);
+      priorLineAmt = round2(priorLineAmt + num(pi.lineAmount));
+      const set = priorSerialsByItem.get(pi.orderItemId) ?? new Set<string>();
+      for (const s of parseSerialList(pi.serials)) set.add(s);
+      priorSerialsByItem.set(pi.orderItemId, set);
+    }
+    // 校验并整理本次退货行
+    type RetLine = { item: (typeof items)[number]; qty: number; serials: string[]; lineAmount: number };
+    const lines: RetLine[] = [];
+    const seenItem = new Set<string>();
+    for (const ri of reqItems) {
+      const item = itemById.get(String(ri?.orderItemId || ''));
+      if (!item) return err(res, 400, '退货行不属于该订单');
+      if (seenItem.has(item.id)) return err(res, 400, '同一订单行请合并为一行提交');
+      seenItem.add(item.id);
+      const qty = Number(ri?.qty);
+      if (!Number.isInteger(qty) || qty <= 0) return err(res, 400, '退货数量不正确');
+      const already = priorQtyByItem.get(item.id) ?? 0;
+      if (already + qty > item.qty) return err(res, 400, `商品行可退数量不足（已退 ${already}，本行共 ${item.qty}）`);
+      const itemSerials = item.serial ? item.serial.split(',').map((x) => x.trim()).filter(Boolean) : [];
+      let retSerials: string[] = [];
+      if (itemSerials.length) {
+        retSerials = (Array.isArray(ri?.serials) ? ri.serials : []).map((x: any) => normalizeSerial(x)).filter(Boolean);
+        if (retSerials.length !== qty) return err(res, 400, '串号商品退货必须逐台指定退回的串码');
+        const returned = priorSerialsByItem.get(item.id) ?? new Set<string>();
+        for (const s of retSerials) {
+          if (!itemSerials.includes(s)) return err(res, 400, `串码 ${s} 不属于该订单行`);
+          if (returned.has(s)) return err(res, 400, `串码 ${s} 已经退过了`);
+        }
+      }
+      lines.push({ item, qty, serials: retSerials, lineAmount: round2(num(item.price) * qty) });
+    }
+    const S = num(o.subtotal);
+    const T = num(o.total);
+    const cashBase = round2(T - num(o.depositAmount));
+    const cumShare = (base: number, cumAmt: number) => (S > 0 ? round2((base * cumAmt) / S) : 0);
+    const thisLineAmt = round2(lines.reduce((a, l) => a + l.lineAmount, 0));
+    const cumAfter = round2(priorLineAmt + thisLineAmt);
+    const refundTotal = round2(cumShare(T, cumAfter) - cumShare(T, priorLineAmt));
+    const cashRefund = round2(cumShare(cashBase, cumAfter) - cumShare(cashBase, priorLineAmt));
+    const cumPts = (p: number, cumAmt: number) => (S > 0 ? Math.round((p * cumAmt) / S) : 0);
+    const pointsUsedBack = cumPts(o.pointsUsed, cumAfter) - cumPts(o.pointsUsed, priorLineAmt);
+    const pointsEarnedBack = cumPts(o.pointsEarned, cumAfter) - cumPts(o.pointsEarned, priorLineAmt);
+    let no = returnNo();
+    for (let i = 0; i < 5; i++) {
+      const ex = await db.select().from(orderReturns).where(eq(orderReturns.returnNo, no)).limit(1);
+      if (!ex.length) break;
+      no = returnNo();
+    }
+    const result = await db.transaction(async (tx) => {
+      const [ret] = await tx
+        .insert(orderReturns)
+        .values({
+          tenantId: tid,
+          returnNo: no,
+          orderId: o.id,
+          storeId: o.storeId,
+          memberId: o.memberId,
+          refundTotal: String(refundTotal),
+          cashRefund: String(cashRefund),
+          pointsUsedBack,
+          pointsEarnedBack,
+          reason,
+          createdBy: req.user!.accountId,
+        })
+        .returning();
+      // 本单退款按行金额分摊到各行（最后一行兜底差额，保证合计恰等于 refundTotal）
+      let allocated = 0;
+      for (let idx = 0; idx < lines.length; idx++) {
+        const l = lines[idx]!;
+        const lineRefund =
+          idx === lines.length - 1
+            ? round2(refundTotal - allocated)
+            : thisLineAmt > 0
+              ? round2((refundTotal * l.lineAmount) / thisLineAmt)
+              : 0;
+        allocated = round2(allocated + lineRefund);
+        // 退回成本：串码逐台取批次成本；有行成本快照时按累计比例结转；都没有时取最近批次
+        let retCost: number;
+        if (l.serials.length) {
+          retCost = await lineCostSnapshot(tx, tid, o.storeId, l.item.productId, l.qty, l.serials);
+        } else if (l.item.costTotal != null) {
+          const already = priorQtyByItem.get(l.item.id) ?? 0;
+          const cumCost = (q: number) => round2((num(l.item.costTotal) * q) / l.item.qty);
+          retCost = round2(cumCost(already + l.qty) - cumCost(already));
+        } else {
+          retCost = await lineCostSnapshot(tx, tid, o.storeId, l.item.productId, l.qty, []);
+        }
+        await tx.insert(orderReturnItems).values({
+          returnId: ret.id,
+          orderItemId: l.item.id,
+          productId: l.item.productId,
+          qty: l.qty,
+          price: String(num(l.item.price)),
+          lineAmount: String(l.lineAmount),
+          refundAmount: String(lineRefund),
+          serials: l.serials.length ? JSON.stringify(l.serials) : '',
+          costTotal: String(retCost),
+          assessCostTotal: String(retCost),
+        });
+        await adjustStock(tx, tid, o.storeId, l.item.productId, l.qty);
+        if (l.serials.length) {
+          for (const s of l.serials) {
+            await tx
+              .update(serials)
+              .set({ status: 'in_stock', orderId: null })
+              .where(and(eq(serials.tenantId, tid), eq(serials.serial, s)));
+            await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.storeId, productId: l.item.productId, type: 'return', qtyChange: 1, serial: s, refId: ret.id, remark: `退货 ${no}` });
+          }
+        } else {
+          await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.storeId, productId: l.item.productId, type: 'return', qtyChange: l.qty, serial: null, refId: ret.id, remark: `退货 ${no}` });
+        }
+      }
+      if (o.memberId) {
+        const m = await tx.select().from(members).where(eq(members.id, o.memberId)).limit(1);
+        if (m.length) {
+          await tx
+            .update(members)
+            .set({
+              points: Math.max(0, m[0].points + pointsUsedBack - pointsEarnedBack),
+              balance: isBalancePay(o.payMethod || '') ? String(round2(num(m[0].balance) + cashRefund)) : m[0].balance,
+              totalSpent: String(Math.max(0, round2(num(m[0].totalSpent) - refundTotal))),
+            })
+            .where(eq(members.id, o.memberId));
+        }
+      }
+      if (cashRefund > 0) {
+        const inFlows = await tx
+          .select()
+          .from(finFlows)
+          .where(and(eq(finFlows.refType, 'order'), eq(finFlows.refId, o.id), eq(finFlows.direction, 'in')))
+          .limit(1);
+        await postFlow(tx, {
+          tenantId: tid,
+          storeId: o.storeId,
+          accountId: inFlows.length ? (inFlows[0].accountId ?? null) : null,
+          direction: 'out',
+          amount: cashRefund,
+          category: inFlows.length ? inFlows[0].category : '退款',
+          sourceType: 'order_return',
+          sourceId: ret.id,
+          refLabel: o.orderNo,
+          remark: `部分退货退款 · ${no}`,
+        });
+      }
+      return { returnNo: no, refundTotal, cashRefund };
+    });
+    return res.status(201).json({ ok: true, ...result });
+  }),
+);
+
+/* 订单退货记录（单订单） */
+router.get(
+  '/orders/:id/returns',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(orders).where(and(eq(orders.id, req.params.id), eq(orders.tenantId, tid))).limit(1);
+    if (!rows.length) return err(res, 403, '无权操作该订单');
+    const rets = await db
+      .select()
+      .from(orderReturns)
+      .where(eq(orderReturns.orderId, req.params.id))
+      .orderBy(desc(orderReturns.createdAt));
+    const out: any[] = [];
+    for (const r of rets) {
+      const items = await db.select().from(orderReturnItems).where(eq(orderReturnItems.returnId, r.id));
+      out.push({
+        id: r.id,
+        return_no: r.returnNo,
+        refund_total: num(r.refundTotal),
+        cash_refund: num(r.cashRefund),
+        reason: r.reason,
+        created_at: r.createdAt,
+        items: items.map((i) => ({
+          order_item_id: i.orderItemId,
+          product_id: i.productId,
+          qty: i.qty,
+          price: num(i.price),
+          refund_amount: num(i.refundAmount),
+          serials: parseSerialList(i.serials),
+        })),
+      });
+    }
+    return res.json(out);
   }),
 );
 /* 会员 */

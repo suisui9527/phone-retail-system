@@ -30,6 +30,8 @@ import {
   invoices,
   members,
   orderItems,
+  orderReturnItems,
+  orderReturns,
   orders,
   products,
   purchases,
@@ -1390,6 +1392,8 @@ financeRouter.get(
         status: r.status,
         issue_date: r.issueDate,
         note: r.note,
+        red_of_id: r.redOfId,
+        red_invoice_id: r.redInvoiceId,
         created_at: iso(r.createdAt),
       })),
       total_amount_cents: round2(
@@ -1464,7 +1468,14 @@ financeRouter.post(
     const invoiceId = s(b.invoiceId);
     must(invoiceId, '请选择发票');
     const status = s(b.status);
-    must(['已开票', '已作废', '未核销', '已核销'].includes(status), '发票状态不正确');
+    must(['已开票', '已作废', '未核销', '已核销'].includes(status), '发票状态不正确（红冲请用红冲操作）');
+    const rows = await db
+      .select()
+      .from(invoices)
+      .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tid)))
+      .limit(1);
+    if (!rows[0]) fail('发票不存在');
+    if (rows[0].status === '已红冲') fail('已红冲的发票不能再变更状态');
     const [r] = await db
       .update(invoices)
       .set({ status })
@@ -1472,6 +1483,54 @@ financeRouter.post(
       .returning();
     if (!r) fail('发票不存在');
     return res.json({ ok: true });
+  }),
+);
+
+/* 开票红冲（第五批）：生成一张负数关联票，原票置「已红冲」，两张票互相关联可查。
+ * 红冲票本身不能再被红冲；已作废的票不能红冲。 */
+financeRouter.post(
+  '/red-invoice',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const invoiceId = s(b.invoiceId);
+    must(invoiceId, '请选择要红冲的发票');
+    const out = await db.transaction(async (tx) => {
+      const rows = await tx
+        .select()
+        .from(invoices)
+        .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tid)))
+        .limit(1);
+      const orig = rows[0];
+      if (!orig) fail('发票不存在', 403);
+      if (orig.redOfId) fail('红冲票不能再次红冲');
+      if (orig.status === '已红冲') fail('这张发票已经红冲过了');
+      if (orig.status === '已作废') fail('已作废的发票不能红冲');
+      const [neg] = await tx
+        .insert(invoices)
+        .values({
+          tenantId: tid,
+          direction: orig.direction,
+          invoiceNo: orig.invoiceNo,
+          title: orig.title,
+          taxNo: orig.taxNo,
+          amount: (-r2(orig.amount)).toFixed(2),
+          tax: (-r2(orig.tax)).toFixed(2),
+          orderId: orig.orderId,
+          purchaseId: orig.purchaseId,
+          partnerName: orig.partnerName,
+          status: '已红冲',
+          issueDate: todayStr(),
+          note: `红冲原票${orig.invoiceNo ? ` ${orig.invoiceNo}` : ''}${orig.note ? ` · ${orig.note}` : ''}`,
+          redOfId: orig.id,
+        })
+        .returning();
+      if (!neg) fail('红冲失败，请重试');
+      await tx.update(invoices).set({ status: '已红冲', redInvoiceId: neg.id }).where(eq(invoices.id, orig.id));
+      return { invoice_id: neg.id, original_id: orig.id };
+    });
+    return res.json(out);
   }),
 );
 
@@ -1655,14 +1714,30 @@ financeRouter.get(
     if (to) orderConds.push(lte(orders.createdAt, to));
     if (storeId) orderConds.push(eq(orders.storeId, storeId));
     const periodOrders = await db.select().from(orders).where(and(...orderConds));
-    const revenue = round2(periodOrders.reduce((sum, o) => sum + r2(o.total), 0));
+    // 利润表口径（第五批起与报表模块一致）：收入/成本按订单行成本快照结转，
+    // 部分退货按订单归属期冲减收入与成本；无快照的历史行回退商品当前成本价。
+    let revenue = round2(periodOrders.reduce((sum, o) => sum + r2(o.total), 0));
     let cost = 0;
     if (periodOrders.length > 0) {
       const items = await db
         .select()
         .from(orderItems)
         .where(inArray(orderItems.orderId, periodOrders.map((o) => o.id)));
-      cost = round2(items.reduce((sum, i) => sum + i.qty * (costById.get(i.productId) ?? 0), 0));
+      cost = round2(
+        items.reduce((sum, i) => sum + (i.costTotal != null ? r2(i.costTotal) : i.qty * (costById.get(i.productId) ?? 0)), 0),
+      );
+      const rets = await db
+        .select()
+        .from(orderReturns)
+        .where(inArray(orderReturns.orderId, periodOrders.map((o) => o.id)));
+      if (rets.length) {
+        revenue = round2(revenue - rets.reduce((sum, r) => sum + r2(r.refundTotal), 0));
+        const rItems = await db
+          .select()
+          .from(orderReturnItems)
+          .where(inArray(orderReturnItems.returnId, rets.map((r) => r.id)));
+        cost = round2(cost - rItems.reduce((sum, i) => sum + r2(i.costTotal), 0));
+      }
     }
     const fromD = from ?? new Date(0);
     const toD = to ?? new Date();
