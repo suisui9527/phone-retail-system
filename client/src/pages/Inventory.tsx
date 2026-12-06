@@ -86,6 +86,7 @@ export default function InventoryPage(props: {
           <PurchasesTab storeId={storeId} toast={toast} />
           <PurchaseReturnsSection stores={stores} toast={toast} />
           <PriceAdjustSection stores={stores} toast={toast} />
+          <StoreRequestsSection stores={stores} toast={toast} />
         </div>
       )}
       {tab === 'trace' && <SerialTraceTab />}
@@ -3518,6 +3519,167 @@ type CostAdjRow = {
 
 const CASHBACK_STATUS: Record<string, string> = { draft: '草稿', pending: '待审核', approved: '已审核', processed: '已办理' };
 const CASHBACK_TYPE: Record<string, string> = { price: '价保', adjust: '成本调整', rebate: '返利' };
+
+/* ---------------- 门店要货单（第二十五批）：列表/新建/编辑/撤销 + 管理员审核 ---------------- */
+function StoreRequestsSection(props: { stores: Store[]; toast: (m: string) => void }) {
+  const [rows, setRows] = useState<Record<string, unknown>[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [statusFilter, setStatusFilter] = useState('');
+  const [showForm, setShowForm] = useState(false);
+  const [storeId, setStoreId] = useState('');
+  const [productId, setProductId] = useState('');
+  const [qty, setQty] = useState('1');
+  const [reason, setReason] = useState('');
+  const [editId, setEditId] = useState('');
+  const [editQty, setEditQty] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await api.storeRequests(statusFilter);
+      setRows(r.requests || []);
+    } catch {
+      setRows([]);
+    }
+  }, [statusFilter]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useEffect(() => {
+    api.products('').then((l) => setProducts(asArray<Product>(l))).catch(() => setProducts([]));
+    api.authState().then((st) => setIsAdmin(!!st.user && st.user.role !== 'store_admin')).catch(() => undefined);
+  }, []);
+
+  const statusLabel = (x: unknown) =>
+    x === 'pending' ? '待审核' : x === 'approved' ? '已通过（已转待备货）' : x === 'rejected' ? '已驳回' : x === 'cancelled' ? '已撤销' : String(x || '');
+
+  const submit = async () => {
+    if (!storeId) return props.toast('请选择要货门店');
+    if (!productId) return props.toast('请选择商品');
+    setBusy(true);
+    try {
+      await api.createStoreRequest({ storeId, productId, qty: Number(qty) || 0, reason: reason || undefined });
+      props.toast('要货单已提交，等待管理员审核');
+      setShowForm(false);
+      setReason('');
+      setQty('1');
+      void load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '提交失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const act = async (fn: () => Promise<unknown>, okMsg: string) => {
+    try {
+      await fn();
+      props.toast(okMsg);
+      setEditId('');
+      void load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '操作失败');
+    }
+  };
+
+  return (
+    <div style={{ marginTop: 24 }}>
+      <h2 className="section-title">门店要货单</h2>
+      <div className="toolbar">
+        <select className="input" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+          <option value="">全部状态</option>
+          <option value="pending">待审核</option>
+          <option value="approved">已通过</option>
+          <option value="rejected">已驳回</option>
+          <option value="cancelled">已撤销</option>
+        </select>
+        <button className="btn btn-red" type="button" onClick={() => setShowForm((v) => !v)}>
+          {showForm ? '收起' : '新建要货单'}
+        </button>
+      </div>
+      {showForm && (
+        <div className="card" style={{ marginBottom: 12 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <select className="input" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+              <option value="">选择门店…</option>
+              {props.stores.map((x) => (
+                <option key={x.id} value={x.id}>{x.name}</option>
+              ))}
+            </select>
+            <select className="input" value={productId} onChange={(e) => setProductId(e.target.value)}>
+              <option value="">选择商品…</option>
+              {products.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+            <input className="input" style={{ width: 100 }} type="number" min={1} value={qty} onChange={(e) => setQty(e.target.value)} placeholder="数量" />
+            <input className="input" style={{ minWidth: 200 }} placeholder="要货原因（如 门店缺货）" value={reason} onChange={(e) => setReason(e.target.value)} />
+            <button className="btn btn-red" type="button" disabled={busy} onClick={() => void submit()}>
+              {busy ? '提交中…' : '提交要货单'}
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="table-wrap">
+        <table className="tbl">
+          <thead>
+            <tr><th>门店</th><th>商品</th><th className="num">要货数量</th><th className="num">本店现存 / 全店库存</th><th>原因</th><th>提交人</th><th>状态</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={String(r.id)}>
+                <td>{String(r.store_name || '')}</td>
+                <td className="bold">{String(r.product_name || '')}</td>
+                <td className="num">
+                  {editId === String(r.id) ? (
+                    <input className="input" style={{ width: 80 }} type="number" min={1} value={editQty} onChange={(e) => setEditQty(e.target.value)} />
+                  ) : (
+                    String(r.request_qty ?? '')
+                  )}
+                  {r.approved_qty != null && r.status === 'approved' ? <span className="muted small">（批准 {String(r.approved_qty)}）</span> : null}
+                </td>
+                <td className="num">{String(r.stock_now ?? '')} / {String(r.total_stock ?? '')}</td>
+                <td className="small">
+                  {editId === String(r.id) ? (
+                    <input className="input" style={{ width: 140 }} value={editReason} onChange={(e) => setEditReason(e.target.value)} />
+                  ) : (
+                    String(r.reason || '')
+                  )}
+                </td>
+                <td className="small">{String(r.submitter || '')}</td>
+                <td>{statusLabel(r.status)}</td>
+                <td>
+                  {r.status === 'pending' && editId !== String(r.id) && (
+                    <>
+                      <button className="btn btn-sm" type="button" onClick={() => { setEditId(String(r.id)); setEditQty(String(r.request_qty ?? '1')); setEditReason(String(r.reason || '')); }}>编辑</button>{' '}
+                      <button className="btn btn-sm" type="button" onClick={() => void act(() => api.cancelStoreRequest(String(r.id)), '要货单已撤销')}>撤销</button>
+                      {isAdmin && (
+                        <>
+                          {' '}
+                          <button className="btn btn-sm btn-red" type="button" onClick={() => void act(() => api.auditStoreRequests({ ids: [String(r.id)], decision: 'approve' }), '已审核通过，转入待备货')}>通过</button>{' '}
+                          <button className="btn btn-sm" type="button" onClick={() => void act(() => api.auditStoreRequests({ ids: [String(r.id)], decision: 'reject' }), '已驳回')}>驳回</button>
+                        </>
+                      )}
+                    </>
+                  )}
+                  {r.status === 'pending' && editId === String(r.id) && (
+                    <>
+                      <button className="btn btn-sm btn-red" type="button" onClick={() => void act(() => api.updateStoreRequest({ id: String(r.id), qty: Number(editQty) || 0, reason: editReason }), '要货单已更新')}>保存</button>{' '}
+                      <button className="btn btn-sm" type="button" onClick={() => setEditId('')}>取消</button>
+                    </>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {!rows.length && <tr><td colSpan={8}>暂无要货单</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 function PriceAdjustSection(props: { stores: Store[]; toast: (m: string) => void }) {
   const [visible, setVisible] = useState(false);

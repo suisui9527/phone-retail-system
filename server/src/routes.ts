@@ -374,6 +374,10 @@ const STORE_ADMIN_ALLOW: [string, RegExp][] = [
   ['POST', /^\/return-orders\/[^/]+\/cancel$/],
   ['GET', /^\/member-tiers$/], // 收银台显示等级倍率（第六批）
   ['GET', /^\/member-settings$/], // 收银台显示积分抵扣比例（第六批）
+  ['GET', /^\/purchase\/list-pur-store-requests$/], // 要货单：门店账号可查本店（第二十五批，handler 内按门店作用域收口）
+  ['POST', /^\/purchase\/create-pur-store-request$/], // 要货单：门店账号可为本店新建（审核不放行）
+  ['POST', /^\/purchase\/update-pur-store-request$/], // 要货单：pending 编辑（仅本店）
+  ['POST', /^\/purchase\/cancel-pur-store-request$/], // 要货单：pending 撤销（仅本店）
 ];
 router.use(async (req, res, next) => {
   try {

@@ -684,6 +684,17 @@ export const api = {
     post<{ ok: boolean; status: string }>('/api/inventory/audit-type-conversion', { id, approve }),
   changeSerial: (body: { oldSerial: string; newSerial: string; reason: string }) =>
     post<{ ok: boolean; old_serial: string; new_serial: string }>('/api/inventory/change-serial', body),
+  storeRequests: (status = '', storeId = '') =>
+    get<{ requests: Record<string, unknown>[] }>(
+      `/api/purchase/list-pur-store-requests?limit=100${status ? `&status=${encodeURIComponent(status)}` : ''}${storeId ? `&storeId=${encodeURIComponent(storeId)}` : ''}`,
+    ),
+  createStoreRequest: (body: { storeId: string; productId: string; qty: number; reason?: string; note?: string }) =>
+    post<Record<string, unknown>>('/api/purchase/create-pur-store-request', body),
+  updateStoreRequest: (body: { id: string; qty?: number; reason?: string; note?: string }) =>
+    post<{ ok: boolean }>('/api/purchase/update-pur-store-request', body),
+  cancelStoreRequest: (id: string) => post<{ ok: boolean }>('/api/purchase/cancel-pur-store-request', { id }),
+  auditStoreRequests: (body: { ids: string[]; decision: 'approve' | 'reject'; auditNote?: string; quantities?: { id: string; qty: number }[] }) =>
+    post<{ ok: boolean; approved: number; rejected: number }>('/api/purchase/audit-pur-store-requests', body),
   checkSerials: (serials: string[]) =>
     post<{ existing: { serial: string; status: string }[] }>('/api/inventory/check-serials', { serials }),
 

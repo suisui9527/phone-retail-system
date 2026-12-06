@@ -10,7 +10,7 @@
  */
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
-import { assertStoreInTenant, num, requireAuth, round2 } from '../auth';
+import { assertStoreInTenant, num, requireAuth, round2, scopeStoreIds } from '../auth';
 import { db } from '../db';
 import {
   costAdjustments,
@@ -901,6 +901,9 @@ purchaseRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(purStoreRequests.tenantId, tid)];
+    // 门店账号只看本店及授权门店的要货单（第二十五批）
+    const scope = scopeStoreIds(req);
+    if (scope) conds.push(inArray(purStoreRequests.storeId, scope.length ? scope : ['__none__']));
     if (s(req.query.status)) conds.push(eq(purStoreRequests.status, s(req.query.status)));
     if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purStoreRequests.storeId, String(req.query.storeId)));
     const rows = await db
@@ -939,6 +942,8 @@ purchaseRouter.post(
     const b = req.body || {};
     if (!b.storeId) fail('请选择要货门店');
     if (!b.productId) fail('请选择商品');
+    const scope = scopeStoreIds(req);
+    if (scope && !scope.includes(String(b.storeId))) fail('门店账号只能为本店或授权门店建要货单', 403);
     const qty = Number(b.qty);
     if (!Number.isInteger(qty) || qty < 1) fail('要货数量应为正整数');
     await needStore(tid, b.storeId);
@@ -1263,6 +1268,8 @@ purchaseRouter.post(
       .limit(1);
     if (!rows.length) fail('要货单不存在');
     const r = rows[0];
+    const scopeU = scopeStoreIds(req);
+    if (scopeU && !scopeU.includes(r.storeId)) fail('门店账号只能编辑本店或授权门店的要货单', 403);
     if (r.status !== 'pending') fail('只有待审核的要货单可以编辑；已审核的请联系审核人处理');
     const set: any = {};
     if (b.qty != null) {
@@ -1300,6 +1307,8 @@ purchaseRouter.post(
       .limit(1);
     if (!rows.length) fail('要货单不存在');
     const r = rows[0];
+    const scopeC = scopeStoreIds(req);
+    if (scopeC && !scopeC.includes(r.storeId)) fail('门店账号只能撤销本店或授权门店的要货单', 403);
     if (r.status !== 'pending') fail('只有待审核的要货单可以撤销');
     await db.update(purStoreRequests).set({ status: 'cancelled' }).where(eq(purStoreRequests.id, r.id));
     await writeOpLog(db, {
