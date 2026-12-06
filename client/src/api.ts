@@ -530,9 +530,14 @@ export const api = {
     patch<MemberTier>(`/api/member-tiers/${id}`, body),
   deleteMemberTier: (id: string) => del<{ ok: boolean }>(`/api/member-tiers/${id}`),
   memberSettings: () =>
-    get<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null }>('/api/member-settings'),
-  saveMemberSettings: (pointsPerYuanOff: number, caps?: { pointsMaxPct?: number | '' | null; pointsMaxYuan?: number | '' | null }) =>
-    put<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null }>('/api/member-settings', { pointsPerYuanOff, ...(caps ?? {}) }),
+    get<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null; member_day: number | null; member_day_multiplier: number | null }>('/api/member-settings'),
+  saveMemberSettings: (pointsPerYuanOff: number, caps?: { pointsMaxPct?: number | '' | null; pointsMaxYuan?: number | '' | null; memberDay?: number | '' | null; memberDayMultiplier?: number | '' | null }) =>
+    put<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null; member_day: number | null; member_day_multiplier: number | null }>('/api/member-settings', { pointsPerYuanOff, ...(caps ?? {}) }),
+  multiplierEvents: () => get<{ events: Record<string, unknown>[] }>('/api/member-multiplier-events'),
+  createMultiplierEvent: (body: { name: string; multiplier: number; startDate: string; endDate: string }) =>
+    post<Record<string, unknown>>('/api/member-multiplier-events', body),
+  updateMultiplierEvent: (id: string, body: { active?: boolean; name?: string; multiplier?: number }) =>
+    patch<Record<string, unknown>>(`/api/member-multiplier-events/${id}`, body),
   memberRechargeRules: () => get<MemberRechargeRule[]>('/api/member-recharge-rules'),
   createMemberRechargeRule: (body: { thresholdAmount: number; giftAmount: number }) =>
     post<MemberRechargeRule>('/api/member-recharge-rules', body),

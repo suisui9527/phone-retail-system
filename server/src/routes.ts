@@ -30,6 +30,7 @@ import {
   finDeposits,
   finFlows,
   memberBalanceFlows,
+  memberMultiplierEvents,
   memberRechargeRules,
   memberTiers,
   members,
@@ -3211,7 +3212,12 @@ router.post(
     // 赚分按会员等级倍率（第六批）；结账后按累计消费自动升级（只升不降）
     const tiers = member ? await ensureMemberTiers(db, tid) : [];
     const memberTierRow = member ? tiers.find((t) => t.name === member.tier && t.active) : undefined;
-    const memberMultiplier = memberTierRow ? num(memberTierRow.pointsMultiplier) : 1;
+    const tierMultiplier = memberTierRow ? num(memberTierRow.pointsMultiplier) : 1;
+    // 赚分倍率取最高（第二十四批）：等级 / 会员日 / 活动 三者取 max；成长值（累计消费）不乘倍率
+    const earnMult = member
+      ? await resolveEarnMultiplier(db, tid, tierMultiplier, member.tier || '普通会员', localDateStr())
+      : { multiplier: 1, source: '' };
+    const memberMultiplier = earnMult.multiplier;
     const pointsEarned = Math.floor(total * memberMultiplier);
     const result = await db.transaction(async (tx) => {
       let no = orderNo();
@@ -3308,7 +3314,7 @@ router.post(
           remark: `${payMethod || 'cash'}收款${depositApplied > 0 ? ` · 订金抵扣 ${depositApplied}` : ''}${couponDiscount > 0 ? ` · 券抵扣 ${couponDiscount}` : ''}`,
         });
       }
-      return { orderNo: no, pointsEarned, total, cashDue, giftCoupons, tierMultiplier: memberMultiplier, pointsPerYuanOff };
+      return { orderNo: no, pointsEarned, total, cashDue, giftCoupons, tierMultiplier: memberMultiplier, multiplierSource: earnMult.source, pointsPerYuanOff };
     });
     // 改配留痕（第二十批）：结账成功后逐条写操作日志
     for (const ov of serialOverrides) {
@@ -3970,9 +3976,49 @@ router.get(
     if (!tid) return;
     const pointsPerYuanOff = await getPointsPerYuanOff(db, tid);
     const caps = await getPointsCaps(db, tid);
-    return res.json({ points_per_yuan_off: pointsPerYuanOff, points_max_pct: caps.pct, points_max_yuan: caps.yuan });
+    const dayRaw = await getTenantSettingValue(db, tid, 'member_day_of_month');
+    const dayMultRaw = await getTenantSettingValue(db, tid, 'member_day_multiplier');
+    return res.json({
+      points_per_yuan_off: pointsPerYuanOff, points_max_pct: caps.pct, points_max_yuan: caps.yuan,
+      member_day: dayRaw === '' ? null : Math.floor(Number(dayRaw)),
+      member_day_multiplier: dayMultRaw === '' ? null : Number(dayMultRaw),
+    });
   }),
 );
+
+/** 赚分倍率取最高（第二十四批）：等级倍率 / 会员日倍率（每月固定一天）/ 活动倍率（起止日期内）
+ *  三者取 max，并返回命中的来源。平局时先列出的来源优先（等级 → 会员日 → 活动）。
+ *  口径：倍率只作用于「积分」，成长值（累计消费）不乘倍率——与第六批以来现状一致。 */
+async function resolveEarnMultiplier(
+  exec: any,
+  tid: string,
+  tierMultiplier: number,
+  tierName: string,
+  todayStr: string,
+): Promise<{ multiplier: number; source: string }> {
+  const candidates: { m: number; source: string }[] = [{ m: tierMultiplier, source: `等级倍率（${tierName}）` }];
+  const dayRaw = await getTenantSettingValue(exec, tid, 'member_day_of_month');
+  const dayMultRaw = await getTenantSettingValue(exec, tid, 'member_day_multiplier');
+  const day = dayRaw === '' ? null : Math.floor(Number(dayRaw));
+  const dayMult = dayMultRaw === '' ? null : Number(dayMultRaw);
+  if (day != null && dayMult != null && Number.isFinite(dayMult) && dayMult > 0 && Number(todayStr.slice(8, 10)) === day) {
+    candidates.push({ m: dayMult, source: '会员日倍率' });
+  }
+  const events = await exec
+    .select()
+    .from(memberMultiplierEvents)
+    .where(and(eq(memberMultiplierEvents.tenantId, tid), eq(memberMultiplierEvents.active, true)));
+  for (const ev of events) {
+    const sd = String(ev.startDate).slice(0, 10);
+    const ed = String(ev.endDate).slice(0, 10);
+    if (sd <= todayStr && todayStr <= ed) {
+      candidates.push({ m: num(ev.multiplier), source: `活动倍率（${ev.name}）` });
+    }
+  }
+  let best = candidates[0];
+  for (const c of candidates) if (c.m > best.m) best = c;
+  return { multiplier: best.m, source: best.source };
+}
 
 /** 积分抵扣上限（第二十三批）：points_max_pct = 最高占抵扣基数比例(%)；points_max_yuan = 单笔封顶(元)。
  *  未配置（空）返回 null，表示不启用该项上限（沿用旧行为）。 */
@@ -4017,8 +4063,96 @@ router.put(
         await setTenantSetting(db, tid, 'points_max_yuan', String(yuan));
       }
     }
+    // 会员日（第二十四批）：每月固定一天 + 当日赚分倍率；传了才改，传空清除
+    if (req.body && ('memberDay' in req.body || 'member_day' in req.body)) {
+      const raw = req.body.memberDay ?? req.body.member_day;
+      if (raw === '' || raw === null) await setTenantSetting(db, tid, 'member_day_of_month', '');
+      else {
+        const d = Math.floor(Number(raw));
+        if (!Number.isFinite(d) || d < 1 || d > 31) return err(res, 400, '会员日不正确（每月 1–31 号）');
+        await setTenantSetting(db, tid, 'member_day_of_month', String(d));
+      }
+    }
+    if (req.body && ('memberDayMultiplier' in req.body || 'member_day_multiplier' in req.body)) {
+      const raw = req.body.memberDayMultiplier ?? req.body.member_day_multiplier;
+      if (raw === '' || raw === null) await setTenantSetting(db, tid, 'member_day_multiplier', '');
+      else {
+        const m = Number(raw);
+        if (!Number.isFinite(m) || m <= 0 || m > 100) return err(res, 400, '会员日倍率不正确（大于 0）');
+        await setTenantSetting(db, tid, 'member_day_multiplier', String(m));
+      }
+    }
     const caps = await getPointsCaps(db, tid);
-    return res.json({ points_per_yuan_off: v, points_max_pct: caps.pct, points_max_yuan: caps.yuan });
+    const dayRaw = await getTenantSettingValue(db, tid, 'member_day_of_month');
+    const dayMultRaw = await getTenantSettingValue(db, tid, 'member_day_multiplier');
+    return res.json({
+      points_per_yuan_off: v, points_max_pct: caps.pct, points_max_yuan: caps.yuan,
+      member_day: dayRaw === '' ? null : Math.floor(Number(dayRaw)),
+      member_day_multiplier: dayMultRaw === '' ? null : Number(dayMultRaw),
+    });
+  }),
+);
+
+/* ---------------- 倍率活动（第二十四批） ---------------- */
+
+const multEventOut = (r: typeof memberMultiplierEvents.$inferSelect) => ({
+  id: r.id, name: r.name, multiplier: num(r.multiplier),
+  start_date: String(r.startDate).slice(0, 10), end_date: String(r.endDate).slice(0, 10),
+  active: r.active, created_at: r.createdAt,
+});
+
+router.get(
+  '/member-multiplier-events',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(memberMultiplierEvents).where(eq(memberMultiplierEvents.tenantId, tid)).orderBy(desc(memberMultiplierEvents.createdAt));
+    return res.json({ events: rows.map(multEventOut) });
+  }),
+);
+
+router.post(
+  '/member-multiplier-events',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const name = String(b.name || '').trim();
+    const multiplier = Number(b.multiplier);
+    const startDate = String(b.startDate || b.start_date || '');
+    const endDate = String(b.endDate || b.end_date || '');
+    if (!name) return err(res, 400, '请填写活动名称');
+    if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 100) return err(res, 400, '活动倍率不正确（大于 0）');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) return err(res, 400, '请填写活动起止日期');
+    if (endDate < startDate) return err(res, 400, '结束日期不能早于开始日期');
+    const [row] = await db.insert(memberMultiplierEvents).values({
+      tenantId: tid, name, multiplier: String(multiplier), startDate, endDate, active: true,
+    }).returning();
+    return res.status(201).json(multEventOut(row));
+  }),
+);
+
+router.patch(
+  '/member-multiplier-events/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(memberMultiplierEvents).where(and(eq(memberMultiplierEvents.id, req.params.id), eq(memberMultiplierEvents.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '倍率活动不存在');
+    const set: Record<string, unknown> = {};
+    if (req.body?.active != null) set.active = !!req.body.active;
+    if (req.body?.name) set.name = String(req.body.name).trim();
+    if (req.body?.multiplier != null) {
+      const m = Number(req.body.multiplier);
+      if (!Number.isFinite(m) || m <= 0 || m > 100) return err(res, 400, '活动倍率不正确（大于 0）');
+      set.multiplier = String(m);
+    }
+    if (!Object.keys(set).length) return res.json(multEventOut(rows[0]));
+    const [row] = await db.update(memberMultiplierEvents).set(set).where(eq(memberMultiplierEvents.id, rows[0].id)).returning();
+    return res.json(multEventOut(row));
   }),
 );
 

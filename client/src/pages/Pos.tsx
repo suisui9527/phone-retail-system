@@ -117,6 +117,7 @@ export default function PosPage(props: {
     cashDue?: number;
     giftCoupons?: string[];
     tierMultiplier?: number;
+    multiplierSource?: string;
   } | null>(null);
 
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -393,6 +394,7 @@ export default function PosPage(props: {
         pointsEarned: res.pointsEarned ?? 0,
         total: res.total ?? total,
         ...(typeof res.tierMultiplier === 'number' ? { tierMultiplier: res.tierMultiplier } : {}),
+        ...(typeof (res as R).multiplierSource === 'string' && (res as R).multiplierSource ? { multiplierSource: String((res as R).multiplierSource) } : {}),
         ...(typeof res.cashDue === 'number' ? { cashDue: res.cashDue } : {}),
         ...(Array.isArray(res.giftCoupons) && res.giftCoupons.length > 0
           ? { giftCoupons: res.giftCoupons.map((g) => (typeof g === 'string' ? g : g.name || '')) }
@@ -816,7 +818,7 @@ export default function PosPage(props: {
             <p className="muted" style={{ lineHeight: 1.7 }}>
               本次积分 +{success.pointsEarned}
               {success.tierMultiplier && success.tierMultiplier !== 1
-                ? `（等级倍率 ×${success.tierMultiplier}）`
+                ? `（${success.multiplierSource || '等级倍率'} ×${success.tierMultiplier}）`
                 : '（消费 1 元积 1 分）'}
               <br />
               实收 {fmtMoney(success.total)}

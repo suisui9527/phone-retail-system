@@ -1,4 +1,4 @@
-import { bigint, boolean, integer, jsonb, numeric, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
+import { bigint, boolean, date, integer, jsonb, numeric, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
 
 const id = () => uuid('id').defaultRandom().primaryKey();
 const createdAt = () => timestamp('created_at', { withTimezone: true }).defaultNow().notNull();
@@ -372,6 +372,18 @@ export const memberRechargeRules = pgTable('member_recharge_rules', {
   tenantId: tenantId().references(() => tenants.id),
   thresholdAmount: numeric('threshold_amount', { precision: 12, scale: 2 }).notNull(),
   giftAmount: numeric('gift_amount', { precision: 12, scale: 2 }).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+/* 倍率活动（第二十四批）：带起止日期的赚分倍率活动；结账赚分取 等级/会员日/活动 三者最高倍率。 */
+export const memberMultiplierEvents = pgTable('member_multiplier_events', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 64 }).notNull(),
+  multiplier: numeric('multiplier', { precision: 6, scale: 2 }).notNull(),
+  startDate: date('start_date').notNull(),
+  endDate: date('end_date').notNull(),
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });

@@ -147,6 +147,13 @@
       "when": 1796556379842,
       "tag": "0020_batch20_unit_types",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796557310125,
+      "tag": "0021_batch21_multiplier_events",
+      "breakpoints": true
     }
   ],
   "version": "7"

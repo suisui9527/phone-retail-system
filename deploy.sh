@@ -161,6 +161,7 @@ drizzle/0017_batch17_store_avg_costs.sql
 drizzle/0018_batch18_cost_adjustments.sql
 drizzle/0019_batch19_serial_biz_status.sql
 drizzle/0020_batch20_unit_types.sql
+drizzle/0021_batch21_multiplier_events.sql
 drizzle/meta/0002_snapshot.json
 drizzle/meta/0003_snapshot.json
 drizzle/meta/0004_snapshot.json
@@ -180,6 +181,7 @@ drizzle/meta/0017_snapshot.json
 drizzle/meta/0018_snapshot.json
 drizzle/meta/0019_snapshot.json
 drizzle/meta/0020_snapshot.json
+drizzle/meta/0021_snapshot.json
 drizzle/meta/_journal.json
 package-lock.json
 package.json

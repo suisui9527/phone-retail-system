@@ -589,6 +589,10 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
   const [rate, setRate] = useState('100');
   const [maxPct, setMaxPct] = useState('');
   const [maxYuan, setMaxYuan] = useState('');
+  const [memberDay, setMemberDay] = useState('');
+  const [memberDayMult, setMemberDayMult] = useState('');
+  const [multEvents, setMultEvents] = useState<Record<string, unknown>[]>([]);
+  const [newEvent, setNewEvent] = useState({ name: '', multiplier: '', startDate: '', endDate: '' });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [newTier, setNewTier] = useState({ name: '', threshold: '', multiplier: '1' });
@@ -602,9 +606,17 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
       const [t, r, s] = await Promise.all([api.memberTiers(), api.memberRechargeRules(), api.memberSettings()]);
       setTiers(t);
       setRules(r);
+      try {
+        const ev = await api.multiplierEvents();
+        setMultEvents(ev.events || []);
+      } catch { /* 倍率活动读取失败不阻塞配置页 */ }
+      setTiers(t);
+      setRules(r);
       setRate(String(s.points_per_yuan_off || 100));
       setMaxPct(s.points_max_pct != null ? String(s.points_max_pct) : '');
       setMaxYuan(s.points_max_yuan != null ? String(s.points_max_yuan) : '');
+      setMemberDay(s.member_day != null ? String(s.member_day) : '');
+      setMemberDayMult(s.member_day_multiplier != null ? String(s.member_day_multiplier) : '');
       const e: Record<string, { threshold: string; multiplier: string }> = {};
       for (const x of t) e[x.id] = { threshold: String(x.threshold), multiplier: String(x.pointsMultiplier) };
       setEdits(e);
@@ -655,11 +667,15 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
       const r = await api.saveMemberSettings(Number(rate), {
         pointsMaxPct: maxPct.trim() === '' ? '' : Number(maxPct),
         pointsMaxYuan: maxYuan.trim() === '' ? '' : Number(maxYuan),
+        memberDay: memberDay.trim() === '' ? '' : Number(memberDay),
+        memberDayMultiplier: memberDayMult.trim() === '' ? '' : Number(memberDayMult),
       });
       setRate(String(r.points_per_yuan_off));
       setMaxPct(r.points_max_pct != null ? String(r.points_max_pct) : '');
       setMaxYuan(r.points_max_yuan != null ? String(r.points_max_yuan) : '');
-      props.toast('积分抵扣设置已保存');
+      setMemberDay(r.member_day != null ? String(r.member_day) : '');
+      setMemberDayMult(r.member_day_multiplier != null ? String(r.member_day_multiplier) : '');
+      props.toast('积分设置已保存');
     } catch (e) {
       props.toast(errMsg(e));
     }
@@ -764,6 +780,58 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
         <span className="small">，单笔封顶</span>
         <input className="input" style={{ maxWidth: 110 }} type="number" min={0} placeholder="不限" value={maxYuan} onChange={(e) => setMaxYuan(e.target.value)} />
         <span className="small">元（留空 = 不启用上限，点上方「保存」一并生效）</span>
+      </div>
+
+      <h2 className="section-title">赚分倍率（等级 / 会员日 / 活动 三者取最高，只乘积分不乘成长值）</h2>
+      <div className="inline-row" style={{ gap: 8, marginBottom: 10 }}>
+        <span className="small">会员日：每月</span>
+        <input className="input" style={{ maxWidth: 80 }} type="number" min={1} max={31} placeholder="未设" value={memberDay} onChange={(e) => setMemberDay(e.target.value)} />
+        <span className="small">号，当日倍率 ×</span>
+        <input className="input" style={{ maxWidth: 90 }} type="number" min={0} step="0.1" placeholder="未设" value={memberDayMult} onChange={(e) => setMemberDayMult(e.target.value)} />
+        <span className="muted small">（与抵扣设置共用上方「保存」按钮）</span>
+      </div>
+      <div className="table-wrap" style={{ marginBottom: 10 }}>
+        <table className="tbl">
+          <thead><tr><th>活动名称</th><th className="num">倍率</th><th>起止日期</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>
+            {multEvents.map((ev) => (
+              <tr key={String(ev.id)}>
+                <td className="bold">{String(ev.name || '')}</td>
+                <td className="num">×{String(ev.multiplier ?? '')}</td>
+                <td>{String(ev.start_date || '')} ~ {String(ev.end_date || '')}</td>
+                <td>{ev.active ? '启用' : '停用'}</td>
+                <td>
+                  <button className="btn btn-sm" type="button" onClick={() => void api.updateMultiplierEvent(String(ev.id), { active: !ev.active }).then(() => load()).catch((e) => props.toast(errMsg(e)))}>
+                    {ev.active ? '停用' : '启用'}
+                  </button>
+                </td>
+              </tr>
+            ))}
+            {!multEvents.length && <tr><td colSpan={5}>暂无倍率活动</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <div className="inline-row" style={{ gap: 8, marginBottom: 20 }}>
+        <input className="input" style={{ maxWidth: 160 }} placeholder="活动名称（如 周年庆）" value={newEvent.name} onChange={(e) => setNewEvent({ ...newEvent, name: e.target.value })} />
+        <input className="input" style={{ maxWidth: 90 }} type="number" min={0} step="0.1" placeholder="倍率" value={newEvent.multiplier} onChange={(e) => setNewEvent({ ...newEvent, multiplier: e.target.value })} />
+        <input className="input" style={{ maxWidth: 150 }} type="date" value={newEvent.startDate} onChange={(e) => setNewEvent({ ...newEvent, startDate: e.target.value })} />
+        <input className="input" style={{ maxWidth: 150 }} type="date" value={newEvent.endDate} onChange={(e) => setNewEvent({ ...newEvent, endDate: e.target.value })} />
+        <button
+          className="btn btn-red btn-sm"
+          type="button"
+          onClick={async () => {
+            try {
+              await api.createMultiplierEvent({ name: newEvent.name.trim(), multiplier: Number(newEvent.multiplier), startDate: newEvent.startDate, endDate: newEvent.endDate });
+              setNewEvent({ name: '', multiplier: '', startDate: '', endDate: '' });
+              props.toast('倍率活动已新增');
+              await load();
+            } catch (e) {
+              props.toast(errMsg(e));
+            }
+          }}
+        >
+          新增活动
+        </button>
       </div>
 
       <h2 className="section-title">储值充赠阶梯（命中多档取赠送最高一档）</h2>
