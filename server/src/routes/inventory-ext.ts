@@ -115,6 +115,25 @@ inventoryExtRouter.get(
   }),
 );
 
+/* ---------------- 串码存在性预检（批量入库用，只读） ----------------
+ * 返回入参串码中已在本商户建档的（任意状态），供批量入库前端提前剔除；
+ * 真正落库仍走 POST /purchases 的整单校验，这里不写任何数据。 */
+inventoryExtRouter.post(
+  '/inventory/check-serials',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const raw: unknown[] = Array.isArray(req.body?.serials) ? req.body.serials : [];
+    const uniq = [...new Set(raw.map((x) => s(x)).filter(Boolean))].slice(0, 5000);
+    if (!uniq.length) return res.json({ existing: [] });
+    const rows = await db
+      .select({ serial: serials.serial, status: serials.status })
+      .from(serials)
+      .where(and(eq(serials.tenantId, tid), inArray(serials.serial, uniq)));
+    return res.json({ existing: rows });
+  }),
+);
+
 /* ---------------- 串码轨迹 ----------------
  * 数据来源：stock_movements.serial（核心路径采购/调拨/销售均逐台写入；
  * 作废流水的 serial 可能是同单多串码逗号拼接，这里用 LIKE 兜住拼接情形）。

@@ -17,6 +17,7 @@
 | 方法 | 路径 | 用途 | 关键入参 |
 |---|---|---|---|
 | GET | /api/inventory/list-serials | 某门店某商品在库串号（优出标记排最前，带优出标记与库龄） | storeId（必填）, productId（必填） |
+| POST | /api/inventory/check-serials | 串码存在性预检（批量入库用，只读）：返回入参中已在本商户建档的串码及状态 | serials: string[]（上限 5000） |
 | GET | /api/inventory/list-priority-rules | 序列号优出配置（含每条规则当前已标记的优出台数） | — |
 | POST | /api/inventory/save-priority-rule | 新增/编辑优出配置（字段留空 = 不限；保存后需手动执行才打标） | id?, title, category?, brand?, productId?, skuId?, imei?, storeId?, supplier?, costRatioPct?, ageOp=''gt\|lt, ageDays, active |
 | POST | /api/inventory/set-priority-rule-active | 启用/停用优出配置（停用清掉该规则打下的优出标记） | id, active |

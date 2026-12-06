@@ -611,6 +611,9 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
   const [showScheme, setShowScheme] = useState(false);
   const [showRule, setShowRule] = useState(false);
   const [showTarget, setShowTarget] = useState(false);
+  const [editScheme, setEditScheme] = useState<R | null>(null);
+  const [editRule, setEditRule] = useState<R | null>(null);
+  const [editTarget, setEditTarget] = useState<R | null>(null);
   const { toast, node: toastNode } = useToast();
   const load = async () => {
     setLoading(true);
@@ -654,6 +657,46 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
       toast(errMsg(e));
     }
   };
+  /* 启停走 save 接口：带上该行现有全部字段，只翻转 active（save 支持带 id 更新） */
+  const toggleScheme = async (r: R) => {
+    const next = r.active === false;
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-scheme', {
+        id: str(r, 'id'),
+        name: str(r, 'name'),
+        scope: str(r, 'scope') || 'all',
+        ...(str(r, 'store_id', 'storeId') ? { storeId: str(r, 'store_id', 'storeId') } : {}),
+        workerNo: str(r, 'worker_no', 'workerNo') || undefined,
+        note: str(r, 'note') || undefined,
+        active: next,
+      });
+      toast(next ? '方案已启用' : '方案已停用');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const toggleRule = async (r: R) => {
+    const next = r.active === false;
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-rule', {
+        id: str(r, 'id'),
+        ...(str(r, 'category_id', 'categoryId') ? { categoryId: str(r, 'category_id', 'categoryId') } : {}),
+        ...(str(r, 'scheme_id', 'schemeId') ? { schemeId: str(r, 'scheme_id', 'schemeId') } : {}),
+        operatorName: str(r, 'operator_name', 'operatorName') || undefined,
+        bizType: str(r, 'biz_type', 'bizType') || undefined,
+        planName: str(r, 'plan_name', 'planName') || undefined,
+        mode: str(r, 'mode') || 'percent',
+        ratePct: num(r, 'rate_pct', 'ratePct'),
+        fixedYuan: num(r, 'fixed_cents', 'fixedYuan'),
+        active: next,
+      });
+      toast(next ? '规则已启用' : '规则已停用');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
   return (
     <div>
       {error && <div className="error-box">{error}</div>}
@@ -671,6 +714,15 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           { label: '适用范围', render: (r) => str(r, 'scope') || '—' },
           { label: '备注', render: (r) => str(r, 'note') || '—' },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
+          {
+            label: '操作',
+            render: (r) => (
+              <span style={{ display: 'inline-flex', gap: 6 }}>
+                <button className="btn btn-sm" type="button" onClick={() => setEditScheme(r)}>编辑</button>
+                <button className="btn btn-sm" type="button" onClick={() => void toggleScheme(r)}>{r.active === false ? '启用' : '停用'}</button>
+              </span>
+            ),
+          },
         ]}
         rows={schemes}
       />
@@ -686,6 +738,15 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           { label: '比例', render: (r) => (str(r, 'mode') === 'fixed' ? '—' : `${num(r, 'rate_pct', 'ratePct')}%`) },
           { label: '固定金额', num: true, render: (r) => (str(r, 'mode') === 'fixed' ? yuanOf(r, 'fixed_cents', 'fixedYuan') : '—') },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
+          {
+            label: '操作',
+            render: (r) => (
+              <span style={{ display: 'inline-flex', gap: 6 }}>
+                <button className="btn btn-sm" type="button" onClick={() => setEditRule(r)}>编辑</button>
+                <button className="btn btn-sm" type="button" onClick={() => void toggleRule(r)}>{r.active === false ? '启用' : '停用'}</button>
+              </span>
+            ),
+          },
         ]}
         rows={rules}
       />
@@ -708,6 +769,12 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           { label: '已办金额', num: true, render: (r) => yuanOf(r, 'achieved_amount_cents', 'achievedAmountYuan') },
           { label: '奖励', num: true, render: (r) => yuanOf(r, 'reward_cents', 'rewardYuan') },
           { label: '达标', render: (r) => (r.reached ? <Tag text="已达标" tone="green" /> : <Tag text="未达标" tone="amber" />) },
+          {
+            label: '操作',
+            render: (r) => (
+              <button className="btn btn-sm" type="button" onClick={() => setEditTarget(r)}>编辑</button>
+            ),
+          },
         ]}
         rows={targets}
       />
@@ -764,16 +831,53 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           }}
         />
       )}
+      {editScheme && (
+        <SchemeForm
+          initial={editScheme}
+          onClose={() => setEditScheme(null)}
+          onSaved={async () => {
+            setEditScheme(null);
+            toast('方案已保存');
+            await load();
+          }}
+        />
+      )}
+      {editRule && (
+        <RuleForm
+          schemes={schemes}
+          initial={editRule}
+          onClose={() => setEditRule(null)}
+          onSaved={async () => {
+            setEditRule(null);
+            toast('规则已保存');
+            await load();
+          }}
+        />
+      )}
+      {editTarget && (
+        <TargetForm
+          month={month}
+          initial={editTarget}
+          onClose={() => setEditTarget(null)}
+          onSaved={async () => {
+            setEditTarget(null);
+            toast('达量任务已保存');
+            await load();
+          }}
+        />
+      )}
       {toastNode}
     </div>
   );
 }
 
-function SchemeForm(props: { onClose: () => void; onSaved: () => void }) {
-  const [name, setName] = useState('');
-  const [scope, setScope] = useState('all');
-  const [workerNo, setWorkerNo] = useState('');
-  const [note, setNote] = useState('');
+function SchemeForm(props: { initial?: R; onClose: () => void; onSaved: () => void }) {
+  const init = props.initial;
+  const initStoreId = init ? str(init, 'store_id', 'storeId') : '';
+  const [name, setName] = useState(init ? str(init, 'name') : '');
+  const [scope, setScope] = useState(init ? str(init, 'scope') || 'all' : 'all');
+  const [workerNo, setWorkerNo] = useState(init ? str(init, 'worker_no', 'workerNo') : '');
+  const [note, setNote] = useState(init ? str(init, 'note') : '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
@@ -786,8 +890,10 @@ function SchemeForm(props: { onClose: () => void; onSaved: () => void }) {
     setError('');
     try {
       await apiRaw.post('/api/carrier/save-carrier-scheme', {
+        ...(init ? { id: str(init, 'id') } : {}),
         name: name.trim(), scope, workerNo: workerNo.trim() || undefined,
-        note: note.trim() || undefined, active: true,
+        ...(initStoreId ? { storeId: initStoreId } : {}),
+        note: note.trim() || undefined, active: init ? init.active !== false : true,
       });
       props.onSaved();
     } catch (err) {
@@ -797,7 +903,7 @@ function SchemeForm(props: { onClose: () => void; onSaved: () => void }) {
     }
   };
   return (
-    <Modal title="新增佣金方案" onClose={props.onClose}>
+    <Modal title={init ? '编辑佣金方案' : '新增佣金方案'} onClose={props.onClose}>
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
         <div className="field">
@@ -831,14 +937,16 @@ function SchemeForm(props: { onClose: () => void; onSaved: () => void }) {
   );
 }
 
-function RuleForm(props: { schemes: R[]; onClose: () => void; onSaved: () => void }) {
-  const [schemeId, setSchemeId] = useState('');
-  const [operatorName, setOperatorName] = useState('');
-  const [bizType, setBizType] = useState('');
-  const [planName, setPlanName] = useState('');
-  const [mode, setMode] = useState('percent');
-  const [ratePct, setRatePct] = useState('10');
-  const [fixedYuan, setFixedYuan] = useState('');
+function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSaved: () => void }) {
+  const init = props.initial;
+  const initCategoryId = init ? str(init, 'category_id', 'categoryId') : '';
+  const [schemeId, setSchemeId] = useState(init ? str(init, 'scheme_id', 'schemeId') : '');
+  const [operatorName, setOperatorName] = useState(init ? str(init, 'operator_name', 'operatorName') : '');
+  const [bizType, setBizType] = useState(init ? str(init, 'biz_type', 'bizType') : '');
+  const [planName, setPlanName] = useState(init ? str(init, 'plan_name', 'planName') : '');
+  const [mode, setMode] = useState(init ? str(init, 'mode') || 'percent' : 'percent');
+  const [ratePct, setRatePct] = useState(init ? String(num(init, 'rate_pct', 'ratePct')) : '10');
+  const [fixedYuan, setFixedYuan] = useState(init ? String(num(init, 'fixed_cents', 'fixedYuan') || '') : '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
@@ -847,14 +955,16 @@ function RuleForm(props: { schemes: R[]; onClose: () => void; onSaved: () => voi
     setError('');
     try {
       await apiRaw.post('/api/carrier/save-carrier-rule', {
+        ...(init ? { id: str(init, 'id') } : {}),
+        ...(initCategoryId ? { categoryId: initCategoryId } : {}),
         ...(schemeId ? { schemeId } : {}),
         operatorName: operatorName.trim() || undefined,
         bizType: bizType.trim() || undefined,
         planName: planName.trim() || undefined,
         mode,
-        ratePct: mode === 'percent' ? Number(ratePct) || 0 : undefined,
-        fixedYuan: mode === 'fixed' ? Number(fixedYuan) || 0 : undefined,
-        active: true,
+        ratePct: Number(ratePct) || 0,
+        fixedYuan: Number(fixedYuan) || 0,
+        active: init ? init.active !== false : true,
       });
       props.onSaved();
     } catch (err) {
@@ -864,7 +974,7 @@ function RuleForm(props: { schemes: R[]; onClose: () => void; onSaved: () => voi
     }
   };
   return (
-    <Modal title="新增佣金规则" onClose={props.onClose}>
+    <Modal title={init ? '编辑佣金规则' : '新增佣金规则'} onClose={props.onClose}>
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
         <div className="field">
@@ -919,13 +1029,15 @@ function RuleForm(props: { schemes: R[]; onClose: () => void; onSaved: () => voi
   );
 }
 
-function TargetForm(props: { month: string; onClose: () => void; onSaved: () => void }) {
-  const [month, setMonth] = useState(props.month);
-  const [workerNo, setWorkerNo] = useState('');
-  const [targetCount, setTargetCount] = useState('');
-  const [targetAmount, setTargetAmount] = useState('');
-  const [reward, setReward] = useState('');
-  const [note, setNote] = useState('');
+function TargetForm(props: { month: string; initial?: R; onClose: () => void; onSaved: () => void }) {
+  const init = props.initial;
+  const initStoreId = init ? str(init, 'store_id', 'storeId') : '';
+  const [month, setMonth] = useState(init ? str(init, 'month') || props.month : props.month);
+  const [workerNo, setWorkerNo] = useState(init ? str(init, 'worker_no', 'workerNo') : '');
+  const [targetCount, setTargetCount] = useState(init ? String(num(init, 'target_count', 'targetCount') || '') : '');
+  const [targetAmount, setTargetAmount] = useState(init ? String(num(init, 'target_amount_cents', 'targetAmountYuan') || '') : '');
+  const [reward, setReward] = useState(init ? String(num(init, 'reward_cents', 'rewardYuan') || '') : '');
+  const [note, setNote] = useState(init ? str(init, 'note') : '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
@@ -938,7 +1050,9 @@ function TargetForm(props: { month: string; onClose: () => void; onSaved: () => 
     setError('');
     try {
       await apiRaw.post('/api/carrier/save-carrier-target', {
+        ...(init ? { id: str(init, 'id') } : {}),
         month, workerNo: workerNo.trim() || undefined,
+        ...(initStoreId ? { storeId: initStoreId } : {}),
         targetCount: Number(targetCount) || 0, targetAmountYuan: Number(targetAmount) || 0,
         rewardYuan: Number(reward) || 0, note: note.trim() || undefined,
       });
@@ -950,7 +1064,7 @@ function TargetForm(props: { month: string; onClose: () => void; onSaved: () => 
     }
   };
   return (
-    <Modal title="新增达量任务" onClose={props.onClose}>
+    <Modal title={init ? '编辑达量任务' : '新增达量任务'} onClose={props.onClose}>
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
         <div className="form-grid">

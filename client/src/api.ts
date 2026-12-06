@@ -369,6 +369,8 @@ export const api = {
     ),
   serialTrace: (serial: string) =>
     get<SerialTraceResult>(`/api/inventory/serial-trace?serial=${encodeURIComponent(serial)}`),
+  checkSerials: (serials: string[]) =>
+    post<{ existing: { serial: string; status: string }[] }>('/api/inventory/check-serials', { serials }),
 
   // ---- 导入 ----
   importCsv: (type: 'products' | 'members' | 'stock', body: { storeId?: string; csv: string }) =>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import api, {
   asArray,
   fmtMoney,
@@ -201,6 +201,23 @@ interface PurchaseRow {
 }
 
 function PurchaseTab(props: { storeId: string; storeName: string; toast: (m: string) => void }) {
+  const [mode, setMode] = useState<'normal' | 'batch'>('normal');
+  return (
+    <div>
+      <div className="tabs" style={{ marginBottom: 14 }}>
+        <button type="button" className={mode === 'normal' ? 'active' : ''} onClick={() => setMode('normal')}>普通入库</button>
+        <button type="button" className={mode === 'batch' ? 'active' : ''} onClick={() => setMode('batch')}>批量入库</button>
+      </div>
+      {mode === 'normal' ? (
+        <NormalPurchaseTab storeId={props.storeId} storeName={props.storeName} toast={props.toast} />
+      ) : (
+        <BatchPurchase storeId={props.storeId} storeName={props.storeName} toast={props.toast} />
+      )}
+    </div>
+  );
+}
+
+function NormalPurchaseTab(props: { storeId: string; storeName: string; toast: (m: string) => void }) {
   const [products, setProducts] = useState<Product[]>([]);
   const [supplier, setSupplier] = useState('');
   const [remark, setRemark] = useState('');
@@ -442,6 +459,592 @@ function PurchaseTab(props: { storeId: string; storeName: string; toast: (m: str
         </button>
       </div>
     </form>
+  );
+}
+
+/* ---------------- 采购批量入库（扫码枪 / Excel·CSV） ----------------
+ * 两个子模式只负责把串码整理成明细，最终统一调 api.createPurchase
+ * （POST /purchases）落库：serials 建档与逐台 stock_movements 和普通入库完全一致。
+ * 提交前用 api.checkSerials 预检已建档串码并剔除，避免整单被服务端整单拒绝。 */
+
+interface BatchGroup {
+  key: string;
+  productId: string;
+  costPrice: string;
+  serials: string[];
+  draft: string;
+}
+
+interface FileGroup {
+  key: string;
+  productId: string;
+  productName: string;
+  costPrice: number;
+  serials: string[];
+  serialManaged: boolean;
+  rows: number;
+}
+
+function splitSerialText(text: string): string[] {
+  return text
+    .split(/[\s,，;；]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: string) => void }) {
+  const [products, setProducts] = useState<Product[]>([]);
+  const [supplier, setSupplier] = useState('');
+  const [remark, setRemark] = useState('');
+  const [subMode, setSubMode] = useState<'scan' | 'file'>('scan');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  /* ---- 扫码模式 ---- */
+  const [groups, setGroups] = useState<BatchGroup[]>([
+    { key: 'g1', productId: '', costPrice: '', serials: [], draft: '' },
+  ]);
+  const [dupSkipped, setDupSkipped] = useState(0);
+  const [existSkipped, setExistSkipped] = useState(0);
+  const [existList, setExistList] = useState<{ serial: string; status: string }[]>([]);
+
+  /* ---- 文件模式 ---- */
+  const [fileGroups, setFileGroups] = useState<FileGroup[]>([]);
+  const [fileUnmatched, setFileUnmatched] = useState<{ serial: string; name: string }[]>([]);
+  const [fileDup, setFileDup] = useState<string[]>([]);
+  const [fileExisting, setFileExisting] = useState<{ serial: string; status: string }[]>([]);
+  const [fileParsed, setFileParsed] = useState(false);
+  const [fileName, setFileName] = useState('');
+  const [parsing, setParsing] = useState(false);
+
+  useEffect(() => {
+    api
+      .products('')
+      .then((list) => setProducts(asArray<Product>(list)))
+      .catch(() => setProducts([]));
+  }, []);
+
+  const productOf = (id: string) => products.find((p) => p.id === id);
+  const serialProducts = products.filter((p) => isSerialManaged(p));
+  const scanTotal = groups.reduce((s, g) => s + g.serials.length, 0);
+  const scanCost = groups.reduce(
+    (s, g) => s + g.serials.length * (Number(g.costPrice) || 0),
+    0,
+  );
+
+  const checkExisting = async (list: string[]) => {
+    try {
+      const res = await api.checkSerials(list);
+      const bad = res.existing || [];
+      if (!bad.length) return;
+      const badSet = new Set(bad.map((b) => b.serial));
+      setGroups((prev) =>
+        prev.map((g) => ({ ...g, serials: g.serials.filter((x) => !badSet.has(x)) })),
+      );
+      setExistSkipped((n) => n + bad.length);
+      setExistList((prev) => [...prev, ...bad]);
+    } catch {
+      /* 预检失败不阻塞：提交时服务端仍会整单校验 */
+    }
+  };
+
+  const addSerialsToGroup = (groupKey: string, rawList: string[]) => {
+    const cleaned = rawList.map((x) => x.trim()).filter(Boolean);
+    if (!cleaned.length) return;
+    const seen = new Set<string>();
+    for (const g of groups) for (const x of g.serials) seen.add(x);
+    const fresh: string[] = [];
+    let dup = 0;
+    for (const x of cleaned) {
+      if (seen.has(x)) dup += 1;
+      else {
+        seen.add(x);
+        fresh.push(x);
+      }
+    }
+    if (dup) setDupSkipped((n) => n + dup);
+    if (!fresh.length) return;
+    setGroups((prev) =>
+      prev.map((g) => (g.key === groupKey ? { ...g, serials: [...g.serials, ...fresh] } : g)),
+    );
+    void checkExisting(fresh);
+  };
+
+  const setGroup = (key: string, patch: Partial<BatchGroup>) =>
+    setGroups((prev) => prev.map((g) => (g.key === key ? { ...g, ...patch } : g)));
+
+  const removeSerial = (groupKey: string, serial: string) =>
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.key === groupKey ? { ...g, serials: g.serials.filter((x) => x !== serial) } : g,
+      ),
+    );
+
+  const submitItems = async (
+    items: { productId: string; qty: number; costPrice: number; serials: string[] }[],
+  ) => {
+    if (!props.storeId) {
+      setError('请先在「管理」中新增一家门店');
+      return;
+    }
+    if (!items.length) {
+      setError('没有可入库的明细');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.createPurchase({
+        storeId: props.storeId,
+        supplier: supplier.trim(),
+        remark: remark.trim(),
+        items,
+      });
+      props.toast('批量入库成功');
+      setGroups([{ key: `g${Date.now()}`, productId: '', costPrice: '', serials: [], draft: '' }]);
+      setDupSkipped(0);
+      setExistSkipped(0);
+      setExistList([]);
+      setFileGroups([]);
+      setFileParsed(false);
+      setFileName('');
+      setSupplier('');
+      setRemark('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '入库失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitScan = async (e: FormEvent) => {
+    e.preventDefault();
+    const items: { productId: string; qty: number; costPrice: number; serials: string[] }[] = [];
+    for (let i = 0; i < groups.length; i += 1) {
+      const g = groups[i];
+      if (!g.productId && g.serials.length === 0) continue;
+      if (!g.productId) {
+        setError(`第 ${i + 1} 组已扫了 ${g.serials.length} 台，还没选商品`);
+        return;
+      }
+      if (g.serials.length === 0) {
+        setError(`第 ${i + 1} 组已选商品但还没扫码`);
+        return;
+      }
+      const costPrice = Number(g.costPrice);
+      if (!Number.isFinite(costPrice) || costPrice < 0) {
+        setError(`第 ${i + 1} 组的进价不正确`);
+        return;
+      }
+      items.push({ productId: g.productId, qty: g.serials.length, costPrice, serials: g.serials });
+    }
+    await submitItems(items);
+  };
+
+  /* ---- 文件模式 ---- */
+  const matchProduct = (name: string): Product | undefined => {
+    if (!name) return undefined;
+    const flat = (v: string) => v.replace(/\s+/g, '');
+    return (
+      products.find((p) => p.name === name) ||
+      products.find((p) => `${p.name} ${p.spec || ''}`.trim() === name) ||
+      products.find((p) => flat(p.name) === flat(name))
+    );
+  };
+
+  const processRows = async (rows: string[][]) => {
+    const SERIAL_KEYS = ['串码', 'imei', '序列号', '串号'];
+    const NAME_KEYS = ['商品名称', '商品', '型号', '名称'];
+    const COST_KEYS = ['成本价', '进价', '成本'];
+    let serialIdx = 0;
+    let nameIdx = 1;
+    let costIdx = 2;
+    let start = 0;
+    if (rows.length) {
+      const header = rows[0].map((c) => c.toLowerCase());
+      const find = (keys: string[]) =>
+        header.findIndex((h) => keys.some((k) => h.includes(k)));
+      const si = find(SERIAL_KEYS);
+      const ni = find(NAME_KEYS);
+      const ci = find(COST_KEYS);
+      if (si >= 0 || ni >= 0) {
+        serialIdx = si >= 0 ? si : 0;
+        nameIdx = ni >= 0 ? ni : 1;
+        costIdx = ci;
+        start = 1;
+      }
+    }
+    const unmatched: { serial: string; name: string }[] = [];
+    const dupInFile: string[] = [];
+    const seen = new Set<string>();
+    const groupMap = new Map<string, FileGroup>();
+    let seq = 0;
+    for (let i = start; i < rows.length; i += 1) {
+      const r = rows[i];
+      const serial = (r[serialIdx] || '').trim();
+      const name = (r[nameIdx] || '').trim();
+      const costRaw = costIdx >= 0 ? String(r[costIdx] || '').replace(/[¥元,\s]/g, '') : '';
+      const costNum = Number(costRaw);
+      const cp = Number.isFinite(costNum) && costNum > 0 ? Math.round(costNum * 100) / 100 : 0;
+      if (!serial) continue;
+      if (seen.has(serial)) {
+        dupInFile.push(serial);
+        continue;
+      }
+      seen.add(serial);
+      const p = matchProduct(name);
+      if (!p) {
+        unmatched.push({ serial, name });
+        continue;
+      }
+      const gk = `${p.id}|${cp}`;
+      let g = groupMap.get(gk);
+      if (!g) {
+        seq += 1;
+        g = {
+          key: `f${seq}`,
+          productId: p.id,
+          productName: p.name,
+          costPrice: cp,
+          serials: [],
+          serialManaged: isSerialManaged(p),
+          rows: 0,
+        };
+        groupMap.set(gk, g);
+      }
+      g.rows += 1;
+      if (g.serialManaged) g.serials.push(serial);
+    }
+    const allSerials = [...groupMap.values()].flatMap((g) => g.serials);
+    let existing: { serial: string; status: string }[] = [];
+    if (allSerials.length) {
+      try {
+        existing = (await api.checkSerials(allSerials)).existing || [];
+      } catch {
+        existing = [];
+      }
+    }
+    if (existing.length) {
+      const badSet = new Set(existing.map((x) => x.serial));
+      for (const g of groupMap.values()) {
+        const before = g.serials.length;
+        g.serials = g.serials.filter((x) => !badSet.has(x));
+        g.rows -= before - g.serials.length;
+      }
+    }
+    setFileGroups([...groupMap.values()].filter((g) => g.rows > 0));
+    setFileUnmatched(unmatched);
+    setFileDup(dupInFile);
+    setFileExisting(existing);
+    setFileParsed(true);
+  };
+
+  const onFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setParsing(true);
+    setError('');
+    setFileName(file.name);
+    try {
+      let rows: string[][] = [];
+      if (/\.csv$/i.test(file.name)) {
+        const text = await file.text();
+        rows = text
+          .replace(/^﻿/, '')
+          .split(/\r?\n/)
+          .map((line) => line.split(/[,，;\t]/).map((c) => c.trim()))
+          .filter((r) => r.some((c) => c !== ''));
+      } else if (/\.xlsx?$/i.test(file.name)) {
+        const XLSX = await import('xlsx');
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const raw = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true }) as unknown[][];
+        rows = raw
+          .map((r) => (Array.isArray(r) ? r.map((c) => (c == null ? '' : String(c).trim())) : []))
+          .filter((r) => r.some((c) => c !== ''));
+      } else {
+        setError('只支持 .csv / .xlsx / .xls 文件');
+        return;
+      }
+      if (!rows.length) {
+        setError('文件里没有读到数据行');
+        return;
+      }
+      await processRows(rows);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '文件解析失败');
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const downloadTemplate = () => {
+    const csv = '串码,商品名称,成本价\n868123456789012,示例商品名称,1999\n';
+    const blob = new Blob([`﻿${csv}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '批量入库模板.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const submitFile = async () => {
+    const items = fileGroups.map((g) =>
+      g.serialManaged
+        ? { productId: g.productId, qty: g.serials.length, costPrice: g.costPrice, serials: g.serials }
+        : { productId: g.productId, qty: g.rows, costPrice: g.costPrice, serials: [] as string[] },
+    );
+    await submitItems(items);
+  };
+
+  const fileTotal = fileGroups.reduce((s, g) => s + g.rows, 0);
+  const fileCost = fileGroups.reduce((s, g) => s + g.rows * g.costPrice, 0);
+
+  return (
+    <div>
+      <div className="hint">
+        批量入库只做串码整理，最终仍走采购入库同一套落库（建档 + 逐台流水）。
+        扫码枪模式只针对串号商品；文件模式三列：串码、商品名称、成本价（可选）。
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="form-grid">
+        <div className="field">
+          <label htmlFor="bp-supplier">供应商</label>
+          <input
+            id="bp-supplier"
+            className="input"
+            value={supplier}
+            onChange={(e) => setSupplier(e.target.value)}
+            placeholder="供应商名称（可空）"
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="bp-remark">备注</label>
+          <input
+            id="bp-remark"
+            className="input"
+            value={remark}
+            onChange={(e) => setRemark(e.target.value)}
+            placeholder="备注（可选）"
+          />
+        </div>
+      </div>
+      <div className="tabs" style={{ marginBottom: 14 }}>
+        <button type="button" className={subMode === 'scan' ? 'active' : ''} onClick={() => setSubMode('scan')}>扫码枪</button>
+        <button type="button" className={subMode === 'file' ? 'active' : ''} onClick={() => setSubMode('file')}>Excel / CSV 上传</button>
+      </div>
+
+      {subMode === 'scan' && (
+        <form onSubmit={submitScan}>
+          {(dupSkipped > 0 || existSkipped > 0) && (
+            <div className="error-box" style={{ marginBottom: 12 }}>
+              {dupSkipped > 0 && <div>本次已跳过重复扫码 {dupSkipped} 个（已在本次列表中）。</div>}
+              {existSkipped > 0 && (
+                <div>
+                  已跳过系统中已存在的串码 {existSkipped} 个：
+                  {existList.map((x) => x.serial).join('、')}
+                </div>
+              )}
+            </div>
+          )}
+          {groups.map((g, idx) => {
+            const p = productOf(g.productId);
+            return (
+              <div className="card" key={g.key} style={{ marginBottom: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}>
+                  <span className="bold">商品组 {idx + 1} · 已扫 {g.serials.length} 台</span>
+                  {groups.length > 1 && (
+                    <button
+                      className="btn btn-sm btn-ghost red"
+                      type="button"
+                      onClick={() => setGroups((prev) => prev.filter((x) => x.key !== g.key))}
+                    >
+                      删除本组
+                    </button>
+                  )}
+                </div>
+                <div className="form-grid">
+                  <div className="field">
+                    <label>商品（仅串号商品）</label>
+                    <select
+                      className="select"
+                      value={g.productId}
+                      onChange={(e) => {
+                        const np = productOf(e.target.value);
+                        setGroup(g.key, {
+                          productId: e.target.value,
+                          costPrice:
+                            np && typeof np.costPrice === 'number' && !g.costPrice
+                              ? String(np.costPrice)
+                              : g.costPrice,
+                        });
+                      }}
+                    >
+                      <option value="">请选择商品</option>
+                      {serialProducts.map((x) => (
+                        <option key={x.id} value={x.id}>
+                          {x.name}
+                          {x.spec ? ` · ${x.spec}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>统一进价（元 / 台）</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={g.costPrice}
+                      onChange={(e) => setGroup(g.key, { costPrice: e.target.value })}
+                      placeholder="0.00"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>扫码框（回车确认，可整列粘贴）</label>
+                    <input
+                      className="input"
+                      value={g.draft}
+                      autoFocus={idx === 0}
+                      onChange={(e) => setGroup(g.key, { draft: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addSerialsToGroup(g.key, splitSerialText(g.draft));
+                          setGroup(g.key, { draft: '' });
+                        }
+                      }}
+                      onPaste={(e) => {
+                        const text = e.clipboardData.getData('text');
+                        if (/[\n\r,，;；\t]/.test(text)) {
+                          e.preventDefault();
+                          addSerialsToGroup(g.key, splitSerialText(text));
+                          setGroup(g.key, { draft: '' });
+                        }
+                      }}
+                      placeholder={p ? `对着「${p.name}」连续扫码` : '先选商品，再连续扫码'}
+                    />
+                  </div>
+                </div>
+                {g.serials.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {g.serials.map((x) => (
+                      <span
+                        key={x}
+                        style={{
+                          display: 'inline-flex', alignItems: 'center', gap: 4,
+                          border: '1px solid var(--border, #ddd)', borderRadius: 999,
+                          padding: '2px 6px 2px 10px', fontSize: 13,
+                        }}
+                      >
+                        {x}
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost red"
+                          style={{ padding: '0 4px' }}
+                          onClick={() => removeSerial(g.key, x)}
+                          aria-label={`删除串码 ${x}`}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button
+              className="btn"
+              type="button"
+              onClick={() =>
+                setGroups((prev) => [
+                  ...prev,
+                  { key: `g${Date.now()}`, productId: '', costPrice: '', serials: [], draft: '' },
+                ])
+              }
+            >
+              + 换商品继续扫
+            </button>
+            <span className="bold">合计 {scanTotal} 台 · 总成本：{fmtMoney(scanCost)}</span>
+            <div className="spacer" style={{ flex: 1 }} />
+            <button className="btn btn-red" type="submit" disabled={busy || !props.storeId || scanTotal === 0}>
+              {busy ? '入库中…' : `确认入库到「${props.storeName || '未选门店'}」`}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {subMode === 'file' && (
+        <div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+            <label className="btn" style={{ cursor: 'pointer' }}>
+              {parsing ? '解析中…' : '选择 Excel / CSV 文件'}
+              <input type="file" accept=".csv,.xlsx,.xls" style={{ display: 'none' }} onChange={onFile} />
+            </label>
+            <button className="btn" type="button" onClick={downloadTemplate}>下载模板（CSV）</button>
+            {fileName && <span className="muted small">{fileName}</span>}
+          </div>
+          {fileParsed && (
+            <div>
+              <p className="bold" style={{ marginTop: 0 }}>
+                预览：共 {fileTotal} 台 · 总成本 {fmtMoney(fileCost)}（问题行已自动剔除，确认后一张入库单）
+              </p>
+              {fileGroups.length === 0 && <Empty text="没有可入库的行，请检查文件内容。" />}
+              {fileGroups.map((g) => (
+                <div className="card" key={g.key} style={{ marginBottom: 10, padding: '10px 14px' }}>
+                  <span className="bold">{g.productName}</span>
+                  <span className="muted small">
+                    {' '}· {g.rows} 台 · 进价 {fmtMoney(g.costPrice)} · 小计 {fmtMoney(g.rows * g.costPrice)}
+                    {g.serialManaged ? '' : ' · 非串号商品：按行数计数量，串码不建档'}
+                  </span>
+                </div>
+              ))}
+              {fileUnmatched.length > 0 && (
+                <div className="error-box" style={{ marginTop: 10 }}>
+                  <div className="bold">未匹配到商品（{fileUnmatched.length} 行，已剔除）</div>
+                  {fileUnmatched.slice(0, 50).map((x, i) => (
+                    <div key={i} className="small">{x.serial}（商品名：{x.name || '空'}）</div>
+                  ))}
+                  {fileUnmatched.length > 50 && <div className="small">…其余 {fileUnmatched.length - 50} 行略</div>}
+                </div>
+              )}
+              {fileDup.length > 0 && (
+                <div className="error-box" style={{ marginTop: 10 }}>
+                  <div className="bold">文件内重复串码（{fileDup.length} 个，已剔除）</div>
+                  <div className="small">{fileDup.slice(0, 50).join('、')}{fileDup.length > 50 ? '…' : ''}</div>
+                </div>
+              )}
+              {fileExisting.length > 0 && (
+                <div className="error-box" style={{ marginTop: 10 }}>
+                  <div className="bold">系统中已存在的串码（{fileExisting.length} 个，已剔除）</div>
+                  <div className="small">
+                    {fileExisting.slice(0, 50).map((x) => `${x.serial}（${x.status === 'sold' ? '已售出' : '已在库'}）`).join('、')}
+                    {fileExisting.length > 50 ? '…' : ''}
+                  </div>
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 14 }}>
+                <div className="spacer" style={{ flex: 1 }} />
+                <button
+                  className="btn btn-red"
+                  type="button"
+                  disabled={busy || !props.storeId || fileGroups.length === 0}
+                  onClick={() => void submitFile()}
+                >
+                  {busy ? '入库中…' : `确认入库到「${props.storeName || '未选门店'}」`}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
