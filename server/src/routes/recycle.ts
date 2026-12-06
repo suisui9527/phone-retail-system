@@ -36,6 +36,8 @@ import {
 } from '../db/schema';
 import {
   and,
+  assertSerialFormat,
+  assertSerialsNotArchived,
   db,
   desc,
   eq,
@@ -45,6 +47,7 @@ import {
   gte,
   lte,
   msToDate,
+  normalizeSerial,
   num,
   postFlow,
   round2,
@@ -409,6 +412,10 @@ recycleRouter.post('/convert-recycle-to-product', wrap(async (req, res) => {
   const b = req.body || {};
   const unit = await requireRecycleUnit(tid, s(b.stockId));
   if (unit.status !== 'in_stock') return err(res, 400, '只有在库的回收机可以转销售机');
+  // 转销售机要新建 serials 档案：串码统一校验（格式 + 与已有档案验重）
+  const imei = normalizeSerial(unit.imei);
+  assertSerialFormat([imei]);
+  await assertSerialsNotArchived(tid, [imei]);
   const price = yuan(b.priceYuan);
   if (price < 0) return err(res, 400, '定价不正确');
   const name = s(b.name) || `${unit.brand} ${unit.model}（二手）`.trim();
@@ -422,12 +429,12 @@ recycleRouter.post('/convert-recycle-to-product', wrap(async (req, res) => {
     if (!product) fail('转销售机失败，请重试', 500);
     await adjustStock(tx, tid, unit.storeId, product.id, 1);
     await tx.insert(serials).values({
-      tenantId: tid, storeId: unit.storeId, productId: product.id, serial: unit.imei, status: 'in_stock',
+      tenantId: tid, storeId: unit.storeId, productId: product.id, serial: imei, status: 'in_stock',
     });
     await tx.insert(stockMovements).values({
       tenantId: tid, storeId: unit.storeId, productId: product.id,
-      type: 'import', qtyChange: 1, serial: unit.imei, refId: unit.id,
-      remark: `回收机转销售机 · 串号 ${unit.imei}`,
+      type: 'import', qtyChange: 1, serial: imei, refId: unit.id,
+      remark: `回收机转销售机 · 串号 ${imei}`,
     });
     await tx.update(recycleStock).set({ status: 'converted', productId: product.id }).where(eq(recycleStock.id, unit.id));
     return product.id;

@@ -17,6 +17,12 @@ function isSerialManaged(p: Product): boolean {
   return p.serialManaged === true || p.hasSerial === true;
 }
 
+/** 手机串码规范（与服务端统一校验一致）：去空白后恰好 15 位纯数字。 */
+const SERIAL_RE = /^\d{15}$/;
+function serialFormatOk(v: string): boolean {
+  return SERIAL_RE.test(v.replace(/\s+/g, ''));
+}
+
 export default function InventoryPage(props: {
   stores: Store[];
   storeId: string;
@@ -260,6 +266,15 @@ function NormalPurchaseTab(props: { storeId: string; storeName: string; toast: (
     0,
   );
 
+  // 输入即时校验：格式不对、或与别的行重复的串码输入框标红
+  const serialCounts = new Map<string, number>();
+  for (const r of rows) {
+    for (const s of r.serials) {
+      const k = s.replace(/\s+/g, '');
+      if (k) serialCounts.set(k, (serialCounts.get(k) || 0) + 1);
+    }
+  }
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!props.storeId) {
@@ -267,6 +282,7 @@ function NormalPurchaseTab(props: { storeId: string; storeName: string; toast: (
       return;
     }
     const items: { productId: string; qty: number; costPrice: number; serials: string[] }[] = [];
+    const allSerials: string[] = [];
     for (const r of rows) {
       const p = productOf(r.productId);
       if (!p) {
@@ -290,8 +306,19 @@ function NormalPurchaseTab(props: { storeId: string; storeName: string; toast: (
           setError(`「${p.name}」是串号商品，需逐行贴 ${qty} 个 IMEI（已填 ${serials.length} 个）`);
           return;
         }
+        const badSerial = serials.find((x) => !serialFormatOk(x));
+        if (badSerial) {
+          setError(`串码 ${badSerial} 不合格：手机串码必须是 15 位纯数字`);
+          return;
+        }
+        allSerials.push(...serials);
       }
       items.push({ productId: p.id, qty, costPrice, serials });
+    }
+    const dupSerial = allSerials.find((x, i) => allSerials.indexOf(x) !== i);
+    if (dupSerial) {
+      setError(`串码 ${dupSerial} 在本次提交中重复`);
+      return;
     }
     if (items.length === 0) {
       setError('请至少添加一行商品');
@@ -432,15 +459,22 @@ function NormalPurchaseTab(props: { storeId: string; storeName: string; toast: (
               <div className="field">
                 <label>逐行贴 IMEI（{qtyNum} 台）</label>
                 <div className="serial-inputs">
-                  {Array.from({ length: Math.max(qtyNum, 1) }, (_, i) => (
-                    <input
-                      key={i}
-                      className="input"
-                      value={r.serials[i] || ''}
-                      onChange={(e) => setSerial(r.key, i, e.target.value)}
-                      placeholder={`第 ${i + 1} 台 IMEI`}
-                    />
-                  ))}
+                  {Array.from({ length: Math.max(qtyNum, 1) }, (_, i) => {
+                    const sv = r.serials[i] || '';
+                    const sBad =
+                      sv.trim() !== '' &&
+                      (!serialFormatOk(sv) || (serialCounts.get(sv.replace(/\s+/g, '')) || 0) > 1);
+                    return (
+                      <input
+                        key={i}
+                        className="input"
+                        value={sv}
+                        style={sBad ? { borderColor: '#e5484d', background: '#fff5f5' } : undefined}
+                        onChange={(e) => setSerial(r.key, i, e.target.value)}
+                        placeholder={`第 ${i + 1} 台 IMEI（15 位数字）`}
+                      />
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -507,11 +541,14 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
   const [dupSkipped, setDupSkipped] = useState(0);
   const [existSkipped, setExistSkipped] = useState(0);
   const [existList, setExistList] = useState<{ serial: string; status: string }[]>([]);
+  const [invalidSkipped, setInvalidSkipped] = useState(0);
+  const [invalidList, setInvalidList] = useState<string[]>([]);
 
   /* ---- 文件模式 ---- */
   const [fileGroups, setFileGroups] = useState<FileGroup[]>([]);
   const [fileUnmatched, setFileUnmatched] = useState<{ serial: string; name: string }[]>([]);
   const [fileDup, setFileDup] = useState<string[]>([]);
+  const [fileInvalid, setFileInvalid] = useState<string[]>([]);
   const [fileExisting, setFileExisting] = useState<{ serial: string; status: string }[]>([]);
   const [fileParsed, setFileParsed] = useState(false);
   const [fileName, setFileName] = useState('');
@@ -564,10 +601,19 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
     }
     if (dup) setDupSkipped((n) => n + dup);
     if (!fresh.length) return;
+    // 格式即时校验：不是 15 位纯数字的当场剔除并红字计数，不进列表
+    const valid: string[] = [];
+    const invalid: string[] = [];
+    for (const x of fresh) (SERIAL_RE.test(x) ? valid : invalid).push(x);
+    if (invalid.length) {
+      setInvalidSkipped((n) => n + invalid.length);
+      setInvalidList((prev) => [...prev, ...invalid]);
+    }
+    if (!valid.length) return;
     setGroups((prev) =>
-      prev.map((g) => (g.key === groupKey ? { ...g, serials: [...g.serials, ...fresh] } : g)),
+      prev.map((g) => (g.key === groupKey ? { ...g, serials: [...g.serials, ...valid] } : g)),
     );
-    void checkExisting(fresh);
+    void checkExisting(valid);
   };
 
   const setGroup = (key: string, patch: Partial<BatchGroup>) =>
@@ -605,6 +651,8 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
       setDupSkipped(0);
       setExistSkipped(0);
       setExistList([]);
+      setInvalidSkipped(0);
+      setInvalidList([]);
       setFileGroups([]);
       setFileParsed(false);
       setFileName('');
@@ -676,17 +724,22 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
     }
     const unmatched: { serial: string; name: string }[] = [];
     const dupInFile: string[] = [];
+    const invalidInFile: string[] = [];
     const seen = new Set<string>();
     const groupMap = new Map<string, FileGroup>();
     let seq = 0;
     for (let i = start; i < rows.length; i += 1) {
       const r = rows[i];
-      const serial = (r[serialIdx] || '').trim();
+      const serial = (r[serialIdx] || '').replace(/\s+/g, '');
       const name = (r[nameIdx] || '').trim();
       const costRaw = costIdx >= 0 ? String(r[costIdx] || '').replace(/[¥元,\s]/g, '') : '';
       const costNum = Number(costRaw);
       const cp = Number.isFinite(costNum) && costNum > 0 ? Math.round(costNum * 100) / 100 : 0;
       if (!serial) continue;
+      if (!SERIAL_RE.test(serial)) {
+        invalidInFile.push(serial);
+        continue;
+      }
       if (seen.has(serial)) {
         dupInFile.push(serial);
         continue;
@@ -735,6 +788,7 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
     setFileGroups([...groupMap.values()].filter((g) => g.rows > 0));
     setFileUnmatched(unmatched);
     setFileDup(dupInFile);
+    setFileInvalid(invalidInFile);
     setFileExisting(existing);
     setFileParsed(true);
   };
@@ -839,8 +893,14 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
 
       {subMode === 'scan' && (
         <form onSubmit={submitScan}>
-          {(dupSkipped > 0 || existSkipped > 0) && (
+          {(dupSkipped > 0 || existSkipped > 0 || invalidSkipped > 0) && (
             <div className="error-box" style={{ marginBottom: 12 }}>
+              {invalidSkipped > 0 && (
+                <div>
+                  已跳过格式不合格的串码 {invalidSkipped} 个（须为 15 位纯数字）：
+                  {invalidList.join('、')}
+                </div>
+              )}
               {dupSkipped > 0 && <div>本次已跳过重复扫码 {dupSkipped} 个（已在本次列表中）。</div>}
               {existSkipped > 0 && (
                 <div>
@@ -1005,6 +1065,12 @@ function BatchPurchase(props: { storeId: string; storeName: string; toast: (m: s
                   </span>
                 </div>
               ))}
+              {fileInvalid.length > 0 && (
+                <div className="error-box" style={{ marginTop: 10 }}>
+                  <div className="bold">串码格式不合格（{fileInvalid.length} 个，已剔除；须为 15 位纯数字）</div>
+                  <div className="small">{fileInvalid.slice(0, 50).join('、')}{fileInvalid.length > 50 ? '…' : ''}</div>
+                </div>
+              )}
               {fileUnmatched.length > 0 && (
                 <div className="error-box" style={{ marginTop: 10 }}>
                   <div className="bold">未匹配到商品（{fileUnmatched.length} 行，已剔除）</div>

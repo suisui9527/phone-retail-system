@@ -30,7 +30,16 @@ import {
   stockMovements,
   stores,
 } from '../db/schema';
-import { fail, postFlow, tenant, wrap } from './common';
+import {
+  assertSerialFormat,
+  assertSerialNoDupInBatch,
+  assertSerialsNotArchived,
+  fail,
+  normalizeSerial,
+  postFlow,
+  tenant,
+  wrap,
+} from './common';
 
 export const purchaseRouter = express.Router();
 purchaseRouter.use(requireAuth);
@@ -871,6 +880,7 @@ purchaseRouter.post(
     const b = req.body || {};
     if (!Array.isArray(b.items) || !b.items.length) fail('请选择待备货记录');
     const purchaseIds: string[] = [];
+    const submittedSerials: string[] = []; // 本次提交已处理的串码（跨明细验重）
     let total = 0;
     for (const item of b.items) {
       const cur = await db
@@ -883,9 +893,15 @@ purchaseRouter.post(
       const remaining = prep.demandQty - prep.processedQty;
       if (remaining <= 0) continue;
       const prod = await needProduct(tid, prep.productId);
-      const imeis: string[] = Array.isArray(item.imeis) ? item.imeis.map((x: any) => s(x)).filter(Boolean) : [];
+      const imeis: string[] = Array.isArray(item.imeis) ? item.imeis.map((x: any) => normalizeSerial(x)).filter(Boolean) : [];
       if (prod.serialManaged && imeis.length !== remaining) {
         fail(`串号商品 ${prod.name} 须逐台填串号（需 ${remaining} 个，实填 ${imeis.length} 个）`);
+      }
+      if (prod.serialManaged) {
+        // 串码统一校验：格式 → 本次提交内验重 → 与已有档案验重
+        assertSerialFormat(imeis);
+        assertSerialNoDupInBatch([...submittedSerials, ...imeis]);
+        await assertSerialsNotArchived(tid, imeis);
       }
       const cost = yuan(prod.costPrice);
       const pid = await db.transaction(async (tx) => {
@@ -917,6 +933,7 @@ purchaseRouter.post(
         return pur.id;
       });
       purchaseIds.push(pid);
+      submittedSerials.push(...imeis);
       total = round2(total + cost * remaining);
     }
     return res.json({ ok: true, purchase_ids: purchaseIds, total_cents: total });

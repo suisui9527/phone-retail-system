@@ -31,6 +31,8 @@ import {
 } from '../db/schema';
 import {
   and,
+  assertSerialFormat,
+  assertSerialsNotArchived,
   db,
   desc,
   eq,
@@ -40,6 +42,7 @@ import {
   gte,
   lte,
   msToDate,
+  normalizeSerial,
   num,
   postFlow,
   round2,
@@ -201,6 +204,12 @@ async function reverseAsReturnExchange(tx: any, order: any): Promise<void> {
           await tx.update(serials).set({ status: 'in_stock', orderId: null, storeId: order.storeId }).where(eq(serials.id, sr[0].id));
         }
       } else {
+        // 档案缺失才补建（串码是已售机器的存量数据，不做格式追溯校验）；
+        // 但若同串码已挂在其他商品名下，给出中文提示，不让唯一约束抛英文错误。
+        const anyRow = await tx.select().from(serials).where(and(
+          eq(serials.tenantId, tid), eq(serials.serial, order.imei),
+        )).limit(1);
+        if (anyRow.length) fail(`串码 ${order.imei} 已有档案（属于其他商品），无法自动回库，请核对后处理`, 400);
         await tx.insert(serials).values({
           tenantId: tid, storeId: order.storeId, productId: order.productId, serial: order.imei, status: 'in_stock',
         });
@@ -532,23 +541,29 @@ aftersalesRouter.post('/convert-after-sales-to-stock', wrap(async (req, res) => 
   const price = yuan(b.priceYuan);
   const cost = yuan(b.costYuan);
   if (target === 'sales') {
+    // 转销售库存要新建 serials 档案：有串码时先做统一校验（格式 + 与已有档案验重）
+    const imei = normalizeSerial(order.imei);
+    if (imei) {
+      assertSerialFormat([imei]);
+      await assertSerialsNotArchived(tid, [imei]);
+    }
     const name = s(b.name) || `${order.productName}（二手）`.trim();
     const convertedId = await db.transaction(async (tx) => {
       const [product] = await tx.insert(products).values({
         tenantId: tid, name, barcode: null, brand: '', category: '二手机',
         spec: '售后回流', costPrice: String(cost), retailPrice: String(price),
-        serialManaged: !!order.imei, active: true,
+        serialManaged: !!imei, active: true,
       }).returning();
       if (!product) fail('转销售库存失败，请重试', 500);
       await adjustStock(tx, tid, order.storeId, product.id, 1);
       await tx.insert(stockMovements).values({
         tenantId: tid, storeId: order.storeId, productId: product.id,
-        type: 'import', qtyChange: 1, serial: order.imei || null, refId: order.id,
-        remark: `售后转销售库存 · ${order.orderNo}${order.imei ? ` · 串号 ${order.imei}` : ''}`,
+        type: 'import', qtyChange: 1, serial: imei || null, refId: order.id,
+        remark: `售后转销售库存 · ${order.orderNo}${imei ? ` · 串号 ${imei}` : ''}`,
       });
-      if (order.imei) {
+      if (imei) {
         await tx.insert(serials).values({
-          tenantId: tid, storeId: order.storeId, productId: product.id, serial: order.imei, status: 'in_stock',
+          tenantId: tid, storeId: order.storeId, productId: product.id, serial: imei, status: 'in_stock',
         });
       }
       await tx.update(asOrders).set({ convertedTo: 'sales', convertedId: product.id }).where(eq(asOrders.id, order.id));

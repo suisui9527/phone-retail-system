@@ -4,12 +4,13 @@
  * 资金流水统一走 postFlow（实现由财务模块在 __POSTFLOW_IMPL__ 处提供）。
  * 约定：接口金额一律用“元”（number，保留 2 位小数），数据库用 numeric(12,2)；只有 orders.trade_in_cents 例外（整数分，与 artifact 一致）。
  */
-import { and, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { err, num, requireTenant, round2 } from '../auth';
 import { db } from '../db';
+import { serials, stores } from '../db/schema';
 
-export { and, desc, eq, gte, lte, sql };
+export { and, desc, eq, gte, inArray, lte, sql };
 export { db, err, num, round2 };
 export { express };
 export type { Request, Response };
@@ -30,6 +31,56 @@ export const tenant = (req: Request, res: Response): string | null => requireTen
 /** 在事务内抛业务错误：wrap 会按 status 返回中文原因。 */
 export function fail(message: string, status = 400): never {
   throw Object.assign(new Error(message), { status });
+}
+
+/* ---------------- 串码规范（全系统统一） ----------------
+ * 手机串码：去空白后必须恰好 15 位纯数字。所有会新建 serials 档案的入口
+ * （采购入库、待备货采购、回收转销售机、售后转库存等）共用这一组校验；
+ * 销售选码 / 调拨填码等只查不建的路径不做格式校验。 */
+
+/** 串码规范化：去掉全部空白字符（空格、换行、制表符）。 */
+export function normalizeSerial(raw: unknown): string {
+  return String(raw ?? '').replace(/\s+/g, '');
+}
+
+/** 15 位纯数字？ */
+export function isValidSerial(v: string): boolean {
+  return /^\d{15}$/.test(v);
+}
+
+/** 格式校验：任一不合格即抛中文错误并指明是哪个串码。入参应为已规范化的串码。 */
+export function assertSerialFormat(list: string[]): void {
+  for (const v of list) {
+    if (!isValidSerial(v)) fail(`串码 ${v} 不合格：手机串码必须是 15 位纯数字`);
+  }
+}
+
+/** 同批验重：同一次提交内出现重复串码即抛中文错误并指明串码。 */
+export function assertSerialNoDupInBatch(list: string[]): void {
+  const seen = new Set<string>();
+  for (const v of list) {
+    if (seen.has(v)) fail(`串码 ${v} 在本次提交中重复，请检查后重新提交`);
+    seen.add(v);
+  }
+}
+
+/**
+ * 与已有档案验重：与本商户 serials 档案重复时抛中文错误（带所在门店与状态），
+ * 不让数据库唯一约束抛英文原始错误；唯一约束仍保留作最后防线。
+ */
+export async function assertSerialsNotArchived(tid: string, list: string[]): Promise<void> {
+  const uniq = [...new Set(list)];
+  if (!uniq.length) return;
+  const rows = await db
+    .select()
+    .from(serials)
+    .where(and(eq(serials.tenantId, tid), inArray(serials.serial, uniq)));
+  if (!rows.length) return;
+  const r = rows[0];
+  const storeRows = await db.select().from(stores).where(eq(stores.id, r.storeId)).limit(1);
+  const where = storeRows[0]?.name ? `，所在门店：${storeRows[0].name}` : '';
+  const status = r.status === 'sold' ? '已售出' : '在库';
+  fail(`串码 ${r.serial} 已有档案（状态：${status}${where}），不能重复建档`);
 }
 
 /** 查询参数里的毫秒时间戳 → Date；0 / 缺失返回 undefined。 */

@@ -43,7 +43,14 @@ import {
   tenants,
   tradeIns,
 } from './db/schema';
-import { fail, postFlow } from './routes/common';
+import {
+  assertSerialFormat,
+  assertSerialNoDupInBatch,
+  assertSerialsNotArchived,
+  fail,
+  normalizeSerial,
+  postFlow,
+} from './routes/common';
 import {
   applyBookingPickup,
   applyGiftRulesForOrder,
@@ -658,7 +665,7 @@ router.post(
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     if (!Array.isArray(items) || !items.length) return err(res, 400, '采购明细不能为空');
-    // 先校验全部明细（串号数量、重复串号），再进事务
+    // 先校验全部明细（串号数量、串码规范、重复串号），再进事务
     const allSerials: string[] = [];
     for (const it of items) {
       if (!it.productId || !Number.isInteger(it.qty) || it.qty <= 0) return err(res, 400, '采购明细不正确');
@@ -668,17 +675,19 @@ router.post(
         .where(and(eq(products.id, it.productId), eq(products.tenantId, tid)))
         .limit(1);
       if (!pr.length) return err(res, 403, '商品不属于当前商户');
-      const ss: string[] = Array.isArray(it.serials) ? it.serials : [];
+      const ss: string[] = (Array.isArray(it.serials) ? it.serials : [])
+        .map((x: any) => normalizeSerial(x))
+        .filter(Boolean);
       if (pr[0].serialManaged) {
         if (ss.length !== it.qty) return err(res, 400, `串号商品 ${pr[0].name} 的串号数量必须等于采购数量`);
+        it.serials = ss; // 规范化后的串码再落库
         allSerials.push(...ss);
       }
     }
-    if (new Set(allSerials).size !== allSerials.length) return err(res, 400, '串号重复，整单已拒绝');
-    if (allSerials.length) {
-      const dup = await db.select().from(serials).where(and(eq(serials.tenantId, tid), inArray(serials.serial, allSerials))).limit(1);
-      if (dup.length) return err(res, 400, `串号 ${dup[0].serial} 已存在，整单已拒绝`);
-    }
+    // 串码统一校验：15 位纯数字 → 本次提交内验重 → 与已有档案验重（重复会指明串码与所在门店/状态）
+    assertSerialFormat(allSerials);
+    assertSerialNoDupInBatch(allSerials);
+    await assertSerialsNotArchived(tid, allSerials);
     const totalCost = round2(items.reduce((a: number, it: any) => a + it.qty * num(it.costPrice), 0));
     const result = await db.transaction(async (tx) => {
       const [pur] = await tx
