@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { apiRaw, fmtMoney } from '../api';
+import * as XLSX from 'xlsx';
+import api, { apiRaw, fmtMoney } from '../api';
 import { Modal, useToast } from '../components/ui';
 import {
   arrOf, dt, num, qs, str, SubTabs, Stats, Tag, Tbl, todayStr, yuanOf, type R,
@@ -22,6 +23,8 @@ export default function CarrierPage(props: { storeId: string; toast: (m: string)
           { key: 'orders', label: '业务单' },
           { key: 'plans', label: '套餐与渠道' },
           { key: 'commission', label: '佣金与达量' },
+          { key: 'recon', label: '逐单对账' },
+          { key: 'prepaid', label: '预存款台账' },
           { key: 'settlements', label: '月度结算' },
           { key: 'users', label: '套餐用户' },
           { key: 'stats', label: '统计' },
@@ -30,6 +33,8 @@ export default function CarrierPage(props: { storeId: string; toast: (m: string)
       {tab === 'orders' && <OrdersSection storeId={props.storeId} toast={props.toast} />}
       {tab === 'plans' && <PlansSection toast={props.toast} />}
       {tab === 'commission' && <CommissionSection toast={props.toast} />}
+      {tab === 'recon' && <ReconSection toast={props.toast} />}
+      {tab === 'prepaid' && <PrepaidSection toast={props.toast} />}
       {tab === 'settlements' && <SettlementsSection toast={props.toast} />}
       {tab === 'users' && <UsersSection toast={props.toast} />}
       {tab === 'stats' && <StatsSection storeId={props.storeId} />}
@@ -132,6 +137,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '工号', render: (r) => str(r, 'worker_no', 'workerNo') || '—' },
           { label: '金额', num: true, render: (r) => yuanOf(r, 'amount_cents', 'amountYuan') },
           { label: '佣金', num: true, render: (r) => yuanOf(r, 'commission_cents', 'commissionYuan') },
+          { label: '实际佣金', num: true, render: (r) => (r.actual_commission_cents == null ? '—' : yuanOf(r, 'actual_commission_cents', 'actualCommissionYuan')) },
           { label: '佣金已结', render: (r) => (r.commission_paid ? <Tag text="已结算" tone="green" /> : '未结算') },
           { label: '状态', render: (r) => <Tag text={str(r, 'status') === 'refunded' ? '已退款' : '正常'} tone={str(r, 'status') === 'refunded' ? 'red' : 'green'} /> },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
@@ -1112,13 +1118,19 @@ function TargetForm(props: { month: string; initial?: R; onClose: () => void; on
   const [workerNo, setWorkerNo] = useState(init ? str(init, 'worker_no', 'workerNo') : '');
   const [targetCount, setTargetCount] = useState(init ? String(num(init, 'target_count', 'targetCount') || '') : '');
   const [targetAmount, setTargetAmount] = useState(init ? String(num(init, 'target_amount_cents', 'targetAmountYuan') || '') : '');
+  const [metric, setMetric] = useState(init ? str(init, 'metric') || 'count' : 'count');
   const [reward, setReward] = useState(init ? String(num(init, 'reward_cents', 'rewardYuan') || '') : '');
   const [note, setNote] = useState(init ? str(init, 'note') : '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!targetCount && !targetAmount) {
+    if (metric === 'prepaid_deduct') {
+      if (!targetAmount) {
+        setError('预存款扣减额指标必须设置目标扣减额');
+        return;
+      }
+    } else if (!targetCount && !targetAmount) {
       setError('单量目标与金额目标至少设一个');
       return;
     }
@@ -1127,7 +1139,7 @@ function TargetForm(props: { month: string; initial?: R; onClose: () => void; on
     try {
       await apiRaw.post('/api/carrier/save-carrier-target', {
         ...(init ? { id: str(init, 'id') } : {}),
-        month, workerNo: workerNo.trim() || undefined,
+        month, workerNo: workerNo.trim() || undefined, metric,
         ...(initStoreId ? { storeId: initStoreId } : {}),
         targetCount: Number(targetCount) || 0, targetAmountYuan: Number(targetAmount) || 0,
         rewardYuan: Number(reward) || 0, note: note.trim() || undefined,
@@ -1155,11 +1167,24 @@ function TargetForm(props: { month: string; initial?: R; onClose: () => void; on
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>目标单量</label>
-            <input className="input" type="number" min={0} value={targetCount} onChange={(e) => setTargetCount(e.target.value)} />
+            <label>指标类型</label>
+            <select className="select" value={metric} onChange={(e) => setMetric(e.target.value)}>
+              <option value="count">业务单量 / 金额</option>
+              <option value="prepaid_deduct">预存款扣减额</option>
+            </select>
           </div>
           <div className="field">
-            <label>目标金额（元）</label>
+            <label>工号（空=全部）</label>
+            <input className="input" value={workerNo} onChange={(e) => setWorkerNo(e.target.value)} />
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>{metric === 'prepaid_deduct' ? '目标单量（不适用）' : '目标单量'}</label>
+            <input className="input" type="number" min={0} value={targetCount} disabled={metric === 'prepaid_deduct'} onChange={(e) => setTargetCount(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>{metric === 'prepaid_deduct' ? '目标扣减额（元）*' : '目标金额（元）'}</label>
             <input className="input" type="number" min={0} step="0.01" value={targetAmount} onChange={(e) => setTargetAmount(e.target.value)} />
           </div>
         </div>
@@ -1747,5 +1772,295 @@ function SettlementForm(props: { row: R; onClose: () => void; onSaved: () => voi
         </div>
       </form>
     </Modal>
+  );
+}
+
+/* ---------------- 逐单对账（第十批） ---------------- */
+
+function ReconSection(props: { toast: (m: string) => void }) {
+  const [month, setMonth] = useState(todayStr().slice(0, 7));
+  const [operatorName, setOperatorName] = useState('');
+  const [operators, setOperators] = useState<string[]>([]);
+  const [orders, setOrders] = useState<R[]>([]);
+  const [unmatched, setUnmatched] = useState<R[]>([]);
+  const [imports, setImports] = useState<R[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [linkSel, setLinkSel] = useState<Record<string, string>>({});
+
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const r = await apiRaw.get<R>(`/api/carrier/list-carrier-recon${qs({ month, operatorName: operatorName || undefined })}`);
+      setOrders(arrOf(r, 'orders'));
+      setUnmatched(arrOf(r, 'unmatched_lines'));
+      setImports(arrOf(r, 'imports'));
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [month, operatorName]);
+  useEffect(() => {
+    apiRaw
+      .get<R>('/api/carrier/list-carrier-configs')
+      .then((r) => setOperators(arrOf(r, 'configs').filter((c) => str(c, 'kind') === 'operator').map((c) => str(c, 'name')).filter(Boolean)))
+      .catch(() => setOperators([]));
+  }, []);
+
+  const onFile = async (f: File | undefined) => {
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      const wb = XLSX.read(buf, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const json = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+      const rows = json
+        .map((r) => {
+          const orderNo = String(r['业务单号'] ?? r['订单号'] ?? r['订单标识'] ?? r['orderNo'] ?? r['order_no'] ?? '').trim();
+          const actual = Number(r['实际佣金'] ?? r['actualCommission'] ?? r['actual_commission']);
+          return { orderNo, actualCommission: actual };
+        })
+        .filter((r) => r.orderNo);
+      if (!rows.length) {
+        props.toast('文件中没有读到有效行（需要列：业务单号/订单号、实际佣金）');
+        return;
+      }
+      const res = await apiRaw.post<R>('/api/carrier/import-carrier-recon', {
+        month,
+        operatorName: operatorName || undefined,
+        fileName: f.name,
+        rows,
+      });
+      props.toast(`导入完成：共 ${num(res, 'total')} 行，匹配 ${num(res, 'matched')}，无此单 ${num(res, 'unmatched')}`);
+      await load();
+    } catch (e) {
+      props.toast(errMsg(e));
+    }
+  };
+
+  const link = async (line: R) => {
+    const orderId = linkSel[str(line, 'id')];
+    if (!orderId) {
+      props.toast('请先选择要关联的业务单');
+      return;
+    }
+    try {
+      await apiRaw.post('/api/carrier/link-carrier-recon-line', { lineId: str(line, 'id'), orderId });
+      props.toast('已人工关联，实际佣金已写入该业务单');
+      await load();
+    } catch (e) {
+      props.toast(errMsg(e));
+    }
+  };
+
+  const unmatchedOrders = orders.filter((o) => o.actual_commission == null && str(o, 'status') !== 'refunded');
+
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <input className="input" style={{ maxWidth: 150 }} type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+        <select className="select" style={{ maxWidth: 180 }} value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+          <option value="">全部运营商</option>
+          {operators.map((o) => (
+            <option key={o} value={o}>{o}</option>
+          ))}
+        </select>
+        <label className="btn btn-red btn-sm" style={{ cursor: 'pointer' }}>
+          导入逐单实际佣金（Excel/CSV）
+          <input
+            type="file"
+            accept=".xlsx,.xls,.csv"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              void onFile(e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+        </label>
+        <span className="muted small">列需含「业务单号/订单号」与「实际佣金」；按单号匹配，匹配后写入业务单实际佣金。生成月度结算单时会自动汇总带入实际核发。</span>
+      </div>
+      {imports.length > 0 && (
+        <p className="muted small">
+          导入记录：{imports.map((i) => `${str(i, 'file_name') || '文件'}（共 ${num(i, 'total_rows')} 行，匹配 ${num(i, 'matched_rows')}，无此单 ${num(i, 'unmatched_rows')}）`).join('；')}
+        </p>
+      )}
+      <Tbl
+        loading={loading}
+        emptyText="该账期暂无业务单。"
+        cols={[
+          { label: '单号', render: (r) => <span className="bold">{str(r, 'order_no') || '—'}</span> },
+          { label: '运营商', render: (r) => str(r, 'operator_name') || '—' },
+          { label: '门店', render: (r) => str(r, 'store_name') || '—' },
+          { label: '客户', render: (r) => str(r, 'customer_name') || '—' },
+          { label: '预估佣金', num: true, render: (r) => fmtMoney(num(r, 'est_commission')) },
+          { label: '实际佣金', num: true, render: (r) => (r.actual_commission == null ? '—' : fmtMoney(num(r, 'actual_commission'))) },
+          { label: '差异', num: true, render: (r) => (r.diff == null ? '—' : fmtMoney(num(r, 'diff'))) },
+          { label: '差异率', render: (r) => (r.diff_rate_pct == null ? '—' : `${num(r, 'diff_rate_pct')}%`) },
+          { label: '匹配状态', render: (r) => <Tag text={str(r, 'match_status')} tone={str(r, 'match_status') === '已匹配' ? 'green' : 'amber'} /> },
+        ]}
+        rows={orders}
+      />
+      {unmatched.length > 0 && (
+        <>
+          <h2 className="section-title">账单有、系统无此单（人工处理）</h2>
+          <Tbl
+            emptyText=""
+            cols={[
+              { label: '账单单号', render: (r) => <span className="bold">{str(r, 'raw_order_no')}</span> },
+              { label: '实际佣金', num: true, render: (r) => fmtMoney(num(r, 'actual_commission')) },
+              {
+                label: '关联到业务单',
+                render: (r) => (
+                  <select
+                    className="select"
+                    style={{ maxWidth: 260 }}
+                    value={linkSel[str(r, 'id')] || ''}
+                    onChange={(e) => setLinkSel({ ...linkSel, [str(r, 'id')]: e.target.value })}
+                  >
+                    <option value="">选择未匹配的业务单…</option>
+                    {unmatchedOrders.map((o) => (
+                      <option key={str(o, 'id')} value={str(o, 'id')}>
+                        {str(o, 'order_no')} · {str(o, 'customer_name') || '—'} · 预估 {fmtMoney(num(o, 'est_commission'))}
+                      </option>
+                    ))}
+                  </select>
+                ),
+              },
+              {
+                label: '操作',
+                render: (r) => (
+                  <button className="btn btn-sm" type="button" onClick={() => void link(r)}>关联写入</button>
+                ),
+              },
+            ]}
+            rows={unmatched}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- 预存款台账（第十批） ---------------- */
+
+function PrepaidSection(props: { toast: (m: string) => void }) {
+  const [balances, setBalances] = useState<R[]>([]);
+  const [flows, setFlows] = useState<R[]>([]);
+  const [operators, setOperators] = useState<string[]>([]);
+  const [stores, setStores] = useState<R[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [operatorName, setOperatorName] = useState('');
+  const [storeId, setStoreId] = useState('');
+  const [kind, setKind] = useState('recharge');
+  const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const r = await apiRaw.get<R>('/api/carrier/list-carrier-prepaid');
+      setBalances(arrOf(r, 'balances'));
+      setFlows(arrOf(r, 'flows'));
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
+    apiRaw
+      .get<R>('/api/carrier/list-carrier-configs')
+      .then((r) => setOperators(arrOf(r, 'configs').filter((c) => str(c, 'kind') === 'operator').map((c) => str(c, 'name')).filter(Boolean)))
+      .catch(() => setOperators([]));
+    api.stores().then((l) => setStores(l as unknown as R[])).catch(() => setStores([]));
+  }, []);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const n = Number(amount);
+    if (!operatorName) return setError('请选择运营商');
+    if (!storeId) return setError('请选择门店');
+    if (!Number.isFinite(n) || n <= 0) return setError('金额必须大于 0');
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/carrier/add-carrier-prepaid-flow', {
+        operatorName, storeId, kind, amountYuan: n, note: note.trim() || undefined,
+      });
+      props.toast(kind === 'recharge' ? '预存款充值已记录' : '预存款扣减已记录');
+      setAmount('');
+      setNote('');
+      await load();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <h2 className="section-title">当前余额（运营商 × 门店）</h2>
+      <Tbl
+        loading={loading}
+        emptyText="暂无预存款记录，请先录入一笔充值。"
+        cols={[
+          { label: '运营商', render: (r) => <span className="bold">{str(r, 'operator_name')}</span> },
+          { label: '门店', render: (r) => str(r, 'store_name') || '—' },
+          { label: '累计充值', num: true, render: (r) => fmtMoney(num(r, 'total_recharge')) },
+          { label: '累计扣减', num: true, render: (r) => fmtMoney(num(r, 'total_deduct')) },
+          { label: '当前余额', num: true, render: (r) => <span className="bold">{fmtMoney(num(r, 'balance'))}</span> },
+        ]}
+        rows={balances}
+      />
+      <form className="toolbar" style={{ flexWrap: 'wrap', gap: 8, marginTop: 14 }} onSubmit={submit}>
+        <select className="select" style={{ maxWidth: 160 }} value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+          <option value="">选择运营商</option>
+          {operators.map((o) => (
+            <option key={o} value={o}>{o}</option>
+          ))}
+        </select>
+        <select className="select" style={{ maxWidth: 180 }} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+          <option value="">选择门店</option>
+          {stores.map((s) => (
+            <option key={str(s, 'id')} value={str(s, 'id')}>{str(s, 'name')}</option>
+          ))}
+        </select>
+        <select className="select" style={{ maxWidth: 110 }} value={kind} onChange={(e) => setKind(e.target.value)}>
+          <option value="recharge">充值</option>
+          <option value="deduct">扣减</option>
+        </select>
+        <input className="input" style={{ maxWidth: 130 }} type="number" min={0} step="0.01" placeholder="金额（元）" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        <input className="input" style={{ maxWidth: 200 }} placeholder="备注" value={note} onChange={(e) => setNote(e.target.value)} />
+        <button className="btn btn-red btn-sm" type="submit" disabled={busy}>{busy ? '保存中…' : '录入流水'}</button>
+        <span className="muted small">扣减不能超过当前余额；达量任务可选「预存款扣减额」指标按月累计扣减判档。</span>
+      </form>
+      <h2 className="section-title">流水明细</h2>
+      <Tbl
+        loading={loading}
+        emptyText="暂无流水。"
+        cols={[
+          { label: '时间', render: (r) => dt(str(r, 'created_at')) },
+          { label: '运营商', render: (r) => str(r, 'operator_name') },
+          { label: '门店', render: (r) => str(r, 'store_name') || '—' },
+          { label: '类型', render: (r) => <Tag text={str(r, 'kind') === 'recharge' ? '充值' : '扣减'} tone={str(r, 'kind') === 'recharge' ? 'green' : 'amber'} /> },
+          { label: '金额', num: true, render: (r) => fmtMoney(num(r, 'amount')) },
+          { label: '备注', render: (r) => str(r, 'note') || '—' },
+        ]}
+        rows={flows}
+      />
+    </div>
   );
 }

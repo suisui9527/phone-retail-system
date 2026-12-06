@@ -994,6 +994,19 @@ export const carrierPrepaidFlows = pgTable('carrier_prepaid_flows', {
   note: text('note').notNull().default(''),
   createdAt: createdAt(),
 });
+
+/* ---------------- 操作日志（第十一批：单据编辑/删除/作废留痕） ---------------- */
+
+export const opLogs = pgTable('op_logs', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  accountId: uuid('account_id'),
+  action: varchar('action', { length: 32 }).notNull(), // edit | delete | void | cancel
+  targetType: varchar('target_type', { length: 64 }).notNull(), // purchase | carrier_order | recycle_resale | ...
+  targetId: uuid('target_id'),
+  summary: text('summary').notNull().default(''),
+  createdAt: createdAt(),
+});
 // __TABLES_REPORTS__
 export const reportConfigs = pgTable('report_configs', {
   id: id(),

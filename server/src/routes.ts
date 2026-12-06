@@ -38,6 +38,7 @@ import {
   mktFlashSales,
   mktMemberCoupons,
   orderItems,
+  opLogs,
   orderReturnItems,
   orderReturns,
   orders,
@@ -67,6 +68,7 @@ import {
   fail,
   normalizeSerial,
   postFlow,
+  writeOpLog,
 } from './routes/common';
 import {
   applyBookingPickup,
@@ -299,6 +301,10 @@ const STORE_ADMIN_ALLOW: [string, RegExp][] = [
   ['GET', /^\/movements$/],
   ['GET', /^\/purchases$/],
   ['POST', /^\/purchases$/],
+  ['PATCH', /^\/purchases\/[^/]+$/],
+  ['PATCH', /^\/purchases\/[^/]+\/note$/],
+  ['DELETE', /^\/purchases\/[^/]+$/],
+  ['DELETE', /^\/stocktakes\/[^/]+$/],
   ['POST', /^\/transfers$/],
   ['GET', /^\/transfer-orders$/],
   ['POST', /^\/transfer-orders\/[^/]+\/(confirm|reject|cancel)$/],
@@ -2490,6 +2496,11 @@ router.post(
     const o = rows[0];
     if (!storeInScope(req, o.storeId)) return err(res, 403, '门店账号只能作废本店或授权门店订单');
     if (o.status !== 'paid') return err(res, 400, '仅已支付订单可作废');
+    // 第十一批补漏：已有部分退货的订单不能整单作废（作废按整单回滚会与退货回滚重复记账）。
+    const priorReturns = await db.select().from(orderReturns).where(eq(orderReturns.orderId, o.id));
+    if (priorReturns.length) {
+      return err(res, 400, '该订单已有部分退货记录，不能整单作废；如需处理剩余商品请继续走部分退货，账目问题请联系商户管理员核账');
+    }
     await db.transaction(async (tx) => {
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, o.id));
       for (const it of items) {

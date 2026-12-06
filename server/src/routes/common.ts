@@ -8,7 +8,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { err, num, requireTenant, round2 } from '../auth';
 import { db } from '../db';
-import { serials, stores } from '../db/schema';
+import { opLogs, serials, stores } from '../db/schema';
 
 export { and, desc, eq, gte, inArray, lte, sql };
 export { db, err, num, round2 };
@@ -346,4 +346,25 @@ export async function ensureDefaultAccount(tx: any, tenantId: string): Promise<{
     .returning();
   if (!created) fail('默认资金账户创建失败，请重试');
   return { id: created.id };
+}
+
+/* ---------------- 操作日志（第十一批） ---------------- */
+
+/** 单据编辑/删除/作废留痕：写 op_logs（失败不阻断主流程）。q 可为 db 或事务。 */
+export async function writeOpLog(
+  q: any,
+  opts: { tenantId: string; accountId?: string | null; action: string; targetType: string; targetId?: string | null; summary: string },
+): Promise<void> {
+  try {
+    await q.insert(opLogs).values({
+      tenantId: opts.tenantId,
+      accountId: opts.accountId ?? null,
+      action: opts.action,
+      targetType: opts.targetType,
+      targetId: opts.targetId ?? null,
+      summary: opts.summary.slice(0, 500),
+    });
+  } catch {
+    /* 日志失败不影响业务 */
+  }
 }
