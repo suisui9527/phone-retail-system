@@ -470,6 +470,16 @@ function DocsSection(_props: { toast: (m: string) => void }) {
     }
   };
 
+  const redDoc = async (doc: R) => {
+    const reason = window.prompt('红冲原因（必填）：') || '';
+    if (!reason.trim()) {
+      toast('红冲必须填写原因');
+      return;
+    }
+    if (!window.confirm('确认红冲这张单据？红冲后将生成反向流水冲回记账影响。')) return;
+    await act(doc, 'red', { reason: reason.trim() });
+  };
+
   const audit = async (doc: R, approve: boolean) => {
     let reason = '';
     if (!approve) {
@@ -496,7 +506,7 @@ function DocsSection(_props: { toast: (m: string) => void }) {
     <div>
       {error && <div className="error-box">{error}</div>}
       <p className="muted small" style={{ lineHeight: 1.7 }}>
-        流程：草稿 → 提交审核 → 审核通过 → 记账（记账后才生成流水与凭证）；已记账单据可红冲。驳回退回草稿。
+        流程：草稿 → 提交审核 → 审核通过 → 记账（记账后才生成流水与凭证）；已记账单据可红冲（须填原因，已核销的单据不可红冲）。驳回退回草稿。
       </p>
       <div className="toolbar">
         <select className="select" style={{ maxWidth: 180 }} value={status} onChange={(e) => setStatus(e.target.value)}>
@@ -583,7 +593,7 @@ function DocsSection(_props: { toast: (m: string) => void }) {
                     <button className="btn btn-sm btn-red" type="button" disabled={busy} onClick={() => void act(r, 'post')}>记账</button>
                   )}
                   {st === 'posted' && (
-                    <button className="btn btn-sm" type="button" disabled={busy} onClick={() => void act(r, 'red')}>红冲</button>
+                    <button className="btn btn-sm" type="button" disabled={busy} onClick={() => void redDoc(r)}>红冲</button>
                   )}
                 </span>
               );

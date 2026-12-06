@@ -2561,9 +2561,30 @@ financeRouter.post(
     const b = req.body || {};
     const docId = s(b.docId);
     must(docId, '请选择单据');
+    const reason = s(b.reason);
+    must(reason, '红冲必须填写原因');
     const out = await db.transaction(async (tx) => {
       const doc = await requireFinDoc(tx, tid, docId);
       if (doc.status !== 'posted') fail('只有已记账单据可以红冲');
+      // 核销守卫（对齐九讯云口径）：已核销的单据不可红冲——本单记账时冲减过往来账款，
+      // 或本单生成的往来账款已被核销，两种情况都先拦下，要求先撤销相关核销。
+      let posting: { created_bill_id: string | null; applied: { bill_id: string; delta_cents: number }[] } | null = null;
+      if (doc.postingJson) {
+        try {
+          posting = JSON.parse(doc.postingJson) as typeof posting;
+        } catch {
+          posting = null; // posting_json 损坏时与原口径一致：只冲资金流水
+        }
+      }
+      if (posting?.applied?.length) fail('这张单据记账时已核销往来账款，不能红冲，请先撤销相关核销');
+      if (posting?.created_bill_id) {
+        const [cb] = await tx
+          .select()
+          .from(finBills)
+          .where(and(eq(finBills.id, posting.created_bill_id), eq(finBills.tenantId, tid)))
+          .limit(1);
+        if (cb && r2(cb.settledAmount) > 0) fail('这张单据生成的往来账款已核销，不能红冲，请先撤销相关核销');
+      }
       let flowIdList: string[] = [];
       try {
         flowIdList = JSON.parse(doc.flowIds || '[]') as string[];
@@ -2587,30 +2608,27 @@ financeRouter.post(
           sourceType: 'findoc-red',
           sourceId: doc.id,
           refLabel: doc.docNo,
-          remark: `红冲 ${doc.docNo}`,
+          remark: `红冲 ${doc.docNo}：${reason}`,
           settled: f.settled,
         });
       }
-      if (doc.postingJson) {
-        try {
-          const posting = JSON.parse(doc.postingJson) as {
-            created_bill_id: string | null;
-            applied: { bill_id: string; delta_cents: number }[];
-          };
-          if (posting.applied?.length) await revertBillOffset(tx, tid, posting.applied);
-          if (posting.created_bill_id) {
-            await tx
-              .update(finBills)
-              .set({ status: 'voided' })
-              .where(and(eq(finBills.id, posting.created_bill_id), eq(finBills.tenantId, tid)));
-          }
-        } catch {
-          /* posting_json 损坏时只冲资金流水 */
+      if (posting) {
+        if (posting.applied?.length) await revertBillOffset(tx, tid, posting.applied);
+        if (posting.created_bill_id) {
+          await tx
+            .update(finBills)
+            .set({ status: 'voided' })
+            .where(and(eq(finBills.id, posting.created_bill_id), eq(finBills.tenantId, tid)));
         }
       }
       const [r] = await tx
         .update(finDocs)
-        .set({ status: 'red', redderName: actor(req), redAt: new Date() })
+        .set({
+          status: 'red',
+          redderName: actor(req),
+          redAt: new Date(),
+          note: doc.note ? `${doc.note}｜红冲原因：${reason}` : `红冲原因：${reason}`,
+        })
         .where(eq(finDocs.id, doc.id))
         .returning();
       return { doc: finDocRow(r ?? doc) };
