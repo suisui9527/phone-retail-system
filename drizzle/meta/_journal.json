@@ -168,6 +168,13 @@
       "when": 1796568621652,
       "tag": "0023_batch29_dist_exchange_out_price",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796571179047,
+      "tag": "0024_batch30_deepdig_followup",
+      "breakpoints": true
     }
   ],
   "version": "7"

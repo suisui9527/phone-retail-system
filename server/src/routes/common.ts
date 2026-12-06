@@ -8,7 +8,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { err, num, requireTenant, round2 } from '../auth';
 import { db } from '../db';
-import { opLogs, purchaseReturnItems, purchaseReturns, returnOrders, serials, serialStatusEvents, stores, tenantSettings, transferOrders } from '../db/schema';
+import { carrierOrders, mktMemberCoupons, opLogs, orderItems, purchaseReturnItems, purchaseReturns, returnOrders, serials, serialStatusEvents, stores, subsidyOrders, tenantSettings, transferOrders } from '../db/schema';
 
 export { and, desc, eq, gte, inArray, lte, sql };
 export { db, err, num, round2 };
@@ -415,6 +415,76 @@ export async function assertSerialSellable(q: any, tid: string, row: any): Promi
   if ((row.unitType ?? 'sale') === 'display' && (await displayNoSale(q, tid))) {
     fail(`串码 ${row.serial} 是陈列机，商户已设置禁止销售陈列机；如需出售请先转回销售机`);
   }
+}
+
+/* ---------------- 国补订单硬限制守卫（第三十批，第五轮深挖对齐九讯云《国补订单明细》） ----------------
+ * 九讯云口径：国补订单无法进行退货/换货、不能加赠品、不能追加运营商业务。
+ * 我方国补以 subsidy_orders 申报单（linked_order_id 关联销售单）承载，故守卫落在
+ * 「销售单是否已挂有效国补申报单」上：已取消/已驳回的申报单不再锁定销售单。 */
+
+/** 查销售单挂着的有效国补申报单（status 非 cancelled/rejected）；无则返回 null。 */
+export async function activeSubsidyOrderForSalesOrder(q: any, tid: string, salesOrderId: string): Promise<any | null> {
+  const rows = await q
+    .select()
+    .from(subsidyOrders)
+    .where(and(eq(subsidyOrders.tenantId, tid), eq(subsidyOrders.linkedOrderId, salesOrderId)));
+  return rows.find((r: any) => r.status !== 'cancelled' && r.status !== 'rejected') ?? null;
+}
+
+/** 退货/换货/作废/追加运营商业务前的硬拦截：销售单挂有有效国补申报单即抛错。 */
+export async function assertNoActiveSubsidyOrder(q: any, tid: string, salesOrderId: string, actionLabel: string): Promise<void> {
+  const sub = await activeSubsidyOrderForSalesOrder(q, tid, salesOrderId);
+  if (sub) {
+    fail(`该销售订单已关联国补订单 ${sub.orderNo}，按国补规则不能${actionLabel}；如确需处理，请先取消或驳回该国补订单后再操作`);
+  }
+}
+
+/** 国补申报关联销售单时的构成校验（建单事务内调用）：
+ *  ① 同一销售单只能有一份有效国补申报（一单一种国补收银方式，防重复申报）；
+ *  ② 销售单只能包含 1 个商品且数量为 1，且与申报商品一致；
+ *  ③ 不能有赠品行（单价 0 的行）与已发放的买即赠券；
+ *  ④ 不能挂着进行中的运营商业务单。
+ *  返回销售单的行明细，供 SN 自动带出复用。 */
+export async function assertLinkedOrderFitsSubsidy(
+  q: any,
+  tid: string,
+  linkedOrderId: string,
+  productId: string | null,
+  excludeSubsidyOrderId?: string,
+): Promise<any[]> {
+  const dupRows = await q
+    .select()
+    .from(subsidyOrders)
+    .where(and(eq(subsidyOrders.tenantId, tid), eq(subsidyOrders.linkedOrderId, linkedOrderId)));
+  const dup = dupRows.find((r: any) => r.status !== 'cancelled' && r.status !== 'rejected' && r.id !== excludeSubsidyOrderId);
+  if (dup) {
+    fail(`该销售订单已关联国补订单 ${dup.orderNo}：一张销售单只能有一份国补申报（只能使用一种国补收银方式），不能重复申报`);
+  }
+  const items = await q.select().from(orderItems).where(eq(orderItems.orderId, linkedOrderId));
+  if (items.length !== 1 || Number(items[0].qty) !== 1) {
+    fail('国补订单只能包含 1 个商品且数量为 1：所关联的销售订单包含多件/多行商品，不能作为国补订单申报');
+  }
+  if (productId && items[0].productId !== productId) {
+    fail('申报商品与所关联销售订单的商品不一致，请核对后重新选择');
+  }
+  if (Number(items[0].price) <= 0) {
+    fail('国补订单不能包含赠品行：所关联销售订单的商品行金额为 0（赠品），不能作为国补订单申报');
+  }
+  const giftCoupons = await q
+    .select()
+    .from(mktMemberCoupons)
+    .where(and(eq(mktMemberCoupons.tenantId, tid), eq(mktMemberCoupons.grantOrderId, linkedOrderId), eq(mktMemberCoupons.source, 'gift'), eq(mktMemberCoupons.status, 'unused')));
+  if (giftCoupons.length) {
+    fail('国补订单不能加赠品：该销售订单已发放买即赠券，请先在会员券中停用这些赠券后再申报');
+  }
+  const carrierRows = await q
+    .select()
+    .from(carrierOrders)
+    .where(and(eq(carrierOrders.tenantId, tid), eq(carrierOrders.linkedOrderId, linkedOrderId), eq(carrierOrders.status, 'active')));
+  if (carrierRows.length) {
+    fail(`国补订单不能追加运营商业务：该销售订单已关联运营商业务单 ${carrierRows[0].orderNo}，不能作为国补订单申报`);
+  }
+  return items;
 }
 
 /** 商户级键值配置读取（tenant_settings）。 */

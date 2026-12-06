@@ -33,6 +33,7 @@ import {
 } from '../db/schema';
 import {
   and,
+  assertNoActiveSubsidyOrder,
   assertSerialFormat,
   assertSerialSellable,
   assertSerialsNotArchived,
@@ -331,6 +332,10 @@ aftersalesRouter.post('/create-after-sales-order', wrap(async (req, res) => {
     if (!o.length) return err(res, 403, '销售订单不属于当前商户');
     salesOrder = o[0];
     salesOrderNo = o[0].orderNo;
+    // 国补硬限制（第三十批）：国补订单不能退货/换货，建售后退换单时即拦截
+    if (kind === 'return' || kind === 'exchange') {
+      await assertNoActiveSubsidyOrder(db, tid, salesOrder.id, kind === 'return' ? '退货' : '换货');
+    }
   }
   if (b.productId) {
     const p = await db.select().from(products).where(and(eq(products.id, s(b.productId)), eq(products.tenantId, tid))).limit(1);
@@ -426,6 +431,10 @@ aftersalesRouter.post('/set-after-sales-status', wrap(async (req, res) => {
         await tx.update(asOrders).set({ status: 'done' }).where(eq(asOrders.id, order.id));
         await postAsOrderFinance(tx, { ...order, status: 'done' });
       } else {
+        // 国补硬限制兜底（第三十批）：售后单建立后才补挂国补申报的情形，完成退换前再拦一次
+        if (order.salesOrderId) {
+          await assertNoActiveSubsidyOrder(tx, tid, order.salesOrderId, order.kind === 'return' ? '退货' : '换货');
+        }
         await reverseAsReturnExchange(tx, order);
         await tx.update(asOrders).set({ status: 'done' }).where(eq(asOrders.id, order.id));
         if (yuan(order.partsCost) > 0) await postAsOrderFinance(tx, { ...order, status: 'done' });

@@ -163,6 +163,8 @@ drizzle/0019_batch19_serial_biz_status.sql
 drizzle/0020_batch20_unit_types.sql
 drizzle/0021_batch21_multiplier_events.sql
 drizzle/0022_batch22_rule_category_active.sql
+drizzle/0023_batch29_dist_exchange_out_price.sql
+drizzle/0024_batch30_deepdig_followup.sql
 drizzle/meta/0002_snapshot.json
 drizzle/meta/0003_snapshot.json
 drizzle/meta/0004_snapshot.json

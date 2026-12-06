@@ -70,6 +70,7 @@ import {
   transferOrders,
 } from './db/schema';
 import {
+  assertNoActiveSubsidyOrder,
   assertSerialFormat,
   allocateSerials,
   displayNoSale,
@@ -3233,8 +3234,10 @@ router.post(
     // 1. 抢购价结算（算小计之前）：同商品多行分摊剩余额度
     const productIds = [...new Set(items.map((it: any) => String(it.productId)))];
     const flashes = await getActiveFlashForProducts(db, tid, productIds, Date.now(), member ? member.id : null);
-    const flashRemain = new Map<string, { flashId: string; flashPriceYuan: number; remain: number }>();
-    for (const f of flashes) flashRemain.set(f.productId, { flashId: f.flashId, flashPriceYuan: f.flashPriceYuan, remain: f.remainingQty });
+    const flashRemain = new Map<string, { flashId: string; flashPriceYuan: number; remain: number; allowPoints: boolean }>();
+    for (const f of flashes) flashRemain.set(f.productId, { flashId: f.flashId, flashPriceYuan: f.flashPriceYuan, remain: f.remainingQty, allowPoints: !!f.allowPoints });
+    // 限时购「不允许积分抵扣」活动的抢购行金额（第三十批）：这部分金额不进积分抵扣基数
+    let flashNoPointsAmt = 0;
     // 校验商品 / 库存 / 串号，并按抢购价拆分行（抢购行与原价行分开记）
     const effLines: { productId: string; category: string; brand: string; qty: number; priceYuan: number; serials: string[] }[] = [];
     const flashUsed: { flashId: string; qty: number }[] = [];
@@ -3294,6 +3297,7 @@ router.post(
       if (nFlash > 0 && fl) {
         effLines.push({ productId: it.productId, category: pr[0].category || '', brand: pr[0].brand || '', qty: nFlash, priceYuan: fl.flashPriceYuan, serials: ss.slice(0, nFlash) });
         flashUsed.push({ flashId: fl.flashId, qty: nFlash });
+        if (!fl.allowPoints) flashNoPointsAmt = round2(flashNoPointsAmt + nFlash * fl.flashPriceYuan);
       }
       if (it.qty - nFlash > 0) {
         effLines.push({ productId: it.productId, category: pr[0].category || '', brand: pr[0].brand || '', qty: it.qty - nFlash, priceYuan: round2(num(it.price)), serials: ss.slice(nFlash) });
@@ -3335,6 +3339,14 @@ router.post(
       // 优惠顺序与上限（第二十三批）：先券后积分——积分抵扣基数 = 小计 − 手工优惠 − 券抵扣；
       // 商户可配上限比例（占基数 %）与单笔封顶（元），未配置时不启用（沿用旧行为）。
       const pointsBase = round2(subtotal - totalDiscount);
+      // 限时购积分开关（第三十批，对齐九讯云限时购「是否允许使用积分抵扣」默认否）：
+      // 未开启的抢购行金额从抵扣基数中剔除，积分最多只能抵其余商品金额（手工优惠/券先按整单口径，属保守近似）。
+      if (flashNoPointsAmt > 0) {
+        const deductibleBase = Math.max(0, round2(pointsBase - flashNoPointsAmt));
+        if (pointsDiscount > deductibleBase + 1e-9) {
+          return err(res, 400, `本单含未开启积分抵扣的抢购商品（抢购金额 ${flashNoPointsAmt} 元），积分最多可抵 ${deductibleBase} 元，请减少使用积分`);
+        }
+      }
       const caps = await getPointsCaps(db, tid);
       // 最小订单金额门槛（第二十七批）：抵扣基数低于门槛时本单不能使用积分抵扣
       if (caps.minOrder != null && pointsBase < caps.minOrder) {
@@ -3514,6 +3526,8 @@ router.post(
     if (priorReturns.length) {
       return err(res, 400, '该订单已有部分退货记录，不能整单作废；如需处理剩余商品请继续走部分退货，账目问题请联系商户管理员核账');
     }
+    // 国补硬限制（第三十批）：挂有有效国补申报单的销售单不能作废（国补订单不可退/换）
+    await assertNoActiveSubsidyOrder(db, tid, o.id, '作废');
     await db.transaction(async (tx) => {
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, o.id));
       for (const it of items) {
@@ -3687,6 +3701,8 @@ router.post(
     if (o.status !== 'paid') return err(res, 400, '仅已支付订单可退货');
     const tins = await db.select().from(tradeIns).where(eq(tradeIns.orderId, o.id));
     if (tins.length) return err(res, 400, '以旧换新订单暂不支持部分退货，请整单作废处理');
+    // 国补硬限制（第三十批）：挂有有效国补申报单的销售单不能退货
+    await assertNoActiveSubsidyOrder(db, tid, o.id, '退货');
     const reqItems = (req.body || {}).items;
     if (!Array.isArray(reqItems) || !reqItems.length) return err(res, 400, '请选择要退货的订单行');
     const reason = String((req.body || {}).reason || '').slice(0, 500);

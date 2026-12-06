@@ -273,7 +273,7 @@ export async function getActiveFlashForProducts(
   productIds: string[],
   nowMs: number,
   memberId: string | null = null,
-): Promise<{ productId: string; flashId: string; flashPriceYuan: number; remainingQty: number }[]> {
+): Promise<{ productId: string; flashId: string; flashPriceYuan: number; remainingQty: number; allowPoints: boolean }[]> {
   if (!productIds.length) return [];
   const rows = await q
     .select()
@@ -285,7 +285,7 @@ export async function getActiveFlashForProducts(
         inArray(mktFlashSales.productId, productIds),
       ),
     );
-  const out: { productId: string; flashId: string; flashPriceYuan: number; remainingQty: number }[] = [];
+  const out: { productId: string; flashId: string; flashPriceYuan: number; remainingQty: number; allowPoints: boolean }[] = [];
   for (const f of rows) {
     if (nowMs < num(f.startAt) || nowMs >= num(f.endAt)) continue;
     let remain = num(f.totalQty) > 0 ? Math.max(0, num(f.totalQty) - num(f.soldQty)) : Number.MAX_SAFE_INTEGER;
@@ -308,6 +308,8 @@ export async function getActiveFlashForProducts(
       productId: f.productId,
       flashId: f.id,
       flashPriceYuan: num(f.flashPrice),
+      // 是否允许积分抵扣（第三十批）：默认否，结账据此把抢购行金额剔出积分抵扣基数
+      allowPoints: !!f.allowPoints,
       // totalQty=0 为不限量：返回一个极大值供 checkout 按 min(剩余额度, 购买数) 结算；
       // 列表接口展示时再把极大值还原为 0（见 get-flash-for-products）。
       remainingQty: remain,
@@ -985,6 +987,7 @@ marketingRouter.get(
           soldQty: num(r.soldQty),
           remainingQty: num(r.totalQty) > 0 ? Math.max(0, num(r.totalQty) - num(r.soldQty)) : 0,
           perMemberLimit: num(r.perMemberLimit),
+          allowPoints: !!r.allowPoints,
           active: !!r.active,
           stage,
           createdAt: iso(r.createdAt),
@@ -1012,6 +1015,15 @@ marketingRouter.post(
       .where(and(eq(products.id, productId), eq(products.tenantId, tid)))
       .limit(1);
     if (!p.length) fail('商品不存在', 404);
+    const id = idOrNull(b.id);
+    // 是否允许积分抵扣（第三十批）：新建默认否（对齐九讯云）；编辑时未传则沿用原值
+    let allowPoints = false;
+    if (b.allowPoints != null) {
+      allowPoints = !!b.allowPoints;
+    } else if (id) {
+      const cur = await db.select().from(mktFlashSales).where(and(eq(mktFlashSales.id, id), eq(mktFlashSales.tenantId, tid))).limit(1);
+      allowPoints = !!cur[0]?.allowPoints;
+    }
     const values = {
       tenantId: tid,
       productId,
@@ -1020,8 +1032,8 @@ marketingRouter.post(
       endAt: endAtMs,
       totalQty: Math.max(0, Math.floor(num(b.totalQty))),
       perMemberLimit: Math.max(0, Math.floor(num(b.perMemberLimit))),
+      allowPoints,
     };
-    const id = idOrNull(b.id);
     let row: any;
     if (id) {
       const [u] = await db

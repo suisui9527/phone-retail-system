@@ -1034,6 +1034,7 @@ export const carrierRewards = pgTable('carrier_rewards', {
   achievedCount: integer('achieved_count').default(0).notNull(),
   achievedAmount: numeric('achieved_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
   reward: numeric('reward', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  actualReward: numeric('actual_reward', { precision: 12, scale: 2 }), // 实际奖励（第三十批达量对账导入；空 = 未对账，与逐单对账 actual_commission 同模式）
   status: varchar('status', { length: 32 }).default('pending').notNull(), // pending | paid
   accountId: uuid('account_id'),
   createdAt: createdAt(),
@@ -1624,6 +1625,8 @@ export const mktFlashSales = pgTable('mkt_flash_sales', {
   totalQty: integer('total_qty').default(0).notNull(), // 0 = 不限量
   soldQty: integer('sold_qty').default(0).notNull(),
   perMemberLimit: integer('per_member_limit').default(0).notNull(), // 0 = 不限每人
+  // 是否允许积分抵扣（第三十批，对齐九讯云限时购表单开关）：默认否——关时抢购行金额不进积分抵扣基数，结账服务端强校验
+  allowPoints: boolean('allow_points').default(false).notNull(),
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });

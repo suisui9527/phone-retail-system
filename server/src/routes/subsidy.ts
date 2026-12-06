@@ -15,6 +15,7 @@ import {
   finWriteoffs,
   orders,
   products,
+  serials,
   stores,
   subsidyAttachments,
   subsidyAutoInvoiceConfigs,
@@ -25,7 +26,7 @@ import {
   subsidyRules,
   tenants,
 } from '../db/schema';
-import { express, fail, num, postFlow, round2, tenant, wrap, writeOpLog } from './common';
+import { assertLinkedOrderFitsSubsidy, express, fail, num, postFlow, round2, tenant, wrap, writeOpLog } from './common';
 import { deleteUpload, resolveUploadPath, saveUpload, uploadExists } from './uploads';
 
 export const subsidyRouter = express.Router();
@@ -428,7 +429,9 @@ subsidyRouter.post(
       if (!cashierMethod) fail('请选择一个已启用的国补收银方式：只有用了配置好的国补收款方式的订单才进入国补流程');
       // 国补订单规则（建单时生效）
       const rules = await loadRules(tx, tid);
-      if (rules.snCheck && !s(b.imei)) fail('国补规则「SN校验」已开启：建单必须填写商品串号（SN）');
+      let imei = s(b.imei);
+      // SN 校验：未填 SN 且有关联销售单时，先走下方构成校验并按销售单自动带出，带不出再拦截
+      if (rules.snCheck && !imei && !linkedOrderId) fail('国补规则「SN校验」已开启：建单必须填写商品串号（SN）');
       if (rules.addressRequired && !s(b.address)) fail('国补规则「客户地址录入」已开启：建单必须填写客户地址');
       let productName = s(b.productName);
       let productCategory = '';
@@ -450,6 +453,25 @@ subsidyRouter.post(
           .where(and(eq(orders.id, linkedOrderId), eq(orders.tenantId, tid)))
           .limit(1);
         if (!o.length) fail('关联的销售订单不存在', 404);
+        // 国补硬限制（第三十批，对齐九讯云）：一单一份申报、只能 1 商品×1 件、禁赠品、禁运营商业务
+        const linkedItems = await assertLinkedOrderFitsSubsidy(tx, tid, linkedOrderId, productId);
+        // SN 自动带出（第三十批）：明细 SN 为空时，按关联销售单的出库串码（即采购入库 SN）带出
+        if (!imei) {
+          const itemSerials = String(linkedItems[0].serial ?? '')
+            .split(',')
+            .map((x) => x.trim())
+            .filter(Boolean);
+          if (itemSerials.length === 1) {
+            imei = itemSerials[0];
+          } else {
+            const sold = await tx
+              .select()
+              .from(serials)
+              .where(and(eq(serials.tenantId, tid), eq(serials.orderId, linkedOrderId), eq(serials.productId, linkedItems[0].productId)));
+            if (sold.length === 1) imei = sold[0].serial;
+          }
+        }
+        if (rules.snCheck && !imei) fail('国补规则「SN校验」已开启：建单必须填写商品串号（SN），关联销售单也未能自动带出');
       }
       let policy: any = null;
       let subsidyType = s(b.subsidyType);
@@ -536,7 +558,7 @@ subsidyRouter.post(
           phone: s(b.phone),
           productId,
           productName,
-          imei: s(b.imei),
+          imei,
           price: priceYuan.toFixed(2),
           subsidyAmount: subsidyYuan.toFixed(2),
           paidAmount: round2(priceYuan - subsidyYuan).toFixed(2),

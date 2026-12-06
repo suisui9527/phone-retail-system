@@ -45,7 +45,7 @@ import {
   stores,
   tenants,
 } from '../db/schema';
-import { fail, num, parseRange, postFlow, round2, tenant, wrap, writeOpLog } from './common';
+import { assertNoActiveSubsidyOrder, fail, num, parseRange, postFlow, round2, tenant, wrap, writeOpLog } from './common';
 
 export const carrierRouter = express.Router();
 carrierRouter.use(requireAuth);
@@ -561,6 +561,8 @@ carrierRouter.post(
     const memberId = qid(b.memberId);
     const schemeId = qid(b.schemeId);
     const linkedOrderId = qid(b.linkedOrderId);
+    // 国补硬限制（第三十批）：已挂国补申报的销售单不能追加运营商业务
+    if (linkedOrderId) await assertNoActiveSubsidyOrder(db, tid, linkedOrderId, '追加运营商业务');
     const accountId = qid(b.accountId);
     let customerName = s(b.customerName, 30);
     let customerPhone = s(b.customerPhone, 20);
@@ -1359,19 +1361,27 @@ carrierRouter.get(
       .limit(limit);
     const names = await storeNameMap(tid);
     return res.json({
-      rewards: rows.map((r) => ({
-        id: r.id,
-        target_id: r.targetId,
-        month: r.month,
-        store_id: r.storeId,
-        store_name: r.storeId ? names.get(r.storeId) ?? '' : '',
-        worker_no: r.workerNo,
-        achieved_count: r.achievedCount,
-        achieved_amount_cents: yuan(r.achievedAmount),
-        reward_cents: yuan(r.reward),
-        status: r.status,
-        created_at: iso(r.createdAt),
-      })),
+      rewards: rows.map((r) => {
+        const est = yuan(r.reward);
+        const act = r.actualReward == null ? null : yuan(r.actualReward);
+        return {
+          id: r.id,
+          target_id: r.targetId,
+          month: r.month,
+          store_id: r.storeId,
+          store_name: r.storeId ? names.get(r.storeId) ?? '' : '',
+          worker_no: r.workerNo,
+          achieved_count: r.achievedCount,
+          achieved_amount_cents: yuan(r.achievedAmount),
+          reward_cents: est,
+          // 达量对账（第三十批）：实际奖励导入后回写，未导入 = 未匹配
+          actual_reward_cents: act,
+          reward_diff_cents: act == null ? null : round2(act - est),
+          reward_match_status: act == null ? '未匹配' : '已匹配',
+          status: r.status,
+          created_at: iso(r.createdAt),
+        };
+      }),
     });
   }),
 );
@@ -1954,6 +1964,77 @@ carrierRouter.post(
         .set({ matchedRows: matched, unmatchedRows: unmatched })
         .where(eq(carrierReconImports.id, imp.id));
       return { import_id: imp.id, total: parsed.length, matched, unmatched, skipped, duplicated, overwritten };
+    });
+    return res.json(result);
+  }),
+);
+
+/* ---------------- 达量奖励对账导入（第三十批） ----------------
+ * 九讯云口径：达量实际奖励与实际佣金一样靠运营商回盘导入，系统侧只有预估与匹配状态（第五轮深挖）。
+ * 匹配键：账期 + 工号（必备），运营商 / 门店名称可选缩小范围；唯一命中才回写 actual_reward，
+ * 命中多条或零条都计未匹配、不猜；同批重复命中同一条计 duplicated；覆盖已有实际值计 overwritten。 */
+carrierRouter.post(
+  '/import-carrier-reward-recon',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const month = s(b.month, 16);
+    if (!MONTH_RE.test(month)) fail('账期格式应为 YYYY-MM');
+    const rowsIn: any[] = Array.isArray(b.rows) ? b.rows : [];
+    if (!rowsIn.length) fail('没有可导入的数据行');
+    if (rowsIn.length > 5000) fail('一次最多导入 5000 行');
+    const parsed = rowsIn.map((r: any, i: number) => {
+      const workerNo = s(r?.workerNo ?? r?.worker_no ?? r?.['工号'], 64);
+      const actual = num(r?.actualReward ?? r?.actual_reward ?? r?.['实际奖励']);
+      if (!workerNo) fail(`第 ${i + 1} 行缺少工号`);
+      if (!Number.isFinite(actual) || actual < 0) fail(`第 ${i + 1} 行实际奖励不正确`);
+      return {
+        workerNo,
+        operatorName: s(r?.operatorName ?? r?.operator_name ?? r?.['运营商'], 255),
+        storeName: s(r?.storeName ?? r?.store_name ?? r?.['门店'], 255),
+        actual: round2(actual),
+      };
+    });
+    const result = await db.transaction(async (tx) => {
+      const rewards = await tx
+        .select()
+        .from(carrierRewards)
+        .where(and(eq(carrierRewards.tenantId, tid), eq(carrierRewards.month, month)));
+      const targetIds = [...new Set(rewards.map((r: any) => r.targetId))];
+      const targets = targetIds.length
+        ? await tx.select().from(carrierTargets).where(inArray(carrierTargets.id, targetIds))
+        : [];
+      const targetById = new Map(targets.map((t: any) => [t.id, t]));
+      const names = await storeNameMap(tid);
+      let matched = 0;
+      let unmatched = 0;
+      let duplicated = 0;
+      let overwritten = 0;
+      const seenRewardIds = new Set<string>();
+      for (const p of parsed) {
+        const cands = rewards.filter((r: any) => {
+          if (r.workerNo !== p.workerNo) return false;
+          if (p.operatorName && (targetById.get(r.targetId)?.operatorName ?? '') !== p.operatorName) return false;
+          if (p.storeName && (r.storeId ? names.get(r.storeId) ?? '' : '') !== p.storeName) return false;
+          return true;
+        });
+        if (cands.length !== 1) {
+          unmatched += 1;
+          continue;
+        }
+        const rw: any = cands[0];
+        if (seenRewardIds.has(rw.id)) {
+          duplicated += 1;
+          continue;
+        }
+        seenRewardIds.add(rw.id);
+        if (rw.actualReward != null) overwritten += 1;
+        await tx.update(carrierRewards).set({ actualReward: String(p.actual) }).where(eq(carrierRewards.id, rw.id));
+        rw.actualReward = String(p.actual);
+        matched += 1;
+      }
+      return { total: parsed.length, matched, unmatched, duplicated, overwritten };
     });
     return res.json(result);
   }),

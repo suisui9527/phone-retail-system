@@ -556,6 +556,7 @@ function FlashSection(_props: { toast: (m: string) => void }) {
           { label: '原价', num: true, render: (r) => yuanOf(r, 'orig_price_cents', 'origPriceYuan') },
           { label: '抢购价', num: true, render: (r) => yuanOf(r, 'flash_price_cents', 'flashPriceYuan') },
           { label: '剩余', render: (r) => String(num(r, 'remaining_qty', 'remainingQty')) },
+          { label: '积分抵扣', render: (r) => (r.allowPoints ? '允许' : '不允许') },
           { label: '时间', render: (r) => `${dt(str(r, 'start_at', 'startAt'))} ~ ${dt(str(r, 'end_at', 'endAt'))}` },
           { label: '阶段', render: (r) => <Tag text={ACT_STAGE[str(r, 'stage')] || str(r, 'stage') || '—'} tone={str(r, 'stage') === 'active' ? 'green' : 'amber'} /> },
           {
@@ -622,6 +623,7 @@ function FlashForm(props: { onClose: () => void; onSaved: () => void }) {
   const [startAt, setStartAt] = useState('');
   const [endAt, setEndAt] = useState('');
   const [totalQty, setTotalQty] = useState('');
+  const [allowPoints, setAllowPoints] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -649,7 +651,7 @@ function FlashForm(props: { onClose: () => void; onSaved: () => void }) {
     try {
       await apiRaw.post('/api/marketing/save-flash-sale', {
         productId, flashPriceYuan: p, startAtMs: s, endAtMs: en,
-        totalQty: Number(totalQty) || 0, perMemberLimit: 0,
+        totalQty: Number(totalQty) || 0, perMemberLimit: 0, allowPoints,
       });
       props.onSaved();
     } catch (err) {
@@ -690,6 +692,12 @@ function FlashForm(props: { onClose: () => void; onSaved: () => void }) {
             <label>结束时间 *</label>
             <input className="input" type="datetime-local" value={endAt} onChange={(e) => setEndAt(e.target.value)} />
           </div>
+        </div>
+        <div className="field">
+          <label>
+            <input type="checkbox" checked={allowPoints} onChange={(e) => setAllowPoints(e.target.checked)} />{' '}
+            允许使用积分抵扣（默认不允许：抢购金额不计入积分抵扣）
+          </label>
         </div>
         <div className="form-actions">
           <button className="btn" type="button" onClick={props.onClose}>取消</button>

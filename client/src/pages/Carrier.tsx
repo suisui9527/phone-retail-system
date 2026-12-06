@@ -1057,6 +1057,33 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
       toast(errMsg(e));
     }
   };
+  /* 达量实际奖励导入（第三十批）：运营商回盘按工号导入实际奖励，回写后显示预估/实际差异与匹配状态 */
+  const onRewardReconFile = async (f: File | undefined) => {
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      const wb = XLSX.read(buf, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const json = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+      const rows = json
+        .map((r) => ({
+          workerNo: String(r['工号'] ?? r['workerNo'] ?? r['worker_no'] ?? '').trim(),
+          operatorName: String(r['运营商'] ?? r['operatorName'] ?? '').trim() || undefined,
+          storeName: String(r['门店'] ?? r['storeName'] ?? '').trim() || undefined,
+          actualReward: Number(r['实际奖励'] ?? r['actualReward'] ?? r['actual_reward']),
+        }))
+        .filter((r) => r.workerNo);
+      if (!rows.length) {
+        toast('文件中没有读到有效行（需要列：工号、实际奖励）');
+        return;
+      }
+      const res = await apiRaw.post<R>('/api/carrier/import-carrier-reward-recon', { month, rows });
+      toast(`达量对账导入完成：共 ${num(res, 'total')} 行，匹配 ${num(res, 'matched')}，未匹配 ${num(res, 'unmatched')}`);
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
   /* 启停走 save 接口：带上该行现有全部字段，只翻转 active（save 支持带 id 更新） */
   const toggleScheme = async (r: R) => {
     const next = r.active === false;
@@ -1243,7 +1270,23 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         ]}
         rows={targets}
       />
-      <h2 className="section-title">达量奖励</h2>
+      <div className="toolbar" style={{ marginTop: 8 }}>
+        <h2 className="section-title" style={{ margin: 0 }}>达量奖励</h2>
+        <div className="spacer" />
+        <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
+          导入实际奖励（Excel/CSV）
+          <input
+            type="file"
+            accept=".xlsx,.xls,.csv"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              void onRewardReconFile(e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+        </label>
+        <span className="muted small">按所选月份 + 工号匹配（可带运营商/门店列缩小范围）；列需含「工号」「实际奖励」。</span>
+      </div>
       <Tbl
         loading={loading}
         emptyText="暂无达量奖励。"
@@ -1251,6 +1294,9 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           { label: '月份', render: (r) => str(r, 'month') || '—' },
           { label: '工号', render: (r) => str(r, 'worker_no', 'workerNo') || '—' },
           { label: '奖励金额', num: true, render: (r) => yuanOf(r, 'reward_cents', 'rewardYuan') },
+          { label: '实际奖励', num: true, render: (r) => (r.actual_reward_cents == null ? '—' : yuanOf(r, 'actual_reward_cents')) },
+          { label: '差异', num: true, render: (r) => (r.reward_diff_cents == null ? '—' : yuanOf(r, 'reward_diff_cents')) },
+          { label: '匹配状态', render: (r) => <Tag text={str(r, 'reward_match_status') || '未匹配'} tone={str(r, 'reward_match_status') === '已匹配' ? 'green' : 'amber'} /> },
           { label: '状态', render: (r) => <Tag text={str(r, 'status') === 'paid' ? '已发放' : '待发放'} tone={str(r, 'status') === 'paid' ? 'green' : 'amber'} /> },
           {
             label: '操作',
