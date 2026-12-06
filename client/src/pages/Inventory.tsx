@@ -5,12 +5,13 @@ import api, {
   type Movement,
   type Product,
   type Purchase,
+  type SerialTraceResult,
   type StockRow,
   type Store,
 } from '../api';
 import { Empty, Modal } from '../components/ui';
 
-type SubTab = 'stock' | 'purchase' | 'transfer' | 'movements' | 'purchases';
+type SubTab = 'stock' | 'purchase' | 'transfer' | 'movements' | 'purchases' | 'trace';
 
 function isSerialManaged(p: Product): boolean {
   return p.serialManaged === true || p.hasSerial === true;
@@ -39,6 +40,7 @@ export default function InventoryPage(props: {
         <button type="button" className={tab === 'transfer' ? 'active' : ''} onClick={() => setTab('transfer')}>门店调拨</button>
         <button type="button" className={tab === 'movements' ? 'active' : ''} onClick={() => setTab('movements')}>流水台账</button>
         <button type="button" className={tab === 'purchases' ? 'active' : ''} onClick={() => setTab('purchases')}>入库单</button>
+        <button type="button" className={tab === 'trace' ? 'active' : ''} onClick={() => setTab('trace')}>串码轨迹</button>
       </div>
 
       {tab === 'stock' && <StockTab storeId={storeId} concreteStoreId={concreteStoreId} toast={toast} />}
@@ -50,6 +52,7 @@ export default function InventoryPage(props: {
       )}
       {tab === 'movements' && <MovementsTab storeId={storeId} />}
       {tab === 'purchases' && <PurchasesTab storeId={storeId} />}
+      {tab === 'trace' && <SerialTraceTab />}
     </div>
   );
 }
@@ -736,6 +739,145 @@ function PurchasesTab(props: { storeId: string }) {
           })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/* ---------------- 串码轨迹 ---------------- */
+
+const TRACE_TYPE_LABEL: Record<string, string> = {
+  purchase: '采购入库',
+  transfer_out: '调拨出',
+  transfer_in: '调拨入',
+  sale: '销售出库',
+  void: '订单作废',
+  stocktake: '盘点',
+  opening: '期初导入',
+  import: '转入建档',
+  dist_out: '分销出库',
+  dist_return: '分销退货',
+  dist_exchange_in: '分销换货退回',
+  dist_exchange_out: '分销换货换出',
+  aftersales: '售后',
+};
+
+function fmtTraceTime(isoStr: string): string {
+  if (!isoStr) return '—';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr;
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function SerialTraceTab() {
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState<SerialTraceResult | null>(null);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const q = input.trim();
+    if (!q) {
+      setError('请输入串码（IMEI）');
+      return;
+    }
+    setLoading(true);
+    setError('');
+    setResult(null);
+    try {
+      const r = await api.serialTrace(q);
+      setResult(r);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '查询失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const p = result?.profile;
+
+  return (
+    <div>
+      <form className="toolbar" onSubmit={submit}>
+        <input
+          className="input"
+          style={{ minWidth: 260 }}
+          placeholder="输入串码 / IMEI 后点查询"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+        />
+        <button className="btn btn-red" type="submit" disabled={loading}>
+          {loading ? '查询中…' : '查询'}
+        </button>
+      </form>
+
+      {error && <div className="error-box">{error}</div>}
+      {!error && !result && !loading && <Empty text="输入任意一台机的串码，就能看到它从入库到售出、售后的全程轨迹。" />}
+
+      {p && (
+        <>
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="inline-row" style={{ marginBottom: 10 }}>
+              <span className="bold" style={{ fontSize: 16 }}>{p.product_name || '—'}</span>
+              <span className={p.status === 'sold' ? 'tag tag-red' : 'tag tag-green'}>{p.status_label}</span>
+            </div>
+            <div className="trace-profile">
+              <div>
+                <div className="trace-k">串码</div>
+                <div>{p.serial}</div>
+              </div>
+              <div>
+                <div className="trace-k">当前门店</div>
+                <div>{p.store_name || '—'}</div>
+              </div>
+              <div>
+                <div className="trace-k">入库时间</div>
+                <div>{fmtTraceTime(p.created_at)}</div>
+              </div>
+              <div>
+                <div className="trace-k">来源采购</div>
+                <div>{p.purchase_id ? `${p.purchase_supplier || '采购单'}${p.purchase_at ? ` · ${fmtTraceTime(p.purchase_at)}` : ''}` : '—'}</div>
+              </div>
+              {p.status === 'sold' && (
+                <>
+                  <div>
+                    <div className="trace-k">售出订单</div>
+                    <div>{p.order_no || '—'}</div>
+                  </div>
+                  <div>
+                    <div className="trace-k">售出时间</div>
+                    <div>{p.sold_at ? fmtTraceTime(p.sold_at) : '—'}</div>
+                  </div>
+                  <div>
+                    <div className="trace-k">购买会员</div>
+                    <div>{p.buyer_name || '—'}</div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          <h2 className="section-title">全程轨迹</h2>
+          {result.timeline.length === 0 ? (
+            <Empty text="暂无轨迹记录。" />
+          ) : (
+            <div className="trace-list">
+              {result.timeline.map((ev, i) => (
+                <div className="trace-item" key={i}>
+                  <div className="inline-row">
+                    <span className="bold">{TRACE_TYPE_LABEL[ev.type] ?? ev.type}</span>
+                    {ev.store_name && <span className="tag">{ev.store_name}</span>}
+                    {ev.ref_label && <span className="small muted">{ev.ref_label}</span>}
+                  </div>
+                  <div className="small muted" style={{ marginTop: 2 }}>{fmtTraceTime(ev.time)}</div>
+                  {ev.remark && <div style={{ marginTop: 2 }}>{ev.remark}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

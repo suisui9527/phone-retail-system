@@ -8,19 +8,25 @@
  * 恒为 0 的量：调拨在途 / 采购在途——采购与调拨即时到账、无在途单据，接口如实返回 0。
  * 记账统一走 postFlow（common.ts 占位实现，财务模块落地前调用会抛错并回滚事务，见文档说明）。
  */
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, like, or, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { assertStoreInTenant, num, requireAuth, round2 } from '../auth';
 import { db } from '../db';
 import {
+  asOrders,
+  distOrders,
   invPriorityMarks,
   invPriorityRules,
   logisticsOrders,
+  members,
+  orders,
   products,
+  purchases,
   safetyStockConfigs,
   safetyStockHistory,
   serials,
   stock,
+  stockMovements,
   stores,
 } from '../db/schema';
 import { fail, postFlow, tenant, wrap } from './common';
@@ -106,6 +112,176 @@ inventoryExtRouter.get(
     }));
     units.sort((a, b) => Number(b.priority) - Number(a.priority) || b.age_days - a.age_days);
     return res.json({ imeis: units.map((u) => u.serial), units });
+  }),
+);
+
+/* ---------------- 串码轨迹 ----------------
+ * 数据来源：stock_movements.serial（核心路径采购/调拨/销售均逐台写入；
+ * 作废流水的 serial 可能是同单多串码逗号拼接，这里用 LIKE 兜住拼接情形）。
+ * 个别模块（分销出库、以旧换新售出、待备货采购/调拨）的流水未带串码，
+ * 故用 serials 档案 + 关联单据补「入库 / 售出」两个锚点事件，避免轨迹断头。
+ */
+const AS_KIND_LABEL: Record<string, string> = { repair: '维修', return: '退货', exchange: '换货' };
+const AS_STATUS_LABEL: Record<string, string> = {
+  pending_check: '待检测', pending_quote: '待报价', pending_repair: '待维修',
+  repairing: '维修中', pending_pickup: '待取机', done: '已完成', cancelled: '已取消',
+};
+
+inventoryExtRouter.get(
+  '/inventory/serial-trace',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const serial = s(req.query.serial);
+    if (!serial) fail('请输入串码');
+    const rows = await db
+      .select()
+      .from(serials)
+      .where(and(eq(serials.tenantId, tid), eq(serials.serial, serial)))
+      .limit(1);
+    if (!rows.length) fail(`未找到串码「${serial}」的档案，请确认该串码已在本商户入库`, 404);
+    const rec = rows[0];
+    const names = await storeNames(tid);
+
+    const prodRows = await db.select().from(products).where(eq(products.id, rec.productId)).limit(1);
+    const productName = prodRows.length ? prodRows[0].name : '';
+
+    let purchase: any = null;
+    if (rec.purchaseId) {
+      const pr = await db.select().from(purchases).where(eq(purchases.id, rec.purchaseId)).limit(1);
+      if (pr.length) purchase = pr[0];
+    }
+    let saleOrder: any = null;
+    let buyerName = '';
+    if (rec.orderId) {
+      const orows = await db.select().from(orders).where(eq(orders.id, rec.orderId)).limit(1);
+      if (orows.length) {
+        saleOrder = orows[0];
+        if (saleOrder.memberId) {
+          const mr = await db.select().from(members).where(eq(members.id, saleOrder.memberId)).limit(1);
+          if (mr.length) buyerName = mr[0].name;
+        }
+      }
+    }
+
+    const esc = serial.replace(/[\\%_]/g, (c) => `\\${c}`);
+    const mvs = await db
+      .select()
+      .from(stockMovements)
+      .where(
+        and(
+          eq(stockMovements.tenantId, tid),
+          or(
+            eq(stockMovements.serial, serial),
+            like(stockMovements.serial, `${esc},%`),
+            like(stockMovements.serial, `%,${esc}`),
+            like(stockMovements.serial, `%,${esc},%`),
+          ),
+        ),
+      )
+      .orderBy(asc(stockMovements.createdAt));
+
+    const refIds = [...new Set(mvs.map((m) => m.refId).filter(Boolean) as string[])];
+    const refLabel = new Map<string, string>();
+    if (refIds.length) {
+      const [oRows, pRows, aRows, dRows] = await Promise.all([
+        db.select().from(orders).where(inArray(orders.id, refIds)),
+        db.select().from(purchases).where(inArray(purchases.id, refIds)),
+        db.select().from(asOrders).where(inArray(asOrders.id, refIds)),
+        db.select().from(distOrders).where(inArray(distOrders.id, refIds)),
+      ]);
+      for (const o of oRows) refLabel.set(o.id, `订单 ${o.orderNo}`);
+      for (const p of pRows) refLabel.set(p.id, p.supplier ? `采购单 · ${p.supplier}` : '采购单');
+      for (const a of aRows) refLabel.set(a.id, `售后单 ${a.orderNo}`);
+      for (const d of dRows) refLabel.set(d.id, `分销单 ${d.orderNo}`);
+    }
+
+    type TraceEvent = { time: string; ts: number; type: string; store_name: string; ref_label: string; remark: string };
+    const events: TraceEvent[] = mvs.map((m) => ({
+      time: iso(m.createdAt),
+      ts: m.createdAt ? new Date(m.createdAt).getTime() : 0,
+      type: m.type,
+      store_name: names.get(m.storeId) ?? '',
+      ref_label: m.refId ? refLabel.get(m.refId) ?? '' : '',
+      remark: m.remark ?? '',
+    }));
+
+    const hasInbound = events.some((e) => e.type === 'purchase' || e.type === 'import' || e.type === 'opening');
+    if (!hasInbound) {
+      events.push({
+        time: iso(rec.createdAt),
+        ts: rec.createdAt ? new Date(rec.createdAt).getTime() : 0,
+        type: purchase ? 'purchase' : 'import',
+        store_name: names.get(purchase ? purchase.storeId : rec.storeId) ?? '',
+        ref_label: purchase ? (purchase.supplier ? `采购单 · ${purchase.supplier}` : '采购单') : '',
+        remark: '串码建档',
+      });
+    }
+    const hasSale = events.some((e) => e.type === 'sale' || e.type === 'dist_out');
+    if (rec.status === 'sold' && saleOrder && !hasSale) {
+      events.push({
+        time: iso(saleOrder.createdAt),
+        ts: saleOrder.createdAt ? new Date(saleOrder.createdAt).getTime() : 0,
+        type: 'sale',
+        store_name: names.get(saleOrder.storeId) ?? '',
+        ref_label: `订单 ${saleOrder.orderNo}`,
+        remark: '销售出库',
+      });
+    }
+
+    const asRows = await db
+      .select()
+      .from(asOrders)
+      .where(and(eq(asOrders.tenantId, tid), or(eq(asOrders.imei, serial), eq(asOrders.exchangeImei, serial))))
+      .orderBy(asc(asOrders.createdAt));
+    for (const a of asRows) {
+      const exchangeOut = a.exchangeImei === serial && a.imei !== serial;
+      events.push({
+        time: iso(a.createdAt),
+        ts: a.createdAt ? new Date(a.createdAt).getTime() : 0,
+        type: 'aftersales',
+        store_name: names.get(a.storeId) ?? '',
+        ref_label: `售后单 ${a.orderNo}`,
+        remark: [
+          AS_KIND_LABEL[a.kind] ?? a.kind,
+          AS_STATUS_LABEL[a.status] ?? a.status,
+          exchangeOut ? '作为换货机换出' : '',
+          a.faultDesc ? `故障：${a.faultDesc}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      });
+    }
+
+    events.sort((a, b) => a.ts - b.ts);
+
+    return res.json({
+      found: true,
+      profile: {
+        serial: rec.serial,
+        product_id: rec.productId,
+        product_name: productName,
+        store_id: rec.storeId,
+        store_name: names.get(rec.storeId) ?? '',
+        status: rec.status,
+        status_label: rec.status === 'sold' ? '已售出' : '在库',
+        created_at: iso(rec.createdAt),
+        purchase_id: rec.purchaseId ?? null,
+        purchase_supplier: purchase ? purchase.supplier ?? '' : null,
+        purchase_at: purchase ? iso(purchase.createdAt) : null,
+        order_id: rec.orderId ?? null,
+        order_no: saleOrder ? saleOrder.orderNo : null,
+        sold_at: saleOrder ? iso(saleOrder.createdAt) : null,
+        buyer_name: buyerName || null,
+      },
+      timeline: events.map((e) => ({
+        time: e.time,
+        type: e.type,
+        store_name: e.store_name,
+        ref_label: e.ref_label,
+        remark: e.remark,
+      })),
+    });
   }),
 );
 

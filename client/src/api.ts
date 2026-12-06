@@ -163,6 +163,38 @@ export interface Movement {
   [key: string]: unknown;
 }
 
+export interface SerialTraceProfile {
+  serial: string;
+  product_id: string;
+  product_name: string;
+  store_id: string;
+  store_name: string;
+  status: string;
+  status_label: string;
+  created_at: string;
+  purchase_id: string | null;
+  purchase_supplier: string | null;
+  purchase_at: string | null;
+  order_id: string | null;
+  order_no: string | null;
+  sold_at: string | null;
+  buyer_name: string | null;
+}
+
+export interface SerialTraceEvent {
+  time: string;
+  type: string;
+  store_name: string;
+  ref_label: string;
+  remark: string;
+}
+
+export interface SerialTraceResult {
+  found: boolean;
+  profile: SerialTraceProfile;
+  timeline: SerialTraceEvent[];
+}
+
 export interface DashboardData {
   todaySales: number;
   todayOrders: number;
@@ -335,6 +367,8 @@ export const api = {
     get<Movement[]>(
       `/api/movements?storeId=${encodeURIComponent(storeId)}${productId ? `&productId=${encodeURIComponent(productId)}` : ''}`,
     ),
+  serialTrace: (serial: string) =>
+    get<SerialTraceResult>(`/api/inventory/serial-trace?serial=${encodeURIComponent(serial)}`),
 
   // ---- 导入 ----
   importCsv: (type: 'products' | 'members' | 'stock', body: { storeId?: string; csv: string }) =>
