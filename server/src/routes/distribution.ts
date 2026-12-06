@@ -28,7 +28,7 @@ import {
   stores,
   tenants,
 } from '../db/schema';
-import { express, fail, num, postFlow, round2, tenant, wrap, writeOpLog } from './common';
+import { assertSerialSellable, express, fail, num, postFlow, round2, tenant, wrap, writeOpLog } from './common';
 
 export const distributionRouter = express.Router();
 distributionRouter.use(requireAuth);
@@ -570,6 +570,8 @@ distributionRouter.post(
             ),
           );
         if (serialRows.length !== allImeis.length) fail('有串号不在本店库存中，请重新选择');
+        // 可售校验（第二十八批）：与 POS 同口径，业务态隔离/陈列机禁售的串码不能分销出库
+        for (const sr of serialRows) await assertSerialSellable(tx, tid, sr);
         const serialProduct = new Map(serialRows.map((x: any) => [x.serial, x.productId]));
         for (const item of items) {
           const imeis = Array.isArray(item.imeis) ? item.imeis : [];
@@ -1008,6 +1010,8 @@ distributionRouter.post(
           .limit(1);
         if (!outRows.length) fail(`串号 ${outImei} 不在本店库存中`);
         outSerial = outRows[0];
+        // 可售校验（第二十八批）：换出的新机同样受业务态隔离/陈列机禁售约束
+        await assertSerialSellable(tx, tid, outSerial);
       } else if (outImei) {
         fail(`「${outProduct.name}」不是串号商品，不用填串号`);
       }

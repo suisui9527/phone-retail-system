@@ -396,6 +396,23 @@ export async function setSerialBizStatus(
   });
 }
 
+/** 串码可售校验（第二十八批复盘补齐）：与 POS 结账同口径——
+ *  biz_status 非空（售后中/在途/退货中/已报损）一律拦截；陈列机禁售开关打开时陈列机拦截。
+ *  供分销出库/分销换货换出/以旧换新等非 POS 售卖通道共用，避免被隔离的机器从旁路售出
+ *  （此前这些通道只查 status='in_stock'，能把退货隔离机、在途锁定机直接卖掉）。 */
+export async function assertSerialSellable(q: any, tid: string, row: any): Promise<void> {
+  const biz = row.bizStatus ?? '';
+  if (biz) {
+    if (biz === 'aftersales') {
+      fail(`串码 ${row.serial} 是退货/售后待处理机器，暂不能销售；退货机请先做「退货机转库存」确认后再销售`);
+    }
+    fail(`串码 ${row.serial} 当前状态为「${serialStatusLabel(row.status, biz)}」，暂不能销售`);
+  }
+  if ((row.unitType ?? 'sale') === 'display' && (await displayNoSale(q, tid))) {
+    fail(`串码 ${row.serial} 是陈列机，商户已设置禁止销售陈列机；如需出售请先转回销售机`);
+  }
+}
+
 /** 商户级键值配置读取（tenant_settings）。 */
 export async function getTenantSettingValue(q: any, tid: string, key: string): Promise<string> {
   const rows = await q.select().from(tenantSettings).where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, key))).limit(1);

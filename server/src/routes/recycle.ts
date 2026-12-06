@@ -13,6 +13,8 @@ import { ilike, inArray, or } from 'drizzle-orm';
 import { assertStoreInTenant, requireAuth, requireSuper } from '../auth';
 import {
   finBills,
+  memberBalanceFlows,
+  memberPointsFlows,
   members,
   orderItems,
   orders,
@@ -39,6 +41,7 @@ import {
 import {
   and,
   assertSerialFormat,
+  assertSerialSellable,
   assertSerialsNotArchived,
   db,
   desc,
@@ -873,6 +876,8 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
       eq(serials.storeId, storeId), eq(serials.status, 'in_stock'), inArray(serials.serial, imeis),
     ));
     if (serialRows.length !== imeis.length) return err(res, 400, '有串号不在本店库存中，请重新选择');
+    // 可售校验（第二十八批）：与 POS 同口径，业务态隔离/陈列机禁售的串码不能以旧换新售出
+    for (const sr of serialRows) await assertSerialSellable(db, tid, sr);
   }
   const priceYuanOf = (it: any): number => (it.priceCents != null ? centsToYuan(it.priceCents) : yuan(it.price));
   const subtotal = round2(items.reduce((a, i) => a + priceYuanOf(i) * i.qty, 0));
@@ -950,6 +955,26 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
         balance: String(round2(yuan(member.balance) - balanceUsed)),
         totalSpent: String(round2(yuan(member.totalSpent) + payable)),
       }).where(eq(members.id, member.id));
+      // 积分/储值流水（第二十八批补齐）：以旧换新此前只改会员行不留痕
+      if (pointsToUse > 0) {
+        await tx.insert(memberPointsFlows).values({
+          tenantId: tid, memberId: member.id, delta: -pointsToUse,
+          balanceAfter: member.points - pointsToUse, source: '消费抵扣', note: `以旧换新抵扣 · 订单 ${orderNo}`,
+        });
+      }
+      if (pointsEarned > 0) {
+        await tx.insert(memberPointsFlows).values({
+          tenantId: tid, memberId: member.id, delta: pointsEarned,
+          balanceAfter: Math.max(0, member.points - pointsToUse + pointsEarned), source: '消费赠送', note: `以旧换新赠送积分 · 订单 ${orderNo}`,
+        });
+      }
+      if (balanceUsed > 0) {
+        await tx.insert(memberBalanceFlows).values({
+          tenantId: tid, memberId: member.id, delta: String(round2(-balanceUsed)),
+          principal: String(round2(-balanceUsed)), gift: '0',
+          balanceAfter: String(round2(yuan(member.balance) - balanceUsed)), source: 'consume', note: `以旧换新余额消费 · 订单 ${orderNo}`,
+        });
+      }
     }
     await tx.insert(recycleStock).values({
       tenantId: tid, storeId, recycleOrderId: recycleOrder.id,

@@ -31,6 +31,7 @@ import {
   finFlows,
   memberBalanceFlows,
   memberMultiplierEvents,
+  memberPointsFlows,
   memberRechargeRules,
   memberTiers,
   members,
@@ -1575,6 +1576,29 @@ async function writeBalanceFlow(
   });
 }
 
+/** 积分流水（第二十八批补齐）：此前只有任务奖励写 member_points_flows，
+ *  销售抵扣/赠送、作废/退货冲回、手工调整都只改 members.points 不留痕，会员积分明细查不到主线变动。
+ *  delta 为实际变动（可正可负），balanceAfter 为变动后的积分余额。 */
+async function writePointsFlow(
+  tx: any,
+  tid: string,
+  memberId: string,
+  delta: number,
+  balanceAfter: number,
+  source: string,
+  note: string,
+) {
+  if (!delta) return;
+  await tx.insert(memberPointsFlows).values({
+    tenantId: tid,
+    memberId,
+    delta: Math.trunc(delta),
+    balanceAfter: Math.trunc(balanceAfter),
+    source,
+    note,
+  });
+}
+
 /* 采购入库执行（第八批抽出共用）：写明细、调库存、串码建档 + 逐台流水。
  * 普通入库立即调用；门店账号提交的待审核单在审核通过时调用同一函数。 */
 async function executePurchaseInbound(tx: any, tid: string, pur: any, items: any[]) {
@@ -1692,10 +1716,13 @@ router.post(
     if (pur.status !== 'pending') return err(res, 400, '只有待审核的采购单可以审核');
     const approve = (req.body || {}).approve !== false;
     if (!approve) {
-      await db
+      // 条件更新（第二十八批）：仅待审核可驳回，防并发重复处理
+      const flipped = await db
         .update(purchases)
         .set({ status: 'rejected', auditedBy: req.user!.accountId, auditedAt: new Date() })
-        .where(eq(purchases.id, pur.id));
+        .where(and(eq(purchases.id, pur.id), eq(purchases.status, 'pending')))
+        .returning({ id: purchases.id });
+      if (!flipped.length) return err(res, 400, '该采购单已被审核处理，请刷新后重试');
       return res.json({ ok: true, status: 'rejected' });
     }
     const itemRows = await db.select().from(purchaseItems).where(eq(purchaseItems.purchaseId, pur.id));
@@ -1709,6 +1736,13 @@ router.post(
     const recheck = await validatePurchaseItems(tid, items.map((i) => ({ ...i })));
     if (recheck) return err(res, 400, `审核未通过：${recheck}`);
     await db.transaction(async (tx) => {
+      // 幂等（第二十八批）：事务内先按「待审核」条件抢占状态，并发重复审核时第二个事务抢不到、整单回滚，防重复入库
+      const flipped = await tx
+        .update(purchases)
+        .set({ status: 'done', auditedBy: req.user!.accountId, auditedAt: new Date() })
+        .where(and(eq(purchases.id, pur.id), eq(purchases.status, 'pending')))
+        .returning({ id: purchases.id });
+      if (!flipped.length) fail('该采购单已被审核处理，请刷新后重试');
       // 入库只写库存/串码/流水（明细行已存在，不重复插入）
       for (const it of items) {
         const ss: string[] = Array.isArray(it.serials) ? it.serials : [];
@@ -2109,6 +2143,13 @@ router.post(
     const pr = await db.select().from(products).where(eq(products.id, o.productId)).limit(1);
     const serialList = parseSerialList(o.serials);
     await db.transaction(async (tx) => {
+      // 幂等（第二十八批）：先按「待确认」条件抢占状态，防并发重复确认导致数量商品重复调拨
+      const flipped = await tx
+        .update(transferOrders)
+        .set({ status: 'confirmed', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(and(eq(transferOrders.id, o.id), eq(transferOrders.status, 'pending')))
+        .returning({ id: transferOrders.id });
+      if (!flipped.length) fail('该调拨单已被确认处理，请刷新后重试');
       await executeTransfer(tx, tid, {
         fromStoreId: o.fromStoreId,
         toStoreId: o.toStoreId,
@@ -2320,6 +2361,13 @@ router.post(
     const pr = await db.select().from(products).where(eq(products.id, o.productId)).limit(1);
     const serialList = parseSerialList(o.serials);
     await db.transaction(async (tx) => {
+      // 幂等（第二十八批）：先按「待确认」条件抢占状态，防并发重复确认导致数量商品重复退库
+      const flipped = await tx
+        .update(returnOrders)
+        .set({ status: 'confirmed', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(and(eq(returnOrders.id, o.id), eq(returnOrders.status, 'pending')))
+        .returning({ id: returnOrders.id });
+      if (!flipped.length) fail('该退库单已被确认处理，请刷新后重试');
       await executeTransfer(tx, tid, {
         fromStoreId: o.fromStoreId,
         toStoreId: o.toStoreId,
@@ -2571,6 +2619,13 @@ router.post(
     const items = await db.select().from(purchaseReturnItems).where(eq(purchaseReturnItems.returnId, doc.id));
     if (!items.length) return err(res, 400, '退货明细为空');
     await db.transaction(async (tx) => {
+      // 幂等（第二十八批）：先按「待确认」条件抢占状态，防并发重复确认导致数量商品重复出库/重复记退款流水
+      const flipped = await tx
+        .update(purchaseReturns)
+        .set({ status: 'done', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(and(eq(purchaseReturns.id, doc.id), eq(purchaseReturns.status, 'pending')))
+        .returning({ id: purchaseReturns.id });
+      if (!flipped.length) fail('该采购退货单已被处理，请刷新后重试');
       for (const it of items) {
         const ss = parseSerialList(it.serials);
         if (ss.length) {
@@ -2858,6 +2913,13 @@ router.post(
     const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
     const prodById = new Map(prodRows.map((p) => [p.id, p]));
     await db.transaction(async (tx) => {
+      // 幂等（第二十八批）：先按「待审核」条件抢占状态，防并发重复确认导致差异被重复调账
+      const flipped = await tx
+        .update(stocktakeOrders)
+        .set({ status: 'confirmed', auditedBy: req.user!.accountId, auditedAt: new Date() })
+        .where(and(eq(stocktakeOrders.id, o.id), eq(stocktakeOrders.status, 'pending')))
+        .returning({ id: stocktakeOrders.id });
+      if (!flipped.length) fail('该盘点单已被确认处理，请刷新后重试');
       for (const it of items) {
         const p = prodById.get(it.productId);
         if (!p) continue;
@@ -3316,6 +3378,13 @@ router.post(
         if (isBalancePay(payMethod) && cashDue > 0) {
           await writeBalanceFlow(tx, tid, member.id, -cashDue, -cashDue, 0, newBalance, 'consume', `收银消费 · 订单 ${no}`);
         }
+        // 积分流水（第二十八批）：抵扣与赠送分行记录，余额衔接
+        if (ptsUsed > 0) {
+          await writePointsFlow(tx, tid, member.id, -ptsUsed, member.points - ptsUsed, '消费抵扣', `收银抵扣 · 订单 ${no}`);
+        }
+        if (pointsEarned > 0) {
+          await writePointsFlow(tx, tid, member.id, pointsEarned, Math.max(0, member.points - ptsUsed + pointsEarned), '消费赠送', `消费赠送积分 · 订单 ${no}`);
+        }
       }
       if (memberCouponId) await markMemberCouponUsed(tx, String(memberCouponId), o.id);
       if (bookingId) {
@@ -3399,6 +3468,9 @@ router.post(
           if (balBack > 0) {
             await writeBalanceFlow(tx, tid, o.memberId, balBack, balBack, 0, newBal, 'refund', `订单作废退回余额 · ${o.orderNo}`);
           }
+          // 积分流水（第二十八批）：作废冲回按实际净变动记一行
+          const voidNewPoints = Math.max(0, m[0].points + o.pointsUsed - o.pointsEarned);
+          await writePointsFlow(tx, tid, o.memberId, voidNewPoints - m[0].points, voidNewPoints, '订单作废冲回', `订单作废 · ${o.orderNo}`);
         }
       }
       // 1. 反向冲流水：冲回本单收银时记的入账流水（余额支付的纯记账流水一并冲回）
@@ -3702,6 +3774,9 @@ router.post(
           if (balPay && cashRefund > 0) {
             await writeBalanceFlow(tx, tid, o.memberId, cashRefund, cashRefund, 0, newBal, 'refund', `部分退货退款回充 · ${no}`);
           }
+          // 积分流水（第二十八批）：部分退货冲回按实际净变动记一行
+          const retNewPoints = Math.max(0, m[0].points + pointsUsedBack - pointsEarnedBack);
+          await writePointsFlow(tx, tid, o.memberId, retNewPoints - m[0].points, retNewPoints, '退货冲回', `部分退货 · ${no}`);
         }
       }
       if (cashRefund > 0) {
@@ -3849,6 +3924,14 @@ router.patch(
       })
       .where(eq(members.id, req.params.id))
       .returning();
+    // 直改留痕（第二十八批）：手工改积分/余额必须同步写流水，否则两本账查不到变动来源
+    if (points !== undefined && Number(points) !== rows[0].points) {
+      await writePointsFlow(db, tid, req.params.id, Number(points) - rows[0].points, Number(points), '手工调整', '会员档案手工调整积分');
+    }
+    if (balance !== undefined && round2(num(balance)) !== round2(num(rows[0].balance))) {
+      const d = round2(num(balance) - num(rows[0].balance));
+      await writeBalanceFlow(db, tid, req.params.id, d, d, 0, round2(num(balance)), 'adjust', '会员档案手工调整余额');
+    }
     return res.json({ ...m, balance: num(m.balance), totalSpent: num(m.totalSpent) });
   }),
 );
