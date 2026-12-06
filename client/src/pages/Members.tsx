@@ -587,6 +587,8 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
   const [tiers, setTiers] = useState<MemberTier[]>([]);
   const [rules, setRules] = useState<MemberRechargeRule[]>([]);
   const [rate, setRate] = useState('100');
+  const [maxPct, setMaxPct] = useState('');
+  const [maxYuan, setMaxYuan] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [newTier, setNewTier] = useState({ name: '', threshold: '', multiplier: '1' });
@@ -601,6 +603,8 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
       setTiers(t);
       setRules(r);
       setRate(String(s.points_per_yuan_off || 100));
+      setMaxPct(s.points_max_pct != null ? String(s.points_max_pct) : '');
+      setMaxYuan(s.points_max_yuan != null ? String(s.points_max_yuan) : '');
       const e: Record<string, { threshold: string; multiplier: string }> = {};
       for (const x of t) e[x.id] = { threshold: String(x.threshold), multiplier: String(x.pointsMultiplier) };
       setEdits(e);
@@ -648,9 +652,14 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
 
   const saveRate = async () => {
     try {
-      const r = await api.saveMemberSettings(Number(rate));
+      const r = await api.saveMemberSettings(Number(rate), {
+        pointsMaxPct: maxPct.trim() === '' ? '' : Number(maxPct),
+        pointsMaxYuan: maxYuan.trim() === '' ? '' : Number(maxYuan),
+      });
       setRate(String(r.points_per_yuan_off));
-      props.toast('积分抵扣比例已保存');
+      setMaxPct(r.points_max_pct != null ? String(r.points_max_pct) : '');
+      setMaxYuan(r.points_max_yuan != null ? String(r.points_max_yuan) : '');
+      props.toast('积分抵扣设置已保存');
     } catch (e) {
       props.toast(errMsg(e));
     }
@@ -741,12 +750,20 @@ function MemberConfigSection(props: { toast: (m: string) => void }) {
         <button className="btn btn-red btn-sm" type="button" onClick={() => void addTier()}>新增等级</button>
       </div>
 
-      <h2 className="section-title">积分抵扣</h2>
-      <div className="inline-row" style={{ gap: 8, marginBottom: 20 }}>
+      <h2 className="section-title">积分抵扣（先券后积分：抵扣基数 = 应付 − 券抵扣后金额）</h2>
+      <div className="inline-row" style={{ gap: 8, marginBottom: 8 }}>
         <input className="input" style={{ maxWidth: 120 }} type="number" min={1} value={rate} onChange={(e) => setRate(e.target.value)} />
         <span>积分抵 1 元</span>
         <button className="btn btn-sm" type="button" onClick={() => void saveRate()}>保存</button>
         <span className="muted small">新比例只影响之后的订单，已结账订单按当时比例入账。</span>
+      </div>
+      <div className="inline-row" style={{ gap: 8, marginBottom: 20 }}>
+        <span className="small">抵扣上限：最高占抵扣基数</span>
+        <input className="input" style={{ maxWidth: 90 }} type="number" min={0} max={100} placeholder="不限" value={maxPct} onChange={(e) => setMaxPct(e.target.value)} />
+        <span className="small">%</span>
+        <span className="small">，单笔封顶</span>
+        <input className="input" style={{ maxWidth: 110 }} type="number" min={0} placeholder="不限" value={maxYuan} onChange={(e) => setMaxYuan(e.target.value)} />
+        <span className="small">元（留空 = 不启用上限，点上方「保存」一并生效）</span>
       </div>
 
       <h2 className="section-title">储值充赠阶梯（命中多档取赠送最高一档）</h2>

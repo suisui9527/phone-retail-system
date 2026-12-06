@@ -529,9 +529,10 @@ export const api = {
   updateMemberTier: (id: string, body: Partial<{ name: string; threshold: number; pointsMultiplier: number; active: boolean }>) =>
     patch<MemberTier>(`/api/member-tiers/${id}`, body),
   deleteMemberTier: (id: string) => del<{ ok: boolean }>(`/api/member-tiers/${id}`),
-  memberSettings: () => get<{ points_per_yuan_off: number }>('/api/member-settings'),
-  saveMemberSettings: (pointsPerYuanOff: number) =>
-    put<{ points_per_yuan_off: number }>('/api/member-settings', { pointsPerYuanOff }),
+  memberSettings: () =>
+    get<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null }>('/api/member-settings'),
+  saveMemberSettings: (pointsPerYuanOff: number, caps?: { pointsMaxPct?: number | '' | null; pointsMaxYuan?: number | '' | null }) =>
+    put<{ points_per_yuan_off: number; points_max_pct: number | null; points_max_yuan: number | null }>('/api/member-settings', { pointsPerYuanOff, ...(caps ?? {}) }),
   memberRechargeRules: () => get<MemberRechargeRule[]>('/api/member-recharge-rules'),
   createMemberRechargeRule: (body: { thresholdAmount: number; giftAmount: number }) =>
     post<MemberRechargeRule>('/api/member-recharge-rules', body),

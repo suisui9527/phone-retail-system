@@ -72,6 +72,7 @@ import {
   allocateSerials,
   displayNoSale,
   displayNoTransfer,
+  getTenantSettingValue,
   assertSerialNoDupInBatch,
   assertSerialsNotArchived,
   fail,
@@ -3180,6 +3181,16 @@ router.post(
       if (!member) return err(res, 400, '使用积分需先选择会员');
       if (ptsUsed > member.points) return err(res, 400, '会员积分不足');
       if (pointsDiscount > subtotal - totalDiscount) return err(res, 400, '积分抵现不得超过应付金额');
+      // 优惠顺序与上限（第二十三批）：先券后积分——积分抵扣基数 = 小计 − 手工优惠 − 券抵扣；
+      // 商户可配上限比例（占基数 %）与单笔封顶（元），未配置时不启用（沿用旧行为）。
+      const pointsBase = round2(subtotal - totalDiscount);
+      const caps = await getPointsCaps(db, tid);
+      let capOff = Number.POSITIVE_INFINITY;
+      if (caps.pct != null) capOff = Math.min(capOff, round2((pointsBase * caps.pct) / 100));
+      if (caps.yuan != null) capOff = Math.min(capOff, caps.yuan);
+      if (pointsDiscount > capOff + 1e-9) {
+        return err(res, 400, `积分抵扣超过上限：本单抵扣基数 ${pointsBase} 元，最多可抵 ${capOff} 元${caps.pct != null ? `（上限比例 ${caps.pct}%）` : ''}${caps.yuan != null ? `（单笔封顶 ${caps.yuan} 元）` : ''}，请减少使用积分`);
+      }
     }
     // 3. 订金提货抵扣（应付之后、收款之前）
     let depositApplied = 0;
@@ -3958,9 +3969,25 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const pointsPerYuanOff = await getPointsPerYuanOff(db, tid);
-    return res.json({ points_per_yuan_off: pointsPerYuanOff });
+    const caps = await getPointsCaps(db, tid);
+    return res.json({ points_per_yuan_off: pointsPerYuanOff, points_max_pct: caps.pct, points_max_yuan: caps.yuan });
   }),
 );
+
+/** 积分抵扣上限（第二十三批）：points_max_pct = 最高占抵扣基数比例(%)；points_max_yuan = 单笔封顶(元)。
+ *  未配置（空）返回 null，表示不启用该项上限（沿用旧行为）。 */
+async function getPointsCaps(exec: any, tid: string): Promise<{ pct: number | null; yuan: number | null }> {
+  const [pctRaw, yuanRaw] = await Promise.all([
+    getTenantSettingValue(exec, tid, 'points_max_pct'),
+    getTenantSettingValue(exec, tid, 'points_max_yuan'),
+  ]);
+  const pct = pctRaw === '' ? null : Number(pctRaw);
+  const yuan = yuanRaw === '' ? null : Number(yuanRaw);
+  return {
+    pct: pct != null && Number.isFinite(pct) ? pct : null,
+    yuan: yuan != null && Number.isFinite(yuan) ? yuan : null,
+  };
+}
 
 router.put(
   '/member-settings',
@@ -3971,7 +3998,27 @@ router.put(
     const v = Math.floor(Number(req.body?.pointsPerYuanOff ?? req.body?.points_per_yuan_off ?? NaN));
     if (!Number.isFinite(v) || v < 1 || v > 100000) return err(res, 400, '积分抵扣比例不正确（多少积分抵 1 元，1–100000）');
     await setTenantSetting(db, tid, 'points_per_yuan_off', String(v));
-    return res.json({ points_per_yuan_off: v });
+    // 积分抵扣上限（第二十三批）：传了才改；传空字符串/null 表示清除（不启用上限）
+    if (req.body && ('pointsMaxPct' in req.body || 'points_max_pct' in req.body)) {
+      const raw = req.body.pointsMaxPct ?? req.body.points_max_pct;
+      if (raw === '' || raw === null) await setTenantSetting(db, tid, 'points_max_pct', '');
+      else {
+        const pct = Number(raw);
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) return err(res, 400, '积分抵扣上限比例不正确（0–100%）');
+        await setTenantSetting(db, tid, 'points_max_pct', String(pct));
+      }
+    }
+    if (req.body && ('pointsMaxYuan' in req.body || 'points_max_yuan' in req.body)) {
+      const raw = req.body.pointsMaxYuan ?? req.body.points_max_yuan;
+      if (raw === '' || raw === null) await setTenantSetting(db, tid, 'points_max_yuan', '');
+      else {
+        const yuan = round2(Number(raw));
+        if (!Number.isFinite(yuan) || yuan < 0) return err(res, 400, '积分抵扣单笔封顶金额不正确');
+        await setTenantSetting(db, tid, 'points_max_yuan', String(yuan));
+      }
+    }
+    const caps = await getPointsCaps(db, tid);
+    return res.json({ points_per_yuan_off: v, points_max_pct: caps.pct, points_max_yuan: caps.yuan });
   }),
 );
 

@@ -108,6 +108,7 @@ export default function PosPage(props: {
 
   const [checkingOut, setCheckingOut] = useState(false);
   const [pointsRate, setPointsRate] = useState(100);
+  const [pointsCaps, setPointsCaps] = useState<{ pct: number | null; yuan: number | null }>({ pct: null, yuan: null });
   const [tierMults, setTierMults] = useState<Record<string, number>>({});
   const [success, setSuccess] = useState<{
     orderNo: string;
@@ -160,7 +161,10 @@ export default function PosPage(props: {
       .then((s) => setStaffList(asArray<Staff>(s)))
       .catch(() => setStaffList([]));
     // 积分抵扣比例 + 等级倍率（第六批配置）
-    api.memberSettings().then((s) => setPointsRate(s.points_per_yuan_off || 100)).catch(() => undefined);
+    api.memberSettings().then((s) => {
+      setPointsRate(s.points_per_yuan_off || 100);
+      setPointsCaps({ pct: s.points_max_pct ?? null, yuan: s.points_max_yuan ?? null });
+    }).catch(() => undefined);
     api
       .memberTiers()
       .then((rows) => {
@@ -300,8 +304,17 @@ export default function PosPage(props: {
   const discountNum = Math.max(0, Number(discount) || 0);
   const pointsNum = Math.max(0, Math.floor(Number(pointsUsed) || 0));
   const pointsOff = Math.round((pointsNum / pointsRate) * 100) / 100;
+  // 先券后积分预演（第二十三批）：抵扣基数 = 小计 − 优惠 − 券抵扣（券抵扣在服务端核算，
+  // 前端预演按未扣券口径估算并标注，服务端为最终校验）；上限取比例/封顶两者更小者。
+  const pointsBasePreview = Math.max(0, subtotal - discountNum);
+  let pointsCapOff = Number.POSITIVE_INFINITY;
+  if (pointsCaps.pct != null) pointsCapOff = Math.min(pointsCapOff, Math.round(((pointsBasePreview * pointsCaps.pct) / 100) * 100) / 100);
+  if (pointsCaps.yuan != null) pointsCapOff = Math.min(pointsCapOff, pointsCaps.yuan);
+  const pointsCapped = Number.isFinite(pointsCapOff) && pointsOff > pointsCapOff;
+  const effPointsOff = pointsCapped ? pointsCapOff : pointsOff;
+  const maxPointsUsable = Number.isFinite(pointsCapOff) ? Math.floor(pointsCapOff * pointsRate) : null;
   const memberMult = member ? tierMults[member.tier || '普通会员'] ?? 1 : 1;
-  const total = Math.max(0, subtotal - discountNum - pointsOff);
+  const total = Math.max(0, subtotal - discountNum - effPointsOff);
 
   const lookupMember = async () => {
     const phone = memberPhone.trim();
@@ -614,7 +627,10 @@ export default function PosPage(props: {
                 />
               </div>
             </div>
-            {pointsNum > 0 && <p className="small muted">本次抵现 {fmtMoney(pointsOff)}（使用 {pointsNum} 积分）</p>}
+            {pointsNum > 0 && !pointsCapped && <p className="small muted">本次抵现 {fmtMoney(pointsOff)}（使用 {pointsNum} 积分）{maxPointsUsable != null ? ` · 本单上限 ${fmtMoney(pointsCapOff)}` : ''}</p>}
+            {pointsNum > 0 && pointsCapped && (
+              <p className="small red">积分抵扣已达上限：本单最多可抵 {fmtMoney(pointsCapOff)}（抵扣基数 {fmtMoney(pointsBasePreview)}{pointsCaps.pct != null ? ` × ${pointsCaps.pct}%` : ''}{pointsCaps.yuan != null ? ` · 单笔封顶 ${fmtMoney(pointsCaps.yuan)}` : ''}），请把使用积分改为 {maxPointsUsable} 分以内{memberCouponId ? '（用券后基数还会再减券抵扣，最终以服务端核算为准）' : ''}</p>
+            )}
 
             <div className="field">
               <label htmlFor="pos-staff">当班店员</label>
