@@ -558,7 +558,7 @@ subsidyRouter.get(
     if (!tid) return;
     const q = req.query as any;
     const conds: any[] = [eq(subsidyOrders.tenantId, tid)];
-    if (q.storeId) conds.push(eq(subsidyOrders.storeId, String(q.storeId)));
+    if (q.storeId && String(q.storeId) !== 'all') conds.push(eq(subsidyOrders.storeId, String(q.storeId)));
     if (s(q.status)) conds.push(eq(subsidyOrders.status, s(q.status)));
     if (s(q.cashierType)) conds.push(eq(subsidyOrders.cashierType, s(q.cashierType)));
     if (s(q.settleStatus)) conds.push(eq(subsidyOrders.settleStatus, s(q.settleStatus)));
@@ -787,7 +787,7 @@ subsidyRouter.get(
     if (!tid) return;
     const q = req.query as any;
     const conds: any[] = [eq(subsidyOrders.tenantId, tid)];
-    if (q.storeId) conds.push(eq(subsidyOrders.storeId, String(q.storeId)));
+    if (q.storeId && String(q.storeId) !== 'all') conds.push(eq(subsidyOrders.storeId, String(q.storeId)));
     const fromMs = num(q.fromMs);
     const toMs = num(q.toMs);
     if (fromMs > 0) conds.push(gte(subsidyOrders.createdAt, new Date(fromMs)));

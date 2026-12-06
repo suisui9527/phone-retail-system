@@ -677,7 +677,7 @@ distributionRouter.get(
     const q = req.query as any;
     const conds: any[] = [eq(distOrders.tenantId, tid), eq(distOrders.status, 'active')];
     if (q.distributorId) conds.push(eq(distOrders.distributorId, String(q.distributorId)));
-    if (q.storeId) conds.push(eq(distOrders.storeId, String(q.storeId)));
+    if (q.storeId && String(q.storeId) !== 'all') conds.push(eq(distOrders.storeId, String(q.storeId)));
     const fromMs = num(q.fromMs);
     const toMs = num(q.toMs);
     if (fromMs > 0) conds.push(gte(distOrders.createdAt, new Date(fromMs)));
@@ -910,7 +910,7 @@ distributionRouter.get(
     const q = req.query as any;
     const conds: any[] = [eq(distReturns.tenantId, tid)];
     if (q.distributorId) conds.push(eq(distReturns.distributorId, String(q.distributorId)));
-    if (q.storeId) conds.push(eq(distReturns.storeId, String(q.storeId)));
+    if (q.storeId && String(q.storeId) !== 'all') conds.push(eq(distReturns.storeId, String(q.storeId)));
     const fromMs = num(q.fromMs);
     const toMs = num(q.toMs);
     if (fromMs > 0) conds.push(gte(distReturns.createdAt, new Date(fromMs)));
@@ -1107,7 +1107,7 @@ distributionRouter.get(
     const q = req.query as any;
     const conds: any[] = [eq(distExchanges.tenantId, tid)];
     if (q.distributorId) conds.push(eq(distExchanges.distributorId, String(q.distributorId)));
-    if (q.storeId) conds.push(eq(distExchanges.storeId, String(q.storeId)));
+    if (q.storeId && String(q.storeId) !== 'all') conds.push(eq(distExchanges.storeId, String(q.storeId)));
     const fromMs = num(q.fromMs);
     const toMs = num(q.toMs);
     if (fromMs > 0) conds.push(gte(distExchanges.createdAt, new Date(fromMs)));
@@ -1559,7 +1559,7 @@ distributionRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const q = req.query as any;
-    const storeId = q.storeId ? String(q.storeId) : null;
+    const storeId = q.storeId && String(q.storeId) !== 'all' ? String(q.storeId) : null;
     const distributorsRows = await db
       .select()
       .from(distributors)

@@ -51,7 +51,7 @@ const clampLimit = (v: unknown, def: number, max: number): number => {
 /** GET 查询串里的 id：空串 / 'null' / 'undefined' 视为未传。 */
 const qid = (v: unknown): string | null => {
   const t = String(v ?? '').trim();
-  return t === '' || t === 'null' || t === 'undefined' ? null : t;
+  return t === '' || t === 'null' || t === 'undefined' || t === 'all' ? null : t;
 };
 const qnum = (v: unknown): number | undefined => {
   const n = Number(v);

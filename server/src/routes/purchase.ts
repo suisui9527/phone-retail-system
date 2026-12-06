@@ -141,7 +141,7 @@ purchaseRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(purchases.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(purchases.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purchases.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(purchases)
@@ -315,7 +315,7 @@ purchaseRouter.get(
     const conds: any[] = [eq(purCashbacks.tenantId, tid)];
     if (s(req.query.status)) conds.push(eq(purCashbacks.status, s(req.query.status)));
     if (s(req.query.bizType)) conds.push(eq(purCashbacks.bizType, s(req.query.bizType)));
-    if (req.query.storeId) conds.push(eq(purCashbacks.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purCashbacks.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(purCashbacks)
@@ -569,7 +569,7 @@ purchaseRouter.get(
     if (!['rebate', 'price'].includes(s(req.query.bizType))) fail('bizType 应为 rebate 或 price');
     const conds: any[] = [eq(purHangItems.tenantId, tid), eq(purHangItems.bizType, s(req.query.bizType))];
     if (['open', 'done'].includes(s(req.query.status))) conds.push(eq(purHangItems.status, s(req.query.status)));
-    if (req.query.storeId) conds.push(eq(purHangItems.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purHangItems.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(purHangItems)
@@ -706,7 +706,7 @@ purchaseRouter.get(
     if (!tid) return;
     const conds: any[] = [eq(purStoreRequests.tenantId, tid)];
     if (s(req.query.status)) conds.push(eq(purStoreRequests.status, s(req.query.status)));
-    if (req.query.storeId) conds.push(eq(purStoreRequests.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purStoreRequests.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(purStoreRequests)

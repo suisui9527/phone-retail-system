@@ -1068,7 +1068,7 @@ marketingRouter.get(
     if (!tid) return;
     const q = req.query as any;
     const conds: any[] = [eq(mktBookings.tenantId, tid)];
-    if (q.storeId) conds.push(eq(mktBookings.storeId, String(q.storeId)));
+    if (q.storeId && String(q.storeId) !== 'all') conds.push(eq(mktBookings.storeId, String(q.storeId)));
     if (s(q.status) && s(q.status) !== 'all') conds.push(eq(mktBookings.status, s(q.status)));
     if (q.memberId) conds.push(eq(mktBookings.memberId, String(q.memberId)));
     const limit = Math.min(500, Math.max(1, Math.floor(num(q.limit) || 200)));

@@ -286,7 +286,7 @@ inventoryExtRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(safetyStockConfigs.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(safetyStockConfigs.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(safetyStockConfigs.storeId, String(req.query.storeId)));
     const rows = await db.select().from(safetyStockConfigs).where(and(...conds)).orderBy(safetyStockConfigs.createdAt);
     const names = await storeNames(tid);
     const kw = s(req.query.keyword).toLowerCase();

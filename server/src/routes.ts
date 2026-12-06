@@ -451,7 +451,7 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(staff.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(staff.storeId, req.query.storeId as string));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(staff.storeId, req.query.storeId as string));
     return res.json(await db.select().from(staff).where(and(...conds)).orderBy(staff.createdAt));
   }),
 );
@@ -709,7 +709,7 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(purchases.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(purchases.storeId, req.query.storeId as string));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purchases.storeId, req.query.storeId as string));
     const rows = await db.select().from(purchases).where(and(...conds)).orderBy(desc(purchases.createdAt));
     const out: any[] = [];
     for (const p of rows) {
@@ -798,7 +798,7 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(stockMovements.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(stockMovements.storeId, req.query.storeId as string));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(stockMovements.storeId, req.query.storeId as string));
     if (req.query.productId) conds.push(eq(stockMovements.productId, req.query.productId as string));
     return res.json(await db.select().from(stockMovements).where(and(...conds)).orderBy(desc(stockMovements.createdAt)).limit(500));
   }),
@@ -812,7 +812,7 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(orders.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(orders.storeId, req.query.storeId as string));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(orders.storeId, req.query.storeId as string));
     const rows = await db.select().from(orders).where(and(...conds)).orderBy(desc(orders.createdAt));
     const out: any[] = [];
     for (const o of rows) {

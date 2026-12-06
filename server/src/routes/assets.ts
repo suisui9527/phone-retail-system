@@ -249,7 +249,7 @@ assetsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(fixedAssets.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(fixedAssets.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(fixedAssets.storeId, String(req.query.storeId)));
     if (s(req.query.status)) conds.push(eq(fixedAssets.status, s(req.query.status)));
     if (s(req.query.category)) conds.push(eq(fixedAssets.category, s(req.query.category)));
     const rows = await db
@@ -565,7 +565,7 @@ assetsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(officeSupplies.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(officeSupplies.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(officeSupplies.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(officeSupplies)

@@ -159,7 +159,7 @@ opsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(opsComplaints.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsComplaints.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsComplaints.storeId, String(req.query.storeId)));
     const status = s(req.query.status) || 'all';
     if (status !== 'all') conds.push(eq(opsComplaints.status, status));
     const all = await db.select().from(opsComplaints).where(eq(opsComplaints.tenantId, tid));
@@ -310,7 +310,7 @@ opsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(opsReviews.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsReviews.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsReviews.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(opsReviews)
@@ -457,7 +457,7 @@ opsRouter.get(
     const conds: any[] = [eq(opsInspections.tenantId, tid)];
     const kind = s(req.query.kind) || 'all';
     if (kind !== 'all') conds.push(eq(opsInspections.kind, kind));
-    if (req.query.storeId) conds.push(eq(opsInspections.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsInspections.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(opsInspections)
@@ -556,7 +556,7 @@ opsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(opsRectifications.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsRectifications.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsRectifications.storeId, String(req.query.storeId)));
     const status = s(req.query.status) || 'all';
     if (status !== 'all') conds.push(eq(opsRectifications.status, status));
     const rows = await db
@@ -678,7 +678,7 @@ opsRouter.get(
     const to = s(req.query.to);
     if (!from || !to) fail('请传 from / to（YYYY-MM-DD）');
     const conds: any[] = [eq(orders.tenantId, tid), eq(orders.status, 'paid')];
-    if (req.query.storeId) conds.push(eq(orders.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(orders.storeId, String(req.query.storeId)));
     const allOrders = await db.select().from(orders).where(and(...conds));
     const inRange = allOrders.filter((o) => {
       const k = dayKey(new Date(o.createdAt).getTime(), tzOff);
@@ -908,7 +908,7 @@ opsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(opsPeakConfigs.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsPeakConfigs.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsPeakConfigs.storeId, String(req.query.storeId)));
     const rows = await db.select().from(opsPeakConfigs).where(and(...conds)).orderBy(opsPeakConfigs.createdAt);
     const names = await storeNames(tid);
     return res.json({
@@ -964,7 +964,7 @@ opsRouter.get(
     if (!tid) return;
     const tzOff = Number(req.query.tzOffsetMinutes ?? 480) || 480;
     const conds: any[] = [eq(opsLeaves.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsLeaves.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsLeaves.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(opsLeaves)
@@ -1046,7 +1046,7 @@ opsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(opsCheckins.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsCheckins.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsCheckins.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(opsCheckins)
@@ -1137,7 +1137,7 @@ opsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(opsDisplayChecks.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsDisplayChecks.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsDisplayChecks.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(opsDisplayChecks)
@@ -1196,7 +1196,7 @@ opsRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds: any[] = [eq(opsDonations.tenantId, tid)];
-    if (req.query.storeId) conds.push(eq(opsDonations.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsDonations.storeId, String(req.query.storeId)));
     const rows = await db
       .select()
       .from(opsDonations)
@@ -1270,7 +1270,7 @@ opsRouter.get(
     const conds: any[] = [eq(opsTasks.tenantId, tid)];
     const status = s(req.query.status) || 'all';
     if (status !== 'all') conds.push(eq(opsTasks.status, status));
-    if (req.query.storeId) conds.push(eq(opsTasks.storeId, String(req.query.storeId)));
+    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(opsTasks.storeId, String(req.query.storeId)));
     const all = await db.select().from(opsTasks).where(eq(opsTasks.tenantId, tid));
     const rows = await db
       .select()

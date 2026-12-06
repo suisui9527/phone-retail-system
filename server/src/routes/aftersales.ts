@@ -54,6 +54,11 @@ aftersalesRouter.use(requireAuth);
 /* ---------------- 小帮手 ---------------- */
 
 const s = (v: unknown): string => String(v ?? '').trim();
+/** 门店筛选参数：'all'（全部门店）/空 → ''，表示不加门店条件；正常 uuid 才返回。 */
+const qStoreId = (v: unknown): string => {
+  const x = s(v);
+  return x === 'all' ? '' : x;
+};
 const iso = (d: unknown): string => (d ? new Date(d as any).toISOString() : '');
 const yuan = (v: unknown): number => round2(num(v));
 
@@ -270,7 +275,7 @@ aftersalesRouter.get('/list-after-sales-orders', wrap(async (req, res) => {
   const kind = s(req.query.kind);
   if (kind && kind !== 'all') conds.push(eq(asOrders.kind, kind));
   if (s(req.query.status)) conds.push(eq(asOrders.status, s(req.query.status)));
-  if (s(req.query.storeId)) conds.push(eq(asOrders.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(asOrders.storeId, qStoreId(req.query.storeId)));
   if (req.query.buyoutOnly === 'true') conds.push(eq(asOrders.buyout, true));
   const from = msToDate(req.query.fromMs);
   const to = msToDate(req.query.toMs);
@@ -567,7 +572,7 @@ aftersalesRouter.get('/list-factory-orders', wrap(async (req, res) => {
   if (!tid) return;
   const conds: any[] = [eq(asFactoryOrders.tenantId, tid)];
   if (s(req.query.status)) conds.push(eq(asFactoryOrders.status, s(req.query.status)));
-  if (s(req.query.storeId)) conds.push(eq(asFactoryOrders.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(asFactoryOrders.storeId, qStoreId(req.query.storeId)));
   const kw = s(req.query.keyword);
   if (kw) {
     const k = `%${kw}%`;
@@ -614,7 +619,7 @@ aftersalesRouter.get('/list-factory-buyouts', wrap(async (req, res) => {
   const tid = tenant(req, res);
   if (!tid) return;
   const conds: any[] = [eq(asFactoryOrders.tenantId, tid)];
-  if (s(req.query.storeId)) conds.push(eq(asFactoryOrders.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(asFactoryOrders.storeId, qStoreId(req.query.storeId)));
   if (s(req.query.factoryNo)) {
     const k = `%${s(req.query.factoryNo)}%`;
     conds.push(or(ilike(asFactoryOrders.factoryNo, k), ilike(asFactoryOrders.factoryName, k))!);
@@ -699,7 +704,7 @@ aftersalesRouter.post('/set-factory-order-status', wrap(async (req, res) => {
 aftersalesRouter.get('/list-as-quotes', wrap(async (req, res) => {
   const tid = tenant(req, res);
   if (!tid) return;
-  const storeId = s(req.query.storeId);
+  const storeId = qStoreId(req.query.storeId);
   const conds: any[] = [eq(asQuotes.tenantId, tid)];
   if (req.query.includeInactive !== 'true') conds.push(eq(asQuotes.active, true));
   if (storeId) conds.push(or(eq(asQuotes.storeId, storeId), sql`${asQuotes.storeId} IS NULL`)!);
@@ -786,7 +791,7 @@ aftersalesRouter.get('/list-old-parts', wrap(async (req, res) => {
   if (!tid) return;
   const conds: any[] = [eq(asOldParts.tenantId, tid)];
   if (s(req.query.status)) conds.push(eq(asOldParts.status, s(req.query.status)));
-  if (s(req.query.storeId)) conds.push(eq(asOldParts.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(asOldParts.storeId, qStoreId(req.query.storeId)));
   if (s(req.query.warranty)) conds.push(eq(asOldParts.warranty, s(req.query.warranty)));
   const from = msToDate(req.query.fromMs);
   const to = msToDate(req.query.toMs);
@@ -853,7 +858,7 @@ aftersalesRouter.get('/list-old-part-sales', wrap(async (req, res) => {
   const tid = tenant(req, res);
   if (!tid) return;
   const conds: any[] = [eq(asOldPartSales.tenantId, tid)];
-  if (s(req.query.storeId)) conds.push(eq(asOldPartSales.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(asOldPartSales.storeId, qStoreId(req.query.storeId)));
   if (s(req.query.keyword)) conds.push(ilike(asOldPartSales.partName, `%${s(req.query.keyword)}%`));
   if (s(req.query.channel)) conds.push(eq(asOldPartSales.channel, s(req.query.channel)));
   if (s(req.query.accountId)) conds.push(eq(asOldPartSales.accountId, s(req.query.accountId)));
@@ -1072,7 +1077,7 @@ aftersalesRouter.get('/list-price-payouts', wrap(async (req, res) => {
   if (!tid) return;
   const conds: any[] = [eq(asPricePayouts.tenantId, tid)];
   if (s(req.query.status)) conds.push(eq(asPricePayouts.status, s(req.query.status)));
-  if (s(req.query.storeId)) conds.push(eq(asPricePayouts.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(asPricePayouts.storeId, qStoreId(req.query.storeId)));
   const rows = await db.select().from(asPricePayouts).where(and(...conds)).orderBy(desc(asPricePayouts.createdAt)).limit(qInt(req.query.limit, 200));
   const names = await storeNames(tid);
   return res.json({
@@ -1130,7 +1135,7 @@ aftersalesRouter.get('/get-after-sales-stats', wrap(async (req, res) => {
   if (!tid) return;
   const from = msToDate(req.query.fromMs);
   const to = msToDate(req.query.toMs);
-  const storeFilter = s(req.query.storeId);
+  const storeFilter = qStoreId(req.query.storeId);
   const inRange = (d: unknown) => {
     const t = new Date(d as any).getTime();
     return (!from || t >= from.getTime()) && (!to || t <= to.getTime());

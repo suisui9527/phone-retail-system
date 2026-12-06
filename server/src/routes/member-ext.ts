@@ -97,7 +97,7 @@ memberExtRouter.get(
     const tzOff = Number(req.query.tzOffsetMinutes ?? 480) || 480;
     const fromMs = Number(req.query.fromMs ?? 0) || 0;
     const toMs = Number(req.query.toMs ?? 0) || 0;
-    const storeId = req.query.storeId ? String(req.query.storeId) : null;
+    const storeId = req.query.storeId && String(req.query.storeId) !== 'all' ? String(req.query.storeId) : null;
     const allMembers = await db.select().from(members).where(eq(members.tenantId, tid));
     const paidOrders = await db
       .select()

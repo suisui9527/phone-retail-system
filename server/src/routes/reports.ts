@@ -66,7 +66,7 @@ const iso = (d: Date | null | undefined): string => (d ? d.toISOString() : '');
 const s = (v: unknown, max = 255): string => String(v ?? '').trim().slice(0, max);
 const qid = (v: unknown): string | null => {
   const t = String(v ?? '').trim();
-  return t === '' || t === 'null' || t === 'undefined' ? null : t;
+  return t === '' || t === 'null' || t === 'undefined' || t === 'all' ? null : t;
 };
 const clampLimit = (v: unknown, def: number, max: number): number => {
   const n = Math.floor(num(v));

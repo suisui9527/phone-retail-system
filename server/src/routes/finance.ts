@@ -86,7 +86,8 @@ const qb = (req: import('express').Request, name: string, def = false): boolean 
 };
 const idOrNull = (v: unknown): string | null => {
   const x = s(v);
-  return x || null;
+  // 'all' 是前端「全部门店/全部」的筛选值，不是合法 id，一律视为未指定
+  return x && x !== 'all' ? x : null;
 };
 const actor = (req: import('express').Request): string => req.user?.username ?? '';
 

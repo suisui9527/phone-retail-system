@@ -59,6 +59,11 @@ recycleRouter.use(requireAuth);
 /* ---------------- 小帮手 ---------------- */
 
 const s = (v: unknown): string => String(v ?? '').trim();
+/** 门店筛选参数：'all'（全部门店）/空 → ''，表示不加门店条件；正常 uuid 才返回。 */
+const qStoreId = (v: unknown): string => {
+  const x = s(v);
+  return x === 'all' ? '' : x;
+};
 const iso = (d: unknown): string => (d ? new Date(d as any).toISOString() : '');
 const yuan = (v: unknown): number => round2(num(v));
 const centsToYuan = (c: unknown): number => round2(num(c) / 100);
@@ -210,7 +215,7 @@ recycleRouter.get('/list-recycle-orders', wrap(async (req, res) => {
   if (!tid) return;
   const conds: any[] = [eq(recycleOrders.tenantId, tid)];
   if (s(req.query.status)) conds.push(eq(recycleOrders.status, s(req.query.status)));
-  if (s(req.query.storeId)) conds.push(eq(recycleOrders.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(recycleOrders.storeId, qStoreId(req.query.storeId)));
   const kw = s(req.query.keyword);
   if (kw) {
     const k = `%${kw}%`;
@@ -291,7 +296,7 @@ recycleRouter.get('/list-recycle-stock', wrap(async (req, res) => {
   const status = s(req.query.status) || 'in_stock';
   const conds: any[] = [eq(recycleStock.tenantId, tid)];
   if (status) conds.push(eq(recycleStock.status, status));
-  if (s(req.query.storeId)) conds.push(eq(recycleStock.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(recycleStock.storeId, qStoreId(req.query.storeId)));
   const kw = s(req.query.keyword);
   if (kw) {
     const k = `%${kw}%`;
@@ -384,7 +389,7 @@ recycleRouter.get('/list-recycle-stocktakes', wrap(async (req, res) => {
   const tid = tenant(req, res);
   if (!tid) return;
   const conds: any[] = [eq(recycleStocktakes.tenantId, tid)];
-  if (s(req.query.storeId)) conds.push(eq(recycleStocktakes.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(recycleStocktakes.storeId, qStoreId(req.query.storeId)));
   const rows = await db.select().from(recycleStocktakes).where(and(...conds)).orderBy(desc(recycleStocktakes.createdAt)).limit(qInt(req.query.limit, 50));
   const names = await storeNames(tid);
   return res.json({
@@ -535,7 +540,7 @@ recycleRouter.get('/list-recycle-value-adds', wrap(async (req, res) => {
       operated_at: iso(r.operatedAt),
     };
   });
-  if (s(req.query.storeId)) records = records.filter((r) => r.store_id === s(req.query.storeId));
+  if (qStoreId(req.query.storeId)) records = records.filter((r) => r.store_id === qStoreId(req.query.storeId));
   return res.json({ records });
 }));
 
@@ -545,7 +550,7 @@ recycleRouter.get('/list-recycle-cancel-feedbacks', wrap(async (req, res) => {
   const tid = tenant(req, res);
   if (!tid) return;
   const conds: any[] = [eq(recycleCancelFeedbacks.tenantId, tid)];
-  if (s(req.query.storeId)) conds.push(eq(recycleCancelFeedbacks.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(recycleCancelFeedbacks.storeId, qStoreId(req.query.storeId)));
   const recovered = s(req.query.recovered);
   if (recovered === 'pending') conds.push(sql`${recycleCancelFeedbacks.recovered} IS NULL`);
   if (recovered === 'yes') conds.push(eq(recycleCancelFeedbacks.recovered, 1));
@@ -751,7 +756,7 @@ recycleRouter.get('/list-recycle-resales', wrap(async (req, res) => {
   const tid = tenant(req, res);
   if (!tid) return;
   const conds: any[] = [eq(recycleResales.tenantId, tid)];
-  if (s(req.query.storeId)) conds.push(eq(recycleResales.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(recycleResales.storeId, qStoreId(req.query.storeId)));
   const rows = await db.select().from(recycleResales).where(and(...conds)).orderBy(desc(recycleResales.createdAt)).limit(qInt(req.query.limit, 100));
   if (!rows.length) return res.json({ resales: [] });
   const units = await db.select().from(recycleStock).where(inArray(recycleStock.id, [...new Set(rows.map((r) => r.stockId))]));
@@ -931,7 +936,7 @@ recycleRouter.get('/list-trade-ins', wrap(async (req, res) => {
   const tid = tenant(req, res);
   if (!tid) return;
   const conds: any[] = [eq(tradeIns.tenantId, tid)];
-  if (s(req.query.storeId)) conds.push(eq(tradeIns.storeId, s(req.query.storeId)));
+  if (qStoreId(req.query.storeId)) conds.push(eq(tradeIns.storeId, qStoreId(req.query.storeId)));
   const rows = await db.select().from(tradeIns).where(and(...conds)).orderBy(desc(tradeIns.createdAt)).limit(qInt(req.query.limit, 100));
   if (!rows.length) return res.json({ trade_ins: [] });
   const orderRows = await db.select().from(orders).where(inArray(orders.id, [...new Set(rows.map((r) => r.orderId))]));
@@ -963,7 +968,7 @@ recycleRouter.get('/get-recycle-stats', wrap(async (req, res) => {
   if (!tid) return;
   const from = msToDate(req.query.fromMs);
   const to = msToDate(req.query.toMs);
-  const storeFilter = s(req.query.storeId);
+  const storeFilter = qStoreId(req.query.storeId);
   const inRange = (d: unknown) => {
     const t = new Date(d as any).getTime();
     return (!from || t >= from.getTime()) && (!to || t <= to.getTime());
@@ -1012,7 +1017,7 @@ recycleRouter.get('/get-recycle-report', wrap(async (req, res) => {
   if (!tid) return;
   const from = msToDate(req.query.fromMs);
   const to = msToDate(req.query.toMs);
-  const storeFilter = s(req.query.storeId);
+  const storeFilter = qStoreId(req.query.storeId);
   const inRange = (d: unknown) => {
     const t = new Date(d as any).getTime();
     return (!from || t >= from.getTime()) && (!to || t <= to.getTime());
