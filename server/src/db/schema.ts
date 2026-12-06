@@ -17,7 +17,9 @@ export const accounts = pgTable('accounts', {
   tenantId: uuid('tenant_id'),
   username: varchar('username', { length: 255 }).notNull().unique(),
   passwordHash: varchar('password_hash', { length: 255 }).notNull(),
-  role: varchar('role', { length: 32 }).notNull(), // 'super_admin' | 'tenant_admin'
+  role: varchar('role', { length: 32 }).notNull(), // 'super_admin' | 'tenant_admin' | 'store_admin'
+  storeId: uuid('store_id'), // 仅 store_admin：绑定的门店（一账号一店）
+  active: boolean('active').default(true).notNull(), // 停用后不可登录、已有会话失效
   createdAt: createdAt(),
 });
 
@@ -186,6 +188,26 @@ export const stockMovements = pgTable('stock_movements', {
   serial: varchar('serial', { length: 255 }),
   refId: uuid('ref_id'),
   remark: text('remark'),
+  createdAt: createdAt(),
+});
+
+/* 调拨单（第四批）：发起只建单不挪库存；调入店确认后才执行挪库+流水。
+ * 状态：pending 待确认 | confirmed 已确认（已生效）| rejected 已驳回 | cancelled 已撤销。
+ * 历史调拨（本表上线前）都是直接生效、无单据，不回溯。 */
+export const transferOrders = pgTable('transfer_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  transferNo: varchar('transfer_no', { length: 32 }).notNull(),
+  fromStoreId: uuid('from_store_id').notNull(),
+  toStoreId: uuid('to_store_id').notNull(),
+  productId: uuid('product_id').notNull(),
+  qty: integer('qty').default(0).notNull(), // 非串号商品数量；串号商品 = serials 数组长度
+  serials: text('serials').notNull().default(''), // JSON 数组字符串（串号商品逐台）
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending|confirmed|rejected|cancelled
+  createdBy: uuid('created_by'), // 发起人账号
+  confirmedBy: uuid('confirmed_by'), // 处理人账号（确认/驳回/撤销时记录）
+  confirmedAt: timestamp('confirmed_at', { withTimezone: true }), // 处理时间
+  note: text('note').notNull().default(''),
   createdAt: createdAt(),
 });
 

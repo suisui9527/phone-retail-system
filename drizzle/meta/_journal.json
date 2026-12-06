@@ -21,6 +21,13 @@
       "when": 1796545217816,
       "tag": "0002_carrier_monthly_settlements",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796545913164,
+      "tag": "0003_store_accounts_transfer_orders",
+      "breakpoints": true
     }
   ],
   "version": "7"

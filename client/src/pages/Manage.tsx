@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import api, { asArray, type ImportResult, type Staff, type Store } from '../api';
+import api, { asArray, type ImportResult, type Staff, type Store, type StoreAccount } from '../api';
 import { Empty, Modal, useToast } from '../components/ui';
 
 type ImportType = 'products' | 'members' | 'stock';
@@ -195,6 +195,8 @@ export default function ManagePage(props: {
           </table>
         </div>
       )}
+
+      <StoreAccountsSection stores={props.stores} toast={toast} />
 
       <h2 className="section-title">导入现成数据</h2>
       <ImportSection stores={props.stores} currentStoreName={props.currentStoreName} />
@@ -569,5 +571,144 @@ function ImportSection(props: { stores: Store[]; currentStoreName: string }) {
         </div>
       )}
     </div>
+  );
+}
+
+/* ---------------- 门店登录账号（第四批） ---------------- */
+
+function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => void }) {
+  const [rows, setRows] = useState<StoreAccount[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [storeId, setStoreId] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [resetTarget, setResetTarget] = useState<StoreAccount | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRows(asArray<StoreAccount>(await api.storeAccounts()));
+    } catch {
+      setRows([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const create = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!username.trim() || !password) {
+      props.toast('请填写登录账号和密码');
+      return;
+    }
+    if (!storeId) {
+      props.toast('请选择绑定门店');
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.createStoreAccount({ username: username.trim(), password, storeId });
+      props.toast('门店账号已创建');
+      setUsername('');
+      setPassword('');
+      setStoreId('');
+      await load();
+    } catch (err) {
+      props.toast(err instanceof Error ? err.message : '创建失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const toggle = async (a: StoreAccount) => {
+    const next = a.active === false;
+    try {
+      await api.setStoreAccountActive(a.id, next);
+      props.toast(next ? '账号已启用' : '账号已停用');
+      await load();
+    } catch (err) {
+      props.toast(err instanceof Error ? err.message : '操作失败');
+    }
+  };
+  const reset = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget || !newPassword) return;
+    try {
+      await api.resetStoreAccountPassword(resetTarget.id, newPassword);
+      props.toast('密码已重置');
+      setResetTarget(null);
+      setNewPassword('');
+    } catch (err) {
+      props.toast(err instanceof Error ? err.message : '重置失败');
+    }
+  };
+  return (
+    <>
+      <h2 className="section-title">门店登录账号</h2>
+      <p className="page-sub">门店账号绑定一家门店，登录后只能处理本店的收银、订单、库存、采购入库与调拨确认。</p>
+      <form onSubmit={create} className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <input className="input" style={{ maxWidth: 180 }} placeholder="登录账号" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" />
+        <input className="input" style={{ maxWidth: 180 }} placeholder="初始密码" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
+        <select className="select" style={{ maxWidth: 200 }} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+          <option value="">选择绑定门店</option>
+          {props.stores.map((s) => (
+            <option key={s.id} value={s.id}>{s.name}</option>
+          ))}
+        </select>
+        <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '创建中…' : '新建门店账号'}</button>
+      </form>
+      {loading ? (
+        <div className="empty">正在加载门店账号…</div>
+      ) : rows.length === 0 ? (
+        <Empty text="暂无门店登录账号。" />
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>登录账号</th>
+                <th>绑定门店</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((a) => (
+                <tr key={a.id}>
+                  <td className="bold">{a.username}</td>
+                  <td>{a.store_name || '—'}</td>
+                  <td>{a.active === false ? <span className="tag">已停用</span> : <span className="tag tag-green">启用中</span>}</td>
+                  <td>
+                    <button className="btn btn-sm" type="button" onClick={() => { setResetTarget(a); setNewPassword(''); }}>
+                      重置密码
+                    </button>{' '}
+                    <button className="btn btn-sm" type="button" onClick={() => void toggle(a)}>
+                      {a.active === false ? '启用' : '停用'}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {resetTarget && (
+        <Modal title={`重置密码 — ${resetTarget.username}`} onClose={() => setResetTarget(null)}>
+          <form onSubmit={reset}>
+            <div className="form-grid">
+              <label>新密码
+                <input className="input" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" />
+              </label>
+            </div>
+            <div className="modal-actions">
+              <button className="btn" type="button" onClick={() => setResetTarget(null)}>取消</button>
+              <button className="btn btn-red" type="submit" disabled={!newPassword}>确认重置</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </>
   );
 }

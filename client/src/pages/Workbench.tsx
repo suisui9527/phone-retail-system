@@ -67,6 +67,10 @@ export default function Workbench(props: {
   onLogout: () => void;
   onExitView: () => Promise<void>;
 }) {
+  const isStoreAdmin = props.user.role === 'store_admin';
+  const visibleTabs = isStoreAdmin
+    ? TABS.filter((t) => ['pos', 'inventory', 'orders', 'members'].includes(t.key))
+    : TABS;
   const [tab, setTab] = useState<MainTab>('pos');
   const [stores, setStores] = useState<Store[]>([]);
   const [storeId, setStoreId] = useState<string>(() => safeStorage.get(STORE_KEY) || 'all');
@@ -101,6 +105,12 @@ export default function Workbench(props: {
     safeStorage.set(STORE_KEY, id);
   };
 
+  // 门店账号：门店锁定为绑定门店，不读本地存储、不允许切换
+  useEffect(() => {
+    if (isStoreAdmin && props.user.storeId) setStoreId(props.user.storeId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isStoreAdmin, props.user.storeId]);
+
   const tenantName = props.user.tenantName || '商户';
   const currentStoreName =
     storeId === 'all' ? '全部' : stores.find((s) => s.id === storeId)?.name || '全部';
@@ -134,19 +144,25 @@ export default function Workbench(props: {
         >
           <option value={tenantName}>{tenantName}</option>
         </select>
-        <select
-          className="select top-select"
-          value={storeId}
-          aria-label="门店"
-          onChange={(e) => changeStore(e.target.value)}
-        >
-          <option value="all">全部</option>
-          {stores.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
+        {isStoreAdmin ? (
+          <select className="select top-select" value={storeId} aria-label="门店" disabled title="门店账号绑定门店">
+            <option value={storeId}>{props.user.storeName || currentStoreName}</option>
+          </select>
+        ) : (
+          <select
+            className="select top-select"
+            value={storeId}
+            aria-label="门店"
+            onChange={(e) => changeStore(e.target.value)}
+          >
+            <option value="all">全部</option>
+            {stores.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        )}
         <div className="spacer" />
         <span className="muted small">{props.user.username}</span>
         <button className="btn btn-sm" type="button" onClick={props.onLogout}>
@@ -161,7 +177,7 @@ export default function Workbench(props: {
       )}
 
       <nav className="desktop-nav">
-        {TABS.map((t) => (
+        {visibleTabs.map((t) => (
           <button
             key={t.key}
             type="button"
@@ -176,7 +192,12 @@ export default function Workbench(props: {
       <main className="page">
         {tab === 'dashboard' && <DashboardPage storeId={storeId} toast={toast} />}
         {tab === 'pos' && (
-          <PosPage stores={stores} storeId={storeId} onStoreChange={changeStore} toast={toast} />
+          <PosPage
+            stores={isStoreAdmin ? stores.filter((s) => s.id === props.user.storeId) : stores}
+            storeId={storeId}
+            onStoreChange={changeStore}
+            toast={toast}
+          />
         )}
         {tab === 'inventory' && (
           <InventoryPage stores={stores} storeId={storeId} toast={toast} />
@@ -206,7 +227,7 @@ export default function Workbench(props: {
 
       <nav className="bottom-nav" aria-label="主菜单">
         <div className="row">
-          {TABS.map((t) => (
+          {visibleTabs.map((t) => (
             <button
               key={t.key}
               type="button"

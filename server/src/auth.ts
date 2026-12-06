@@ -34,6 +34,7 @@ export interface AuthUser {
   username: string;
   role: string;
   tenantId: string | null;
+  storeId: string | null; // 仅 store_admin 有值：绑定的门店
   viewingTenantId: string | null;
   sessionId: string;
 }
@@ -85,11 +86,13 @@ export async function loadSession(req: Request): Promise<AuthUser | null> {
   const s = rows[0];
   const acc = await db.select().from(accounts).where(eq(accounts.id, s.accountId)).limit(1);
   if (!acc.length) return null;
+  if (acc[0].active === false) return null; // 已停用账号：已有会话一并失效
   return {
     accountId: acc[0].id,
     username: acc[0].username,
     role: acc[0].role,
     tenantId: acc[0].tenantId,
+    storeId: acc[0].storeId ?? null,
     viewingTenantId: s.viewingTenantId,
     sessionId: s.id,
   };
@@ -113,11 +116,18 @@ export function requireSuper(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-/** 租户作用域：tenant_admin 用自身 tenantId；super_admin 必须已 view-tenant。*/
+/** 租户作用域：tenant_admin / store_admin 用自身 tenantId；super_admin 必须已 view-tenant。*/
 export function effectiveTenantId(req: Request): string | null {
   const u = req.user!;
-  if (u.role === 'tenant_admin') return u.tenantId;
+  if (u.role === 'tenant_admin' || u.role === 'store_admin') return u.tenantId;
   if (u.role === 'super_admin') return u.viewingTenantId;
+  return null;
+}
+
+/** 门店账号作用域：store_admin 返回其绑定门店 id，其他角色返回 null（不限制）。 */
+export function scopeStoreId(req: Request): string | null {
+  const u = req.user;
+  if (u && u.role === 'store_admin') return u.storeId ?? null;
   return null;
 }
 

@@ -8,11 +8,13 @@ import {
   effectiveTenantId,
   err,
   hashPassword,
+  loadSession,
   num,
   requireAuth,
   requireSuper,
   requireTenant,
   round2,
+  scopeStoreId,
   SESSION_COOKIE,
   tenantName,
 } from './auth';
@@ -42,6 +44,7 @@ import {
   stores,
   tenants,
   tradeIns,
+  transferOrders,
 } from './db/schema';
 import {
   assertSerialFormat,
@@ -105,6 +108,16 @@ function orderNo(): string {
   const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
   return `XS${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
 }
+function transferNo(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  return `DB${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
+}
+async function storeNameOf(storeId: string | null): Promise<string | null> {
+  if (!storeId) return null;
+  const rows = await db.select().from(stores).where(eq(stores.id, storeId)).limit(1);
+  return rows.length ? rows[0].name : null;
+}
 
 /** 服务端本地日期 YYYY-MM-DD（券有效期校验用）。 */
 function localDateStr(): string {
@@ -166,6 +179,8 @@ router.get(
         role: user.role,
         tenantId: user.tenantId,
         tenantName: await tenantName(user.tenantId),
+        storeId: user.storeId,
+        storeName: await storeNameOf(user.storeId),
         viewingTenantId: user.viewingTenantId,
       },
     });
@@ -196,12 +211,15 @@ router.post(
     const rows = await db.select().from(accounts).where(eq(accounts.username, username)).limit(1);
     if (!rows.length) return err(res, 401, '账号或密码不正确');
     if (!(await checkPassword(password, rows[0].passwordHash))) return err(res, 401, '账号或密码不正确');
+    if (rows[0].active === false) return err(res, 401, '账号已停用，请联系商户管理员');
     await createSession(res, { id: rows[0].id, role: rows[0].role, tenant_id: rows[0].tenantId });
     return res.json({
       username: rows[0].username,
       role: rows[0].role,
       tenantId: rows[0].tenantId,
       tenantName: await tenantName(rows[0].tenantId),
+      storeId: rows[0].storeId ?? null,
+      storeName: await storeNameOf(rows[0].storeId ?? null),
       viewingTenantId: null,
     });
   }),
@@ -234,6 +252,44 @@ router.post(
 /* ---------------- 超级管理员 / 平台 ---------------- */
 router.use('/platform', requireAuth, requireSuper);
 router.use('/tenants', requireAuth, requireSuper);
+
+/* ---------------- 门店账号作用域闸门（第四批） ----------------
+ * store_admin 只能访问白名单内的核心链路接口；其余一律 403（宁关勿放）。
+ * 白名单之内的门店维度再由各 handler 用 scopeStoreId() 强制收口到本店。 */
+const STORE_ADMIN_ALLOW: [string, RegExp][] = [
+  ['GET', /^\/stores$/],
+  ['GET', /^\/products$/],
+  ['GET', /^\/stock$/],
+  ['GET', /^\/movements$/],
+  ['GET', /^\/purchases$/],
+  ['POST', /^\/purchases$/],
+  ['POST', /^\/transfers$/],
+  ['GET', /^\/transfer-orders$/],
+  ['POST', /^\/transfer-orders\/[^/]+\/(confirm|reject|cancel)$/],
+  ['POST', /^\/stocktake$/],
+  ['GET', /^\/orders$/],
+  ['POST', /^\/orders\/checkout$/],
+  ['POST', /^\/orders\/[^/]+\/void$/],
+  ['GET', /^\/members$/],
+  ['GET', /^\/members\/by-phone\/[^/]+$/],
+  ['POST', /^\/members$/], // 收银台现场建会员（会员为商户内共享数据）
+  ['GET', /^\/inventory\/list-serials$/],
+  ['POST', /^\/inventory\/check-serials$/],
+  ['GET', /^\/inventory\/serial-trace$/],
+];
+router.use(async (req, res, next) => {
+  try {
+    const user = await loadSession(req);
+    if (user && user.role === 'store_admin') {
+      const ok = STORE_ADMIN_ALLOW.some(([m, re]) => m === req.method && re.test(req.path));
+      if (!ok) return err(res, 403, '门店账号无权访问该功能');
+    }
+    return next();
+  } catch (e) {
+    console.error(e);
+    return err(res, 500, '服务器错误');
+  }
+});
 
 router.get(
   '/platform/stats',
@@ -356,6 +412,97 @@ router.post(
 
 /* ---------------- 租户接口（均需登录 + 租户作用域） ---------------- */
 const tenant = (req: Request, res: Response): string | null => requireTenant(req, res);
+
+/* ---------------- 门店登录账号管理（第四批，商户管理员维护） ---------------- */
+function denyStoreAdmin(req: Request, res: Response): boolean {
+  if (req.user!.role === 'store_admin') {
+    err(res, 403, '门店账号无权管理账号');
+    return true;
+  }
+  return false;
+}
+router.get(
+  '/accounts/store-accounts',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db
+      .select()
+      .from(accounts)
+      .where(and(eq(accounts.tenantId, tid), eq(accounts.role, 'store_admin')))
+      .orderBy(desc(accounts.createdAt));
+    const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+    const names = new Map(storeRows.map((s) => [s.id, s.name]));
+    return res.json(
+      rows.map((a) => ({
+        id: a.id,
+        username: a.username,
+        store_id: a.storeId,
+        store_name: a.storeId ? (names.get(a.storeId) ?? '') : '',
+        active: a.active,
+        created_at: a.createdAt,
+      })),
+    );
+  }),
+);
+router.post(
+  '/accounts/store-accounts',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const { username, password, storeId } = req.body || {};
+    if (!username || !password) return err(res, 400, '请填写登录账号和密码');
+    if (!storeId) return err(res, 400, '请选择绑定门店');
+    if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
+    const exists = await db.select().from(accounts).where(eq(accounts.username, username)).limit(1);
+    if (exists.length) return err(res, 400, '该登录账号已存在');
+    const [a] = await db
+      .insert(accounts)
+      .values({ tenantId: tid, username, passwordHash: await hashPassword(password), role: 'store_admin', storeId, active: true })
+      .returning();
+    return res.status(201).json({ id: a.id, username: a.username });
+  }),
+);
+router.post(
+  '/accounts/store-accounts/:id/active',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db
+      .select()
+      .from(accounts)
+      .where(and(eq(accounts.id, req.params.id), eq(accounts.tenantId, tid), eq(accounts.role, 'store_admin')))
+      .limit(1);
+    if (!rows.length) return err(res, 404, '门店账号不存在');
+    await db.update(accounts).set({ active: !!(req.body || {}).active }).where(eq(accounts.id, rows[0].id));
+    return res.json({ ok: true });
+  }),
+);
+router.post(
+  '/accounts/store-accounts/:id/reset-password',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const { password } = req.body || {};
+    if (!password) return err(res, 400, '请输入新密码');
+    const rows = await db
+      .select()
+      .from(accounts)
+      .where(and(eq(accounts.id, req.params.id), eq(accounts.tenantId, tid), eq(accounts.role, 'store_admin')))
+      .limit(1);
+    if (!rows.length) return err(res, 404, '门店账号不存在');
+    await db.update(accounts).set({ passwordHash: await hashPassword(password) }).where(eq(accounts.id, rows[0].id));
+    return res.json({ ok: true, username: rows[0].username });
+  }),
+);
 
 router.get(
   '/dashboard',
@@ -597,7 +744,8 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const storeIdRaw = (req.query.storeId as string) || '';
-    const storeId = storeIdRaw === 'all' ? '' : storeIdRaw;
+    const scopedStore = scopeStoreId(req);
+    const storeId = scopedStore ?? (storeIdRaw === 'all' ? '' : storeIdRaw);
     if (storeId && !(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     const prods = await db.select().from(products).where(eq(products.tenantId, tid)).orderBy(products.name);
     const storeConds = [eq(stores.tenantId, tid)];
@@ -664,6 +812,8 @@ router.post(
     const { storeId, supplier, remark, items } = req.body || {};
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && storeId !== scopedStore) return err(res, 403, '门店账号只能入本店库存');
     if (!Array.isArray(items) || !items.length) return err(res, 400, '采购明细不能为空');
     // 先校验全部明细（串号数量、串码规范、重复串号），再进事务
     const allSerials: string[] = [];
@@ -719,7 +869,9 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(purchases.tenantId, tid)];
-    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purchases.storeId, req.query.storeId as string));
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore) conds.push(eq(purchases.storeId, scopedStore));
+    else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purchases.storeId, req.query.storeId as string));
     const rows = await db.select().from(purchases).where(and(...conds)).orderBy(desc(purchases.createdAt));
     const out: any[] = [];
     for (const p of rows) {
@@ -730,48 +882,262 @@ router.get(
   }),
 );
 
-/* 调拨 */
+/* 调拨（第四批起改为确认流：发起只建调拨单，不挪库存；调入店确认后才生效） */
+
+function parseSerialList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.map((x) => String(x)) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 真正执行挪库：串号逐台改门店 + transfer_out/in 流水 + 两店库存增减。仅确认调拨单时调用。 */
+async function executeTransfer(
+  tx: any,
+  tid: string,
+  o: { fromStoreId: string; toStoreId: string; productId: string; serialManaged: boolean; serialList: string[]; qty: number; refId: string | null },
+) {
+  if (o.serialManaged) {
+    for (const s of o.serialList) {
+      const row = await tx
+        .select()
+        .from(serials)
+        .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, o.fromStoreId)))
+        .limit(1);
+      if (!row.length) throw Object.assign(new Error(`串号 ${s} 已不在调出门店库存中，无法确认调拨`), { status: 400 });
+      await tx.update(serials).set({ storeId: o.toStoreId }).where(eq(serials.id, row[0].id));
+      await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.fromStoreId, productId: o.productId, type: 'transfer_out', qtyChange: -1, serial: s, refId: o.refId, remark: null });
+      await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.toStoreId, productId: o.productId, type: 'transfer_in', qtyChange: 1, serial: s, refId: o.refId, remark: null });
+    }
+    await adjustStock(tx, tid, o.fromStoreId, o.productId, -o.serialList.length);
+    await adjustStock(tx, tid, o.toStoreId, o.productId, o.serialList.length);
+  } else {
+    await adjustStock(tx, tid, o.fromStoreId, o.productId, -o.qty);
+    await adjustStock(tx, tid, o.toStoreId, o.productId, o.qty);
+    await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.fromStoreId, productId: o.productId, type: 'transfer_out', qtyChange: -o.qty, serial: null, refId: o.refId, remark: null });
+    await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.toStoreId, productId: o.productId, type: 'transfer_in', qtyChange: o.qty, serial: null, refId: o.refId, remark: null });
+  }
+}
+
+async function transferOrderOutList(tid: string, rows: any[], req: Request) {
+  const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+  const storeNames = new Map(storeRows.map((s) => [s.id, s.name]));
+  const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+  const prodNames = new Map(prodRows.map((p) => [p.id, p.name]));
+  const accRows = await db.select().from(accounts).where(eq(accounts.tenantId, tid));
+  const accNames = new Map(accRows.map((a) => [a.id, a.username]));
+  const scopedStore = scopeStoreId(req);
+  const isAdmin = req.user!.role !== 'store_admin';
+  return rows.map((r) => {
+    const canHandle = r.status === 'pending' && (isAdmin || scopedStore === r.toStoreId);
+    return {
+      id: r.id,
+      transfer_no: r.transferNo,
+      from_store_id: r.fromStoreId,
+      from_store_name: storeNames.get(r.fromStoreId) ?? '',
+      to_store_id: r.toStoreId,
+      to_store_name: storeNames.get(r.toStoreId) ?? '',
+      product_id: r.productId,
+      product_name: prodNames.get(r.productId) ?? '',
+      qty: r.qty,
+      serials: parseSerialList(r.serials),
+      status: r.status,
+      created_by: r.createdBy,
+      created_by_name: r.createdBy ? (accNames.get(r.createdBy) ?? '') : '',
+      confirmed_by: r.confirmedBy,
+      confirmed_by_name: r.confirmedBy ? (accNames.get(r.confirmedBy) ?? '') : '',
+      confirmed_at: r.confirmedAt,
+      created_at: r.createdAt,
+      note: r.note,
+      can_confirm: canHandle,
+      can_reject: canHandle,
+      can_cancel: r.status === 'pending' && (isAdmin || r.createdBy === req.user!.accountId),
+    };
+  });
+}
+
+/* 发起调拨：只建单（pending），不挪库存、不写流水 */
 router.post(
   '/transfers',
   requireAuth,
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
-    const { fromStoreId, toStoreId, productId, qty, serial, serials: serialsIn } = req.body || {};
+    const { fromStoreId, toStoreId, productId, qty, serial, serials: serialsIn, remark } = req.body || {};
     if (!fromStoreId || !toStoreId || !productId) return err(res, 400, '请填写调出门店、调入门店和商品');
     if (fromStoreId === toStoreId) return err(res, 400, '调出门店与调入门店不能相同');
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && fromStoreId !== scopedStore) return err(res, 403, '门店账号只能从本店发起调拨');
     if (!(await assertStoreInTenant(fromStoreId, tid)) || !(await assertStoreInTenant(toStoreId, tid)))
       return err(res, 403, '门店不属于当前商户');
     const pr = await db.select().from(products).where(and(eq(products.id, productId), eq(products.tenantId, tid))).limit(1);
     if (!pr.length) return err(res, 403, '商品不属于当前商户');
-    const ss: string[] = Array.isArray(serialsIn) ? serialsIn : serial ? [serial] : [];
+    const ss: string[] = (Array.isArray(serialsIn) ? serialsIn : serial ? [serial] : [])
+      .map((x: any) => normalizeSerial(x))
+      .filter(Boolean);
     const q = pr[0].serialManaged ? ss.length : Number(qty);
     if (!q || q <= 0) return err(res, 400, '调拨数量不正确');
-    if (pr[0].serialManaged && !ss.length) return err(res, 400, '串号商品请指定串号');
-    await db.transaction(async (tx) => {
-      if (pr[0].serialManaged) {
-        for (const s of ss) {
-          const row = await tx
-            .select()
-            .from(serials)
-            .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, fromStoreId)))
-            .limit(1);
-          if (!row.length) throw Object.assign(new Error(`串号 ${s} 不在调出门店库存中`), { status: 400 });
-          await tx.update(serials).set({ storeId: toStoreId }).where(eq(serials.id, row[0].id));
-          await tx.insert(stockMovements).values({ tenantId: tid, storeId: fromStoreId, productId, type: 'transfer_out', qtyChange: -1, serial: s, refId: null, remark: null });
-          await tx.insert(stockMovements).values({ tenantId: tid, storeId: toStoreId, productId, type: 'transfer_in', qtyChange: 1, serial: s, refId: null, remark: null });
-        }
-        await adjustStock(tx, tid, fromStoreId, productId, -ss.length);
-        await adjustStock(tx, tid, toStoreId, productId, ss.length);
-      } else {
-        await adjustStock(tx, tid, fromStoreId, productId, -q);
-        await adjustStock(tx, tid, toStoreId, productId, q);
-        await tx.insert(stockMovements).values({ tenantId: tid, storeId: fromStoreId, productId, type: 'transfer_out', qtyChange: -q, serial: null, refId: null, remark: null });
-        await tx.insert(stockMovements).values({ tenantId: tid, storeId: toStoreId, productId, type: 'transfer_in', qtyChange: q, serial: null, refId: null, remark: null });
+    if (pr[0].serialManaged) {
+      if (!ss.length) return err(res, 400, '串号商品请指定串号');
+      assertSerialNoDupInBatch(ss);
+      for (const s of ss) {
+        const row = await db
+          .select()
+          .from(serials)
+          .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, fromStoreId), eq(serials.productId, productId)))
+          .limit(1);
+        if (!row.length) return err(res, 400, `串号 ${s} 不在调出门店库存中`);
       }
-    }).catch((e: any) => {
-      throw e;
+      const pend = await db
+        .select()
+        .from(transferOrders)
+        .where(and(eq(transferOrders.tenantId, tid), eq(transferOrders.status, 'pending')));
+      for (const p of pend) {
+        const occupied = parseSerialList(p.serials);
+        for (const s of ss) {
+          if (occupied.includes(s)) return err(res, 400, `串号 ${s} 已在调拨单 ${p.transferNo} 中待确认，不能重复发起`);
+        }
+      }
+    } else {
+      const st = await db.select().from(stock).where(and(eq(stock.storeId, fromStoreId), eq(stock.productId, productId))).limit(1);
+      if (!st.length || st[0].qty < q) return err(res, 400, '调出门店库存不足');
+    }
+    let no = transferNo();
+    for (let i = 0; i < 5; i++) {
+      const ex = await db.select().from(transferOrders).where(eq(transferOrders.transferNo, no)).limit(1);
+      if (!ex.length) break;
+      no = transferNo();
+    }
+    const [row] = await db
+      .insert(transferOrders)
+      .values({
+        tenantId: tid,
+        transferNo: no,
+        fromStoreId,
+        toStoreId,
+        productId,
+        qty: pr[0].serialManaged ? ss.length : q,
+        serials: pr[0].serialManaged ? JSON.stringify(ss) : '',
+        status: 'pending',
+        createdBy: req.user!.accountId,
+        note: remark || '',
+      })
+      .returning();
+    const [out] = await transferOrderOutList(tid, [row], req);
+    return res.status(201).json({ ok: true, transfer_order: out });
+  }),
+);
+
+/* 调拨单列表：门店账号只看与本店相关（调出或调入）的单 */
+router.get(
+  '/transfer-orders',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const scope = String(req.query.scope || 'all');
+    const conds = [eq(transferOrders.tenantId, tid)];
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore) conds.push(or(eq(transferOrders.fromStoreId, scopedStore), eq(transferOrders.toStoreId, scopedStore))!);
+    if (scope === 'pending_mine') {
+      conds.push(eq(transferOrders.status, 'pending'));
+      if (scopedStore) conds.push(eq(transferOrders.toStoreId, scopedStore));
+    } else if (scope === 'created_mine') {
+      conds.push(eq(transferOrders.createdBy, req.user!.accountId));
+    } else if (req.query.status) {
+      conds.push(eq(transferOrders.status, String(req.query.status)));
+    }
+    const rows = await db.select().from(transferOrders).where(and(...conds)).orderBy(desc(transferOrders.createdAt)).limit(200);
+    return res.json(await transferOrderOutList(tid, rows, req));
+  }),
+);
+
+async function loadPendingTransfer(req: Request, res: Response, tid: string) {
+  const rows = await db
+    .select()
+    .from(transferOrders)
+    .where(and(eq(transferOrders.id, req.params.id), eq(transferOrders.tenantId, tid)))
+    .limit(1);
+  if (!rows.length) {
+    err(res, 404, '调拨单不存在');
+    return null;
+  }
+  if (rows[0].status !== 'pending') {
+    err(res, 400, '该调拨单已处理，不能重复操作');
+    return null;
+  }
+  return rows[0];
+}
+
+/* 确认调拨：调入店门店账号或商户管理员（可代确认）。确认时再验一次串码并执行挪库。 */
+router.post(
+  '/transfer-orders/:id/confirm',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadPendingTransfer(req, res, tid);
+    if (!o) return;
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && scopedStore !== o.toStoreId) return err(res, 403, '只有调入店可确认该调拨单');
+    const pr = await db.select().from(products).where(eq(products.id, o.productId)).limit(1);
+    const serialList = parseSerialList(o.serials);
+    await db.transaction(async (tx) => {
+      await executeTransfer(tx, tid, {
+        fromStoreId: o.fromStoreId,
+        toStoreId: o.toStoreId,
+        productId: o.productId,
+        serialManaged: pr.length ? pr[0].serialManaged : serialList.length > 0,
+        serialList,
+        qty: o.qty,
+        refId: o.id,
+      });
+      await tx
+        .update(transferOrders)
+        .set({ status: 'confirmed', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(eq(transferOrders.id, o.id));
     });
+    return res.json({ ok: true });
+  }),
+);
+
+/* 驳回调拨：权限同确认；驳回不动任何库存 */
+router.post(
+  '/transfer-orders/:id/reject',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadPendingTransfer(req, res, tid);
+    if (!o) return;
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && scopedStore !== o.toStoreId) return err(res, 403, '只有调入店可驳回该调拨单');
+    await db
+      .update(transferOrders)
+      .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+      .where(eq(transferOrders.id, o.id));
+    return res.json({ ok: true });
+  }),
+);
+
+/* 撤销调拨：发起人本人或商户管理员；撤销不动任何库存 */
+router.post(
+  '/transfer-orders/:id/cancel',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadPendingTransfer(req, res, tid);
+    if (!o) return;
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && o.createdBy !== req.user!.accountId) return err(res, 403, '只能撤销自己发起的调拨单');
+    await db
+      .update(transferOrders)
+      .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+      .where(eq(transferOrders.id, o.id));
     return res.json({ ok: true });
   }),
 );
@@ -786,6 +1152,8 @@ router.post(
     const { storeId, productId, qty } = req.body || {};
     if (!storeId || !productId || !Number.isInteger(qty) || qty < 0) return err(res, 400, '请填写门店、商品和盘点数量');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && storeId !== scopedStore) return err(res, 403, '门店账号只能盘点本店库存');
     const pr = await db.select().from(products).where(and(eq(products.id, productId), eq(products.tenantId, tid))).limit(1);
     if (!pr.length) return err(res, 403, '商品不属于当前商户');
     if (pr[0].serialManaged) return err(res, 400, '串号商品不允许盘点数量，请以串号为准');
@@ -808,7 +1176,9 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(stockMovements.tenantId, tid)];
-    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(stockMovements.storeId, req.query.storeId as string));
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore) conds.push(eq(stockMovements.storeId, scopedStore));
+    else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(stockMovements.storeId, req.query.storeId as string));
     if (req.query.productId) conds.push(eq(stockMovements.productId, req.query.productId as string));
     return res.json(await db.select().from(stockMovements).where(and(...conds)).orderBy(desc(stockMovements.createdAt)).limit(500));
   }),
@@ -822,7 +1192,9 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(orders.tenantId, tid)];
-    if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(orders.storeId, req.query.storeId as string));
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore) conds.push(eq(orders.storeId, scopedStore));
+    else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(orders.storeId, req.query.storeId as string));
     const rows = await db.select().from(orders).where(and(...conds)).orderBy(desc(orders.createdAt));
     const out: any[] = [];
     for (const o of rows) {
@@ -842,6 +1214,8 @@ router.post(
     const { storeId, items, memberPhone, discount, pointsUsed, payMethod, memberCouponId, bookingId, today, staffId } = req.body || {};
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && storeId !== scopedStore) return err(res, 403, '门店账号只能在本店开单');
     if (!Array.isArray(items) || !items.length) return err(res, 400, '订单明细不能为空');
     const disc = round2(num(discount));
     const ptsUsed = Number(pointsUsed) || 0;
@@ -1033,6 +1407,8 @@ router.post(
     const rows = await db.select().from(orders).where(and(eq(orders.id, req.params.id), eq(orders.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该订单');
     const o = rows[0];
+    const scopedStore = scopeStoreId(req);
+    if (scopedStore && o.storeId !== scopedStore) return err(res, 403, '门店账号只能作废本店订单');
     if (o.status !== 'paid') return err(res, 400, '仅已支付订单可作废');
     await db.transaction(async (tx) => {
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, o.id));

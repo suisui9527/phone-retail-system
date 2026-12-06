@@ -8,6 +8,7 @@ import api, {
   type SerialTraceResult,
   type StockRow,
   type Store,
+  type TransferOrder,
 } from '../api';
 import { Empty, Modal } from '../components/ui';
 
@@ -1125,6 +1126,7 @@ function TransferTab(props: { stores: Store[]; fromStoreId: string; toast: (m: s
   const [serial, setSerial] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [listKey, setListKey] = useState(0);
 
   useEffect(() => {
     api.products('').then((l) => setProducts(asArray<Product>(l))).catch(() => setProducts([]));
@@ -1171,7 +1173,8 @@ function TransferTab(props: { stores: Store[]; fromStoreId: string; toast: (m: s
         qty: q,
         ...(isSerialProduct ? { serial: serial.trim() } : {}),
       });
-      props.toast('调拨成功');
+      props.toast('调拨单已创建，等待调入店确认');
+      setListKey((k) => k + 1);
       setProductId('');
       setToStoreId('');
       setQty('1');
@@ -1184,6 +1187,7 @@ function TransferTab(props: { stores: Store[]; fromStoreId: string; toast: (m: s
   };
 
   return (
+    <div>
     <form onSubmit={submit} style={{ maxWidth: 560 }}>
       {error && <div className="error-box">{error}</div>}
       <div className="field">
@@ -1246,10 +1250,137 @@ function TransferTab(props: { stores: Store[]; fromStoreId: string; toast: (m: s
       )}
       <div className="form-actions">
         <button className="btn btn-red" type="submit" disabled={busy}>
-          {busy ? '调拨中…' : '确认调拨'}
+          {busy ? '提交中…' : '发起调拨'}
         </button>
+        <span className="small muted" style={{ marginLeft: 8 }}>提交后只生成调拨单，调入店确认后才真正挪库存。</span>
       </div>
     </form>
+    <TransferOrdersList toast={props.toast} refreshKey={listKey} />
+    </div>
+  );
+}
+
+/* ---------------- 调拨单列表（确认流） ---------------- */
+
+function TransferOrdersList(props: { toast: (m: string) => void; refreshKey: number }) {
+  const [scope, setScope] = useState<'all' | 'pending_mine' | 'created_mine'>('all');
+  const [role, setRole] = useState('');
+  const [rows, setRows] = useState<TransferOrder[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [busyId, setBusyId] = useState('');
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      setRows(asArray<TransferOrder>(await api.transferOrders(scope)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '调拨单加载失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [scope]);
+  useEffect(() => {
+    void load();
+  }, [load, props.refreshKey]);
+  useEffect(() => {
+    api
+      .authState()
+      .then((s) => setRole(s.user?.role || ''))
+      .catch(() => setRole(''));
+  }, []);
+  const act = async (id: string, kind: 'confirm' | 'reject' | 'cancel') => {
+    setBusyId(id);
+    try {
+      if (kind === 'confirm') await api.confirmTransferOrder(id);
+      else if (kind === 'reject') await api.rejectTransferOrder(id);
+      else await api.cancelTransferOrder(id);
+      props.toast(kind === 'confirm' ? '已确认，库存已调拨' : kind === 'reject' ? '已驳回该调拨单' : '已撤销该调拨单');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '操作失败');
+    } finally {
+      setBusyId('');
+    }
+  };
+  const statusLabel = (s: string) =>
+    s === 'confirmed' ? '已确认' : s === 'rejected' ? '已驳回' : s === 'cancelled' ? '已撤销' : '待确认';
+  return (
+    <div style={{ marginTop: 24 }}>
+      <div className="toolbar">
+        <h2 className="section-title" style={{ margin: 0 }}>调拨单</h2>
+        <div className="spacer" />
+        {role !== 'store_admin' && (
+          <button type="button" className={scope === 'all' ? 'btn btn-sm btn-red' : 'btn btn-sm'} onClick={() => setScope('all')}>
+            全部
+          </button>
+        )}
+        <button type="button" className={scope === 'pending_mine' ? 'btn btn-sm btn-red' : 'btn btn-sm'} onClick={() => setScope('pending_mine')}>
+          待我确认
+        </button>
+        <button type="button" className={scope === 'created_mine' ? 'btn btn-sm btn-red' : 'btn btn-sm'} onClick={() => setScope('created_mine')}>
+          我发起的
+        </button>
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      {loading ? (
+        <p className="muted">加载中…</p>
+      ) : rows.length === 0 ? (
+        <Empty text="暂无调拨单。" />
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>单号</th>
+                <th>调出 → 调入</th>
+                <th>商品</th>
+                <th>数量/串码</th>
+                <th>状态</th>
+                <th>发起人</th>
+                <th>时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.transfer_no}</td>
+                  <td>
+                    {r.from_store_name} → {r.to_store_name}
+                  </td>
+                  <td>{r.product_name}</td>
+                  <td>{r.serials && r.serials.length ? r.serials.join('、') : `${r.qty} 件`}</td>
+                  <td>{statusLabel(r.status)}</td>
+                  <td>{r.created_by_name || '—'}</td>
+                  <td>{r.created_at ? String(r.created_at).replace('T', ' ').slice(0, 16) : '—'}</td>
+                  <td>
+                    <span style={{ display: 'inline-flex', gap: 6 }}>
+                      {r.can_confirm && (
+                        <button type="button" className="btn btn-sm btn-red" disabled={busyId === r.id} onClick={() => void act(r.id, 'confirm')}>
+                          确认
+                        </button>
+                      )}
+                      {r.can_reject && (
+                        <button type="button" className="btn btn-sm" disabled={busyId === r.id} onClick={() => void act(r.id, 'reject')}>
+                          驳回
+                        </button>
+                      )}
+                      {r.can_cancel && (
+                        <button type="button" className="btn btn-sm" disabled={busyId === r.id} onClick={() => void act(r.id, 'cancel')}>
+                          撤销
+                        </button>
+                      )}
+                      {!r.can_confirm && !r.can_reject && !r.can_cancel && '—'}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   );
 }
 

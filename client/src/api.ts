@@ -4,13 +4,15 @@
  * 所有接口失败返回 {error: '中文原因'}，前端原样展示 error 文本。
  */
 
-export type Role = 'super_admin' | 'tenant_admin';
+export type Role = 'super_admin' | 'tenant_admin' | 'store_admin';
 
 export interface AuthUser {
   username: string;
   role: Role;
   tenantId?: string;
   tenantName?: string;
+  storeId?: string | null; // 仅 store_admin：绑定门店
+  storeName?: string | null;
   viewingTenantId?: string | null;
 }
 
@@ -160,6 +162,41 @@ export interface Movement {
   serial?: string;
   createdAt?: string;
   remark?: string;
+  [key: string]: unknown;
+}
+
+export interface TransferOrder {
+  id: string;
+  transfer_no: string;
+  from_store_id: string;
+  from_store_name: string;
+  to_store_id: string;
+  to_store_name: string;
+  product_id: string;
+  product_name: string;
+  qty: number;
+  serials: string[];
+  status: 'pending' | 'confirmed' | 'rejected' | 'cancelled';
+  created_by?: string | null;
+  created_by_name?: string;
+  confirmed_by?: string | null;
+  confirmed_by_name?: string;
+  confirmed_at?: string | null;
+  created_at?: string;
+  note?: string;
+  can_confirm?: boolean;
+  can_reject?: boolean;
+  can_cancel?: boolean;
+  [key: string]: unknown;
+}
+
+export interface StoreAccount {
+  id: string;
+  username: string;
+  store_id?: string | null;
+  store_name?: string;
+  active?: boolean;
+  created_at?: string;
   [key: string]: unknown;
 }
 
@@ -359,8 +396,20 @@ export const api = {
     items: { productId: string; qty: number; costPrice: number; serials: string[] }[];
   }) => post<Purchase>('/api/purchases', body),
   stock: (storeId = 'all') => get<StockRow[]>(`/api/stock?storeId=${encodeURIComponent(storeId)}`),
-  transfer: (body: { fromStoreId: string; toStoreId: string; productId: string; qty: number; serial?: string }) =>
-    post<void>('/api/transfers', body),
+  transfer: (body: { fromStoreId: string; toStoreId: string; productId: string; qty: number; serial?: string; serials?: string[] }) =>
+    post<{ ok: boolean; transfer_order: TransferOrder }>('/api/transfers', body),
+  transferOrders: (scope: 'all' | 'pending_mine' | 'created_mine' = 'all') =>
+    get<TransferOrder[]>(`/api/transfer-orders?scope=${encodeURIComponent(scope)}`),
+  confirmTransferOrder: (id: string) => post<{ ok: boolean }>(`/api/transfer-orders/${id}/confirm`, {}),
+  rejectTransferOrder: (id: string) => post<{ ok: boolean }>(`/api/transfer-orders/${id}/reject`, {}),
+  cancelTransferOrder: (id: string) => post<{ ok: boolean }>(`/api/transfer-orders/${id}/cancel`, {}),
+  storeAccounts: () => get<StoreAccount[]>('/api/accounts/store-accounts'),
+  createStoreAccount: (body: { username: string; password: string; storeId: string }) =>
+    post<{ id: string; username: string }>('/api/accounts/store-accounts', body),
+  setStoreAccountActive: (id: string, active: boolean) =>
+    post<{ ok: boolean }>(`/api/accounts/store-accounts/${id}/active`, { active }),
+  resetStoreAccountPassword: (id: string, password: string) =>
+    post<{ ok: boolean }>(`/api/accounts/store-accounts/${id}/reset-password`, { password }),
   stocktake: (body: { storeId: string; productId: string; qty: number }) =>
     post<void>('/api/stocktake', body),
   movements: (storeId = 'all', productId = '') =>
