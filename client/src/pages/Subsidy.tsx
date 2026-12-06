@@ -10,7 +10,7 @@ function errMsg(e: unknown): string {
 }
 
 const ORDER_STATUS: Record<string, string> = {
-  draft: '草稿', submitted: '已提交', approved: '已通过', received: '已到账', rejected: '已驳回',
+  draft: '草稿', submitted: '已提交', approved: '已通过', received: '已到账', rejected: '已驳回', cancelled: '已取消',
 };
 
 export default function SubsidyPage(props: { storeId: string; toast: (m: string) => void }) {
@@ -52,6 +52,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
   const [showForm, setShowForm] = useState(false);
   const [attachOrder, setAttachOrder] = useState<R | null>(null);
   const [progressOrder, setProgressOrder] = useState<R | null>(null);
+  const [editOrder, setEditOrder] = useState<R | null>(null);
   const { toast, node: toastNode } = useToast();
   const load = async () => {
     setLoading(true);
@@ -151,6 +152,27 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
                 )}
                 <button className="btn btn-sm" type="button" onClick={() => setAttachOrder(r)}>附件</button>
                 <button className="btn btn-sm" type="button" onClick={() => setProgressOrder(r)}>结算/申报</button>
+                {str(r, 'status') !== 'cancelled' && (
+                  <button className="btn btn-sm" type="button" onClick={() => setEditOrder(r)}>编辑</button>
+                )}
+                {(str(r, 'status') === 'draft' || str(r, 'status') === 'submitted') && (
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm('确认取消这张国补订单吗？')) return;
+                      try {
+                        await apiRaw.post('/api/subsidy/cancel-subsidy-order', { orderId: str(r, 'id') });
+                        toast('国补订单已取消');
+                        await load();
+                      } catch (e) {
+                        toast(errMsg(e));
+                      }
+                    }}
+                  >
+                    取消
+                  </button>
+                )}
               </span>
             ),
           },
@@ -181,6 +203,17 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
           onSaved={async () => {
             setProgressOrder(null);
             toast('结算/申报状态已更新');
+            await load();
+          }}
+        />
+      )}
+      {editOrder && (
+        <SubsidyOrderEditForm
+          order={editOrder}
+          onClose={() => setEditOrder(null)}
+          onSaved={async () => {
+            setEditOrder(null);
+            toast('国补订单已保存');
             await load();
           }}
         />
@@ -1307,5 +1340,58 @@ function StatsSection(props: { storeId: string }) {
         />
       )}
     </div>
+  );
+}
+
+function SubsidyOrderEditForm(props: { order: R; onClose: () => void; onSaved: () => void }) {
+  const o = props.order;
+  const [customerName, setCustomerName] = useState(str(o, 'customer_name', 'customerName'));
+  const [phone, setPhone] = useState(str(o, 'phone'));
+  const [address, setAddress] = useState(str(o, 'address'));
+  const [note, setNote] = useState(str(o, 'note'));
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/subsidy/update-subsidy-order', { orderId: str(o, 'id'), customerName, phone, address, note });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`编辑国补订单 — ${str(o, 'order_no', 'orderNo')}`} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <p className="muted small" style={{ marginTop: 0 }}>只可改客户姓名/电话/地址/备注；金额与补贴不对请取消后重开（已到账的不能取消）。</p>
+        <div className="form-grid">
+          <div className="field">
+            <label>客户姓名</label>
+            <input className="input" value={customerName} onChange={(e) => setCustomerName(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>客户电话</label>
+            <input className="input" value={phone} onChange={(e) => setPhone(e.target.value)} />
+          </div>
+        </div>
+        <div className="field">
+          <label>地址</label>
+          <input className="input" value={address} onChange={(e) => setAddress(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>备注</label>
+          <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }

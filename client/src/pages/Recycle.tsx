@@ -58,6 +58,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
   const [error, setError] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [cancelOrder, setCancelOrder] = useState<R | null>(null);
+  const [editOrder, setEditOrder] = useState<R | null>(null);
   const { toast, node: toastNode } = useToast();
   const load = async () => {
     setLoading(true);
@@ -121,6 +122,9 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
                   <button className="btn btn-sm btn-red" type="button" onClick={() => void confirm(r)}>确认回收</button>
                 )}
                 {str(r, 'status') !== 'cancelled' && (
+                  <button className="btn btn-sm" type="button" onClick={() => setEditOrder(r)}>编辑</button>
+                )}
+                {str(r, 'status') !== 'cancelled' && (
                   <button className="btn btn-sm" type="button" onClick={() => setCancelOrder(r)}>取消</button>
                 )}
               </span>
@@ -151,8 +155,78 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
           }}
         />
       )}
+      {editOrder && (
+        <RecycleOrderEditForm
+          order={editOrder}
+          onClose={() => setEditOrder(null)}
+          onSaved={async () => {
+            setEditOrder(null);
+            toast('回收单已保存');
+            await load();
+          }}
+        />
+      )}
       {toastNode}
     </div>
+  );
+}
+
+function RecycleOrderEditForm(props: { order: R; onClose: () => void; onSaved: () => void }) {
+  const o = props.order;
+  const pending = str(o, 'status') === 'pending';
+  const [customerName, setCustomerName] = useState(str(o, 'customer_name', 'customerName'));
+  const [customerPhone, setCustomerPhone] = useState(str(o, 'customer_phone', 'customerPhone'));
+  const [note, setNote] = useState(str(o, 'note'));
+  const [price, setPrice] = useState(String(num(o, 'price_cents', 'priceYuan') || ''));
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/recycle/update-recycle-order', {
+        orderId: str(o, 'id'),
+        customerName,
+        customerPhone,
+        note,
+        ...(pending ? { priceYuan: Number(price) || 0 } : {}),
+      });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`编辑回收单 — ${str(o, 'order_no', 'orderNo')}`} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="form-grid">
+          <div className="field">
+            <label>客户姓名</label>
+            <input className="input" value={customerName} onChange={(e) => setCustomerName(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>客户电话</label>
+            <input className="input" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} />
+          </div>
+        </div>
+        <div className="field">
+          <label>回收价（元）{pending ? '' : '（已确认入库，不可改价；改价请取消后重开）'}</label>
+          <input className="input" type="number" min={0} step="0.01" value={price} disabled={!pending} onChange={(e) => setPrice(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>备注</label>
+          <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -901,6 +975,26 @@ function ResaleSection(props: { storeId: string; toast: (m: string) => void }) {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.storeId]);
+  const voidResale = async (r: R) => {
+    if (!window.confirm('确认撤销这笔转售吗？收款将冲回，回收机回到在库。')) return;
+    try {
+      await apiRaw.post('/api/recycle/void-recycle-resale', { resaleId: str(r, 'id') });
+      toast('转售已撤销，回收机已回到在库');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const voidPurchase = async (r: R) => {
+    if (!window.confirm('确认作废这张回收采购单吗？仅当所购机器都还在库时可作废，已付款将冲回。')) return;
+    try {
+      await apiRaw.post('/api/recycle/void-recycle-purchase', { purchaseId: str(r, 'id') });
+      toast('回收采购单已作废');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
   return (
     <div>
       {error && <div className="error-box">{error}</div>}
@@ -920,6 +1014,12 @@ function ResaleSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '毛利', num: true, render: (r) => yuanOf(r, 'gross_cents', 'grossYuan') },
           { label: '买家', render: (r) => str(r, 'buyer_name', 'buyerName') || '—' },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
+          {
+            label: '操作',
+            render: (r) => (
+              <button className="btn btn-sm" type="button" onClick={() => void voidResale(r)}>撤销转售</button>
+            ),
+          },
         ]}
         rows={resales}
       />
@@ -933,6 +1033,12 @@ function ResaleSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '总成本', num: true, render: (r) => yuanOf(r, 'total_cost_cents', 'totalCostYuan') },
           { label: '已付', num: true, render: (r) => yuanOf(r, 'paid_cents', 'paidYuan') },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
+          {
+            label: '操作',
+            render: (r) => (
+              <button className="btn btn-sm" type="button" onClick={() => void voidPurchase(r)}>作废</button>
+            ),
+          },
         ]}
         rows={purchases}
       />

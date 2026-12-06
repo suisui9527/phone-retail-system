@@ -51,6 +51,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showForm, setShowForm] = useState(false);
+  const [editRow, setEditRow] = useState<R | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const { toast, node: toastNode } = useToast();
   const load = async () => {
@@ -141,6 +142,32 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '佣金已结', render: (r) => (r.commission_paid ? <Tag text="已结算" tone="green" /> : '未结算') },
           { label: '状态', render: (r) => <Tag text={str(r, 'status') === 'refunded' ? '已退款' : '正常'} tone={str(r, 'status') === 'refunded' ? 'red' : 'green'} /> },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
+          {
+            label: '操作',
+            render: (r) => (
+              <span className="inline-row">
+                <button className="btn btn-sm" type="button" onClick={() => setEditRow(r)}>编辑</button>
+                {str(r, 'status') === 'active' && !r.commission_paid && r.actual_commission_cents == null && (
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm('确认删除这张办错的业务单吗？仅限未结算佣金、无对账数据且当月未生成结算单的单据。')) return;
+                      try {
+                        await apiRaw.post('/api/carrier/delete-carrier-order', { id: str(r, 'id') });
+                        toast('业务单已删除');
+                        await load();
+                      } catch (e) {
+                        toast(errMsg(e));
+                      }
+                    }}
+                  >
+                    删除
+                  </button>
+                )}
+              </span>
+            ),
+          },
         ]}
         rows={list}
       />
@@ -155,8 +182,67 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
           }}
         />
       )}
+      {editRow && (
+        <CarrierOrderEditForm
+          order={editRow}
+          onClose={() => setEditRow(null)}
+          onSaved={async () => {
+            setEditRow(null);
+            toast('业务单已保存');
+            await load();
+          }}
+        />
+      )}
       {toastNode}
     </div>
+  );
+}
+
+function CarrierOrderEditForm(props: { order: R; onClose: () => void; onSaved: () => void }) {
+  const o = props.order;
+  const [customerName, setCustomerName] = useState(str(o, 'customer_name', 'customerName'));
+  const [customerPhone, setCustomerPhone] = useState(str(o, 'customer_phone', 'customerPhone'));
+  const [note, setNote] = useState(str(o, 'note'));
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/carrier/update-carrier-order', { id: str(o, 'id'), customerName, customerPhone, note });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`编辑业务单 — ${str(o, 'order_no', 'orderNo')}`} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <p className="muted small" style={{ marginTop: 0 }}>只可改客户姓名/电话/备注等不影响账目的字段；金额、佣金不对请走批量退款后重办。</p>
+        <div className="form-grid">
+          <div className="field">
+            <label>客户姓名</label>
+            <input className="input" value={customerName} onChange={(e) => setCustomerName(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>客户电话</label>
+            <input className="input" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} />
+          </div>
+        </div>
+        <div className="field">
+          <label>备注</label>
+          <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

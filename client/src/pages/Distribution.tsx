@@ -254,14 +254,34 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
             ),
           },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
+          { label: '状态', render: (r) => (str(r, 'status') === 'voided' ? <Tag text="已作废" tone="red" /> : <Tag text="正常" tone="green" />) },
           {
             label: '操作',
-            render: (r) =>
-              num(r, 'due_cents', 'dueYuan') > 0 ? (
-                <button className="btn btn-sm" type="button" onClick={() => setCollectOrder(r)}>收款核销</button>
-              ) : (
-                '—'
-              ),
+            render: (r) => (
+              <span className="inline-row">
+                {num(r, 'due_cents', 'dueYuan') > 0 && str(r, 'status') !== 'voided' && (
+                  <button className="btn btn-sm" type="button" onClick={() => setCollectOrder(r)}>收款核销</button>
+                )}
+                {str(r, 'status') !== 'voided' && (
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm('确认作废这张分销单吗？库存、串码、应收将回滚，已收款将退回。已有退货记录的单不能作废。')) return;
+                      try {
+                        await apiRaw.post('/api/distribution/void-dist-order', { orderId: str(r, 'id') });
+                        toast('分销单已作废并回滚');
+                        await load();
+                      } catch (e) {
+                        toast(errMsg(e));
+                      }
+                    }}
+                  >
+                    作废
+                  </button>
+                )}
+              </span>
+            ),
           },
         ]}
         rows={list}

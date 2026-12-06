@@ -1563,6 +1563,7 @@ function PurchasesTab(props: { storeId: string; toast: (m: string) => void }) {
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [editing, setEditing] = useState<Purchase | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1590,6 +1591,31 @@ function PurchasesTab(props: { storeId: string; toast: (m: string) => void }) {
       await load();
     } catch (e) {
       props.toast(e instanceof Error ? e.message : '审核失败');
+    }
+  };
+
+  const delPurchase = async (p: Purchase) => {
+    if (!window.confirm('确认删除这张待审核采购单吗？删除会留操作日志。')) return;
+    try {
+      await api.deletePurchase(p.id);
+      props.toast('采购单已删除');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '删除失败');
+    }
+  };
+
+  const editNote = async (p: Purchase) => {
+    const supplier = window.prompt('供应商（可改）', p.supplier || '');
+    if (supplier === null) return;
+    const remark = window.prompt('备注（可改）', p.remark || '');
+    if (remark === null) return;
+    try {
+      await api.updatePurchaseNote(p.id, { supplier, remark });
+      props.toast('已保存');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '保存失败');
     }
   };
 
@@ -1653,6 +1679,26 @@ function PurchasesTab(props: { storeId: string; toast: (m: string) => void }) {
                       </>
                     )}
                     {p.status === 'pending' && !isAdmin && <span className="small muted"> 等待商户管理员审核</span>}
+                    {p.status === 'pending' && (
+                      <>
+                        {' '}
+                        <button className="btn btn-sm" type="button" onClick={() => setEditing(p)}>
+                          编辑
+                        </button>{' '}
+                        <button className="btn btn-sm" type="button" onClick={() => void delPurchase(p)}>
+                          删除
+                        </button>
+                      </>
+                    )}
+                    {p.status !== 'pending' && (
+                      <>
+                        {' '}
+                        <button className="btn btn-sm" type="button" onClick={() => void editNote(p)}>
+                          改供应商/备注
+                        </button>
+                        <span className="small muted"> 已生效单据不能改明细/删除</span>
+                      </>
+                    )}
                   </td>
                 </tr>
                 {open && (
@@ -1682,7 +1728,120 @@ function PurchasesTab(props: { storeId: string; toast: (m: string) => void }) {
           })}
         </tbody>
       </table>
+      {editing && (
+        <PurchaseEditModal
+          purchase={editing}
+          toast={props.toast}
+          onClose={() => setEditing(null)}
+          onSaved={async () => {
+            setEditing(null);
+            await load();
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function PurchaseEditModal(props: { purchase: Purchase; toast: (m: string) => void; onClose: () => void; onSaved: () => void }) {
+  const [supplier, setSupplier] = useState(props.purchase.supplier || '');
+  const [remark, setRemark] = useState(props.purchase.remark || '');
+  const [items, setItems] = useState(
+    (props.purchase.items || []).map((it) => ({
+      productId: it.productId || '',
+      productName: it.productName || '',
+      qty: String(it.qty),
+      costPrice: String(it.costPrice),
+      serialsText: (it.serials || []).join('\n'),
+    })),
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const payload = items.map((it) => ({
+      productId: it.productId,
+      qty: Math.floor(Number(it.qty) || 0),
+      costPrice: Number(it.costPrice) || 0,
+      serials: it.serialsText.split(/[\s,，]+/).map((x) => x.trim()).filter(Boolean),
+    }));
+    if (!payload.length || payload.some((i) => !i.productId || i.qty < 1 || !(i.costPrice > 0))) {
+      setError('每行都要有商品、数量 ≥1、进价 >0');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.updatePurchase(props.purchase.id, { supplier, remark, items: payload });
+      props.toast('采购单已保存（仍为待审核）');
+      props.onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="编辑待审核采购单" onClose={props.onClose} wide>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="form-grid">
+          <div className="field">
+            <label>供应商</label>
+            <input className="input" value={supplier} onChange={(e) => setSupplier(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>备注</label>
+            <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} />
+          </div>
+        </div>
+        {items.map((it, idx) => (
+          <div key={idx} className="form-grid" style={{ alignItems: 'end' }}>
+            <div className="field">
+              <label>商品</label>
+              <input className="input" value={it.productName || it.productId} disabled />
+            </div>
+            <div className="field">
+              <label>数量</label>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                value={it.qty}
+                onChange={(e) => setItems(items.map((x, i) => (i === idx ? { ...x, qty: e.target.value } : x)))}
+              />
+            </div>
+            <div className="field">
+              <label>进价（元）</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                step="0.01"
+                value={it.costPrice}
+                onChange={(e) => setItems(items.map((x, i) => (i === idx ? { ...x, costPrice: e.target.value } : x)))}
+              />
+            </div>
+            <div className="field">
+              <label>串码（每行一个，可空）</label>
+              <textarea
+                className="textarea"
+                rows={2}
+                value={it.serialsText}
+                onChange={(e) => setItems(items.map((x, i) => (i === idx ? { ...x, serialsText: e.target.value } : x)))}
+              />
+            </div>
+          </div>
+        ))}
+        <p className="muted small">商品不可在此更换（换商品请删除该单后重开）；保存后仍需商户管理员审核入库。</p>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -1980,6 +2139,27 @@ function StocktakeOrdersSection(props: { storeId: string; toast: (m: string) => 
                         {' '}
                         <button className="btn btn-sm" type="button" onClick={() => void act(o, 'confirm')}>确认调账</button>{' '}
                         <button className="btn btn-sm" type="button" onClick={() => void act(o, 'reject')}>驳回</button>
+                      </>
+                    )}
+                    {o.status === 'draft' && (
+                      <>
+                        {' '}
+                        <button
+                          className="btn btn-sm"
+                          type="button"
+                          onClick={async () => {
+                            if (!window.confirm('确认删除这张草稿盘点单吗？')) return;
+                            try {
+                              await api.deleteStocktake(o.id);
+                              props.toast('草稿盘点单已删除');
+                              await load();
+                            } catch (e) {
+                              props.toast(e instanceof Error ? e.message : '删除失败');
+                            }
+                          }}
+                        >
+                          删除
+                        </button>
                       </>
                     )}
                   </td>

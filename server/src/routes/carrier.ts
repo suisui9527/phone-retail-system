@@ -40,7 +40,7 @@ import {
   stores,
   tenants,
 } from '../db/schema';
-import { fail, num, parseRange, postFlow, round2, tenant, wrap } from './common';
+import { fail, num, parseRange, postFlow, round2, tenant, wrap, writeOpLog } from './common';
 
 export const carrierRouter = express.Router();
 carrierRouter.use(requireAuth);
@@ -1905,5 +1905,75 @@ carrierRouter.post(
       .values({ tenantId: tid, operatorName, storeId, kind, amount: String(amount), note: s(b.note, 200) })
       .returning();
     return res.json({ ok: true, id: row.id });
+  }),
+);
+
+/* ---------------- 业务单编辑/删除（第十一批） ---------------- */
+
+carrierRouter.post(
+  '/update-carrier-order',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const id = s(b.id ?? b.orderId, 64);
+    const rows = await db.select().from(carrierOrders).where(and(eq(carrierOrders.id, id), eq(carrierOrders.tenantId, tid))).limit(1);
+    if (!rows.length) fail('业务单不存在');
+    const o = rows[0];
+    const set: any = {};
+    if (b.customerName != null) set.customerName = s(b.customerName, 60);
+    if (b.customerPhone != null) set.customerPhone = s(b.customerPhone, 30);
+    if (b.note != null) set.note = s(b.note, 300);
+    if (!Object.keys(set).length) fail('没有要修改的字段');
+    await db.update(carrierOrders).set(set).where(eq(carrierOrders.id, o.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: (req as any).user?.accountId ?? null,
+      action: 'edit',
+      targetType: 'carrier_order',
+      targetId: o.id,
+      summary: `编辑运营商业务单 ${o.orderNo} 非关键字段：${Object.keys(set).join('、')}`,
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+carrierRouter.post(
+  '/delete-carrier-order',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const id = s(b.id ?? b.orderId, 64);
+    const rows = await db.select().from(carrierOrders).where(and(eq(carrierOrders.id, id), eq(carrierOrders.tenantId, tid))).limit(1);
+    if (!rows.length) fail('业务单不存在');
+    const o = rows[0];
+    if (o.status !== 'active') fail('只有正常状态的业务单可以删除；已退款的单据保留作账目凭证');
+    if (o.commissionPaid) fail('该业务单佣金已结算，不能删除；如办错请走业务退款');
+    if (o.actualCommission != null) fail('该业务单已有逐单对账实际佣金，不能删除；如办错请走业务退款');
+    const month = iso(o.createdAt).slice(0, 7);
+    const settlements = await db
+      .select()
+      .from(carrierSettlements)
+      .where(and(
+        eq(carrierSettlements.tenantId, tid),
+        eq(carrierSettlements.operatorName, o.operatorName),
+        eq(carrierSettlements.storeId, o.storeId),
+        eq(carrierSettlements.month, month),
+      ))
+      .limit(1);
+    if (settlements.length) fail('该业务单所在月份已生成月度结算单，不能删除；如办错请走业务退款');
+    await db.transaction(async (tx) => {
+      await tx.delete(carrierOrders).where(eq(carrierOrders.id, o.id));
+      await writeOpLog(tx, {
+        tenantId: tid,
+        accountId: (req as any).user?.accountId ?? null,
+        action: 'delete',
+        targetType: 'carrier_order',
+        targetId: o.id,
+        summary: `删除办错的运营商业务单 ${o.orderNo}（${o.operatorName} · ${o.customerName}，金额 ${yuan(o.amount)} 元，未结算佣金）`,
+      });
+    });
+    return res.json({ ok: true });
   }),
 );

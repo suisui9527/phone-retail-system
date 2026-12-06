@@ -39,6 +39,7 @@ import {
   postFlow,
   tenant,
   wrap,
+  writeOpLog,
 } from './common';
 
 export const purchaseRouter = express.Router();
@@ -1054,5 +1055,71 @@ purchaseRouter.get(
         created_at: iso(r.createdAt),
       })),
     });
+  }),
+);
+
+/* 要货单编辑/撤销（第十一批）：仅 pending 可改数量/原因、可撤销；已审核的走审核流结果。 */
+purchaseRouter.post(
+  '/purchase/update-pur-store-request',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    if (!b.id) fail('请选择要货单');
+    const rows = await db
+      .select()
+      .from(purStoreRequests)
+      .where(and(eq(purStoreRequests.id, String(b.id)), eq(purStoreRequests.tenantId, tid)))
+      .limit(1);
+    if (!rows.length) fail('要货单不存在');
+    const r = rows[0];
+    if (r.status !== 'pending') fail('只有待审核的要货单可以编辑；已审核的请联系审核人处理');
+    const set: any = {};
+    if (b.qty != null) {
+      const qty = Number(b.qty);
+      if (!Number.isInteger(qty) || qty < 1) fail('要货数量应为正整数');
+      set.requestQty = qty;
+    }
+    if (b.reason != null) set.reason = s(b.reason);
+    if (b.note != null) set.note = s(b.note);
+    if (!Object.keys(set).length) fail('没有要修改的字段');
+    await db.update(purStoreRequests).set(set).where(eq(purStoreRequests.id, r.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: req.user?.accountId ?? null,
+      action: 'edit',
+      targetType: 'pur_store_request',
+      targetId: r.id,
+      summary: `编辑要货单（${r.productName}）：${Object.keys(set).join('、')}`,
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+purchaseRouter.post(
+  '/purchase/cancel-pur-store-request',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    if (!b.id) fail('请选择要货单');
+    const rows = await db
+      .select()
+      .from(purStoreRequests)
+      .where(and(eq(purStoreRequests.id, String(b.id)), eq(purStoreRequests.tenantId, tid)))
+      .limit(1);
+    if (!rows.length) fail('要货单不存在');
+    const r = rows[0];
+    if (r.status !== 'pending') fail('只有待审核的要货单可以撤销');
+    await db.update(purStoreRequests).set({ status: 'cancelled' }).where(eq(purStoreRequests.id, r.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: req.user?.accountId ?? null,
+      action: 'cancel',
+      targetType: 'pur_store_request',
+      targetId: r.id,
+      summary: `撤销要货单（${r.productName} × ${r.requestQty}）`,
+    });
+    return res.json({ ok: true });
   }),
 );

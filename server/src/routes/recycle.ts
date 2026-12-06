@@ -56,6 +56,7 @@ import {
   sql,
   tenant,
   wrap,
+  writeOpLog,
 } from './common';
 
 export const recycleRouter = express.Router();
@@ -1161,4 +1162,129 @@ recycleRouter.get('/platform-recycle-stats', requireSuper, wrap(async (_req, res
     total_stock_value_cents: tot((x) => x.stock_value_cents),
     tenants: out,
   });
+}));
+
+/* ---------------- 单据编辑/作废（第十一批） ---------------- */
+
+function recycleStoreScope(req: any, storeId: string): boolean {
+  const u = req.user;
+  if (!u || u.role !== 'store_admin') return true;
+  const allowed = new Set<string>([u.storeId, ...((u.extraStoreIds as string[] | undefined) ?? [])].filter(Boolean) as string[]);
+  return allowed.has(storeId);
+}
+
+recycleRouter.post('/update-recycle-order', wrap(async (req, res) => {
+  const tid = tenant(req, res);
+  if (!tid) return;
+  const b = req.body || {};
+  const order = await getRecycleOrder(tid, s(b.orderId ?? b.id));
+  if (!recycleStoreScope(req, order.storeId)) return err(res, 403, '门店账号只能编辑本店或授权门店的回收单');
+  if (order.status === 'cancelled') return err(res, 400, '回收单已取消，不能再编辑');
+  const set: any = {};
+  if (b.customerName != null) set.customerName = s(b.customerName);
+  if (b.customerPhone != null) set.customerPhone = s(b.customerPhone);
+  if (b.note != null) set.note = s(b.note);
+  if (b.priceYuan != null) {
+    if (order.status !== 'pending') {
+      return err(res, 400, '回收单已确认入库，回收价不能再改；如需调整请取消回收单后重新开单');
+    }
+    const price = yuan(b.priceYuan);
+    if (!(price >= 0)) return err(res, 400, '回收价不正确');
+    set.price = String(price);
+  }
+  if (!Object.keys(set).length) return err(res, 400, '没有要修改的字段');
+  await db.update(recycleOrders).set(set).where(eq(recycleOrders.id, order.id));
+  await writeOpLog(db, {
+    tenantId: tid,
+    accountId: req.user?.accountId ?? null,
+    action: 'edit',
+    targetType: 'recycle_order',
+    targetId: order.id,
+    summary: `编辑回收单 ${order.orderNo}：${Object.keys(set).join('、')}`,
+  });
+  return res.json({ ok: true });
+}));
+
+recycleRouter.post('/void-recycle-resale', wrap(async (req, res) => {
+  const tid = tenant(req, res);
+  if (!tid) return;
+  const b = req.body || {};
+  const resaleId = s(b.resaleId ?? b.id);
+  const rows = await db.select().from(recycleResales).where(and(eq(recycleResales.id, resaleId), eq(recycleResales.tenantId, tid)));
+  if (!rows.length) return err(res, 404, '转售记录不存在');
+  const resale = rows[0];
+  if (!recycleStoreScope(req, resale.storeId)) return err(res, 403, '门店账号只能撤销本店或授权门店的转售');
+  const unit = await requireRecycleUnit(tid, resale.stockId);
+  if (unit.status !== 'resold') return err(res, 400, '该回收机当前不是已转售状态，无法撤销转售');
+  await db.transaction(async (tx) => {
+    await tx.update(recycleStock).set({ status: 'in_stock' }).where(eq(recycleStock.id, unit.id));
+    if (unit.recycleOrderId) {
+      await tx.update(recycleOrders).set({ status: 'recycled' }).where(and(eq(recycleOrders.id, unit.recycleOrderId), eq(recycleOrders.status, 'resold')));
+    }
+    const price = yuan(resale.price);
+    if (price > 0) {
+      await postFlow(tx, {
+        tenantId: tid, storeId: resale.storeId, accountId: resale.accountId,
+        direction: 'out', amount: price, category: '回收转售退款',
+        sourceType: 'recycle_resale', sourceId: resale.id,
+        remark: `撤销转售冲回 · 串号 ${unit.imei}`,
+      });
+    }
+    await tx.delete(recycleResales).where(eq(recycleResales.id, resale.id));
+    await writeOpLog(tx, {
+      tenantId: tid,
+      accountId: req.user?.accountId ?? null,
+      action: 'void',
+      targetType: 'recycle_resale',
+      targetId: resale.id,
+      summary: `撤销回收转售（串号 ${unit.imei}，金额 ${price} 元），回收机回到在库`,
+    });
+  });
+  return res.json({ ok: true });
+}));
+
+recycleRouter.post('/void-recycle-purchase', wrap(async (req, res) => {
+  const tid = tenant(req, res);
+  if (!tid) return;
+  const b = req.body || {};
+  const purchaseId = s(b.purchaseId ?? b.id);
+  const rows = await db.select().from(recyclePurchases).where(and(eq(recyclePurchases.id, purchaseId), eq(recyclePurchases.tenantId, tid)));
+  if (!rows.length) return err(res, 404, '回收采购单不存在');
+  const purchase = rows[0];
+  if (!recycleStoreScope(req, purchase.storeId)) return err(res, 403, '门店账号只能作废本店或授权门店的回收采购单');
+  // 回收采购的机器通过 recycle_orders(source='purchase', sourceId=purchase.id) 关联
+  const linkedOrders = await db.select().from(recycleOrders).where(and(eq(recycleOrders.tenantId, tid), eq(recycleOrders.source, 'purchase'), eq(recycleOrders.sourceId, purchase.id)));
+  const linkedUnits = linkedOrders.length
+    ? await db.select().from(recycleStock).where(inArray(recycleStock.recycleOrderId, linkedOrders.map((o: any) => o.id)))
+    : [];
+  for (const u of linkedUnits) {
+    if (u.status !== 'in_stock') return err(res, 400, '该采购单已有机器被转售/转出/退货，不能整单作废；请逐台处理');
+  }
+  await db.transaction(async (tx) => {
+    for (const u of linkedUnits) {
+      await tx.update(recycleStock).set({ status: 'removed' }).where(eq(recycleStock.id, u.id));
+    }
+    for (const o of linkedOrders) {
+      await tx.update(recycleOrders).set({ status: 'cancelled', cancelReason: '回收采购作废' }).where(eq(recycleOrders.id, o.id));
+    }
+    const paid = yuan(purchase.paid);
+    if (paid > 0) {
+      await postFlow(tx, {
+        tenantId: tid, storeId: purchase.storeId, accountId: null,
+        direction: 'in', amount: paid, category: '回收退款',
+        sourceType: 'recycle_purchase', sourceId: purchase.id,
+        remark: '回收采购作废冲回已付款',
+      });
+    }
+    await tx.delete(recyclePurchases).where(eq(recyclePurchases.id, purchase.id));
+    await writeOpLog(tx, {
+      tenantId: tid,
+      accountId: req.user?.accountId ?? null,
+      action: 'void',
+      targetType: 'recycle_purchase',
+      targetId: purchase.id,
+      summary: `作废回收采购单（供应商 ${purchase.supplier}，总成本 ${yuan(purchase.totalCost)} 元，已付 ${paid} 元已冲回）`,
+    });
+  });
+  return res.json({ ok: true });
 }));

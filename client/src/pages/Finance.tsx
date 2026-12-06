@@ -423,6 +423,7 @@ function DocsSection(_props: { toast: (m: string) => void }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showForm, setShowForm] = useState(false);
+  const [editDoc, setEditDoc] = useState<R | null>(null);
   const [busyId, setBusyId] = useState('');
   const { toast, node: toastNode } = useToast();
 
@@ -547,6 +548,31 @@ function DocsSection(_props: { toast: (m: string) => void }) {
                   {st === 'draft' && (
                     <button className="btn btn-sm" type="button" disabled={busy} onClick={() => void act(r, 'submit')}>提交审核</button>
                   )}
+                  {st === 'draft' && (
+                    <button className="btn btn-sm" type="button" disabled={busy} onClick={() => setEditDoc(r)}>编辑</button>
+                  )}
+                  {st === 'draft' && (
+                    <button
+                      className="btn btn-sm"
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        if (!window.confirm('确认删除这张草稿单据吗？')) return;
+                        try {
+                          await apiRaw.post('/api/finance/delete-fin-doc', { docId: str(r, 'id') });
+                          toast('草稿单据已删除');
+                          await load();
+                        } catch (e) {
+                          toast(errMsg(e));
+                        }
+                      }}
+                    >
+                      删除
+                    </button>
+                  )}
+                  {st !== 'draft' && st !== 'red' && (
+                    <span className="small muted">改数请先驳回退回草稿或红冲</span>
+                  )}
                   {st === 'pending' && (
                     <>
                       <button className="btn btn-sm" type="button" disabled={busy} onClick={() => void audit(r, true)}>通过</button>
@@ -572,6 +598,17 @@ function DocsSection(_props: { toast: (m: string) => void }) {
           onSaved={async () => {
             setShowForm(false);
             toast('单据已新建（草稿）');
+            await load();
+          }}
+        />
+      )}
+      {editDoc && (
+        <DocEditForm
+          doc={editDoc}
+          onClose={() => setEditDoc(null)}
+          onSaved={async () => {
+            setEditDoc(null);
+            toast('单据已保存');
             await load();
           }}
         />
@@ -2176,5 +2213,59 @@ function ReportsSection(props: { storeId: string; toast: (m: string) => void }) 
         rows={vouchers}
       />
     </div>
+  );
+}
+
+function DocEditForm(props: { doc: R; onClose: () => void; onSaved: () => void }) {
+  const d = props.doc;
+  const [amount, setAmount] = useState(String(num(d, 'amount_cents', 'amountYuan') || ''));
+  const [note, setNote] = useState(str(d, 'note'));
+  const [ticketStatus, setTicketStatus] = useState(str(d, 'ticket_status', 'ticketStatus') || '未收票');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const n = Number(amount);
+    if (!Number.isFinite(n) || n <= 0) {
+      setError('金额必须大于 0');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/finance/update-fin-doc', { docId: str(d, 'id'), amountYuan: n, note, ticketStatus });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`编辑草稿单据 — ${str(d, 'doc_no', 'docNo')}`} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="field">
+          <label>金额（元）*</label>
+          <input className="input" type="number" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>备注</label>
+          <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>收票状态</label>
+          <select className="select" value={ticketStatus} onChange={(e) => setTicketStatus(e.target.value)}>
+            <option value="未收票">未收票</option>
+            <option value="已收票">已收票</option>
+            <option value="不适用">不适用</option>
+          </select>
+        </div>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }

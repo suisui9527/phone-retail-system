@@ -28,7 +28,7 @@ import {
   stores,
   tenants,
 } from '../db/schema';
-import { express, fail, num, postFlow, round2, tenant, wrap } from './common';
+import { express, fail, num, postFlow, round2, tenant, wrap, writeOpLog } from './common';
 
 export const distributionRouter = express.Router();
 distributionRouter.use(requireAuth);
@@ -675,7 +675,7 @@ distributionRouter.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const q = req.query as any;
-    const conds: any[] = [eq(distOrders.tenantId, tid), eq(distOrders.status, 'active')];
+    const conds: any[] = [eq(distOrders.tenantId, tid), inArray(distOrders.status, ['active', 'voided'])];
     if (q.distributorId) conds.push(eq(distOrders.distributorId, String(q.distributorId)));
     if (q.storeId && String(q.storeId) !== 'all') conds.push(eq(distOrders.storeId, String(q.storeId)));
     const fromMs = num(q.fromMs);
@@ -1644,5 +1644,102 @@ distributionRouter.get(
       totalDueYuan: total('dueYuan'),
       tenants: perTenant,
     });
+  }),
+);
+
+/* ---------------- 分销单作废（第十一批）：完整回滚库存/串码/应收/已收款 ---------------- */
+
+distributionRouter.post(
+  '/void-dist-order',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const orderId = reqId(b.orderId ?? b.id, '分销单 id');
+    const order = await requireDistOrder(db, tid, orderId);
+    if (order.status === 'voided') fail('分销单已作废');
+    if (num(order.returnedAmount) > 0) fail('该分销单已有退货记录，不能整单作废；请继续走分销退货处理剩余商品');
+    await db.transaction(async (tx) => {
+      const items = await tx.select().from(distOrderItems).where(eq(distOrderItems.orderId, order.id));
+      for (const it of items) {
+        await stockDelta(tx, tid, order.storeId, it.productId, it.qty);
+        await tx.insert(stockMovements).values({
+          tenantId: tid,
+          storeId: order.storeId,
+          productId: it.productId,
+          type: 'void',
+          qtyChange: it.qty,
+          refId: order.id,
+          remark: `分销单作废回滚 · ${order.orderNo}`,
+        });
+      }
+      const soldSerials = await tx
+        .select()
+        .from(serials)
+        .where(and(eq(serials.orderId, order.id), eq(serials.status, 'sold')));
+      for (const sr of soldSerials) {
+        await tx.update(serials).set({ status: 'in_stock', orderId: null }).where(eq(serials.id, sr.id));
+      }
+      const paid = num(order.paidAmount);
+      if (paid > 0) {
+        await postFlow(tx, {
+          tenantId: tid,
+          storeId: order.storeId,
+          accountId: null,
+          direction: 'out',
+          amount: paid,
+          category: '分销退款',
+          sourceType: 'dist',
+          sourceId: order.id,
+          remark: `分销单作废退回已收款 · ${order.orderNo}`,
+        });
+      }
+      if (order.billId) {
+        const bills = await tx
+          .select()
+          .from(finBills)
+          .where(and(eq(finBills.id, order.billId), eq(finBills.tenantId, tid)))
+          .limit(1);
+        if (bills.length && bills[0].status === 'open') {
+          const settled = num(bills[0].settledAmount);
+          await tx
+            .update(finBills)
+            .set({ amount: settled.toFixed(2), status: settled > 0 ? 'settled' : 'voided' })
+            .where(eq(finBills.id, bills[0].id));
+        }
+      }
+      await tx.update(distOrders).set({ status: 'voided' }).where(eq(distOrders.id, order.id));
+      await writeOpLog(tx, {
+        tenantId: tid,
+        accountId: (req as any).user?.accountId ?? null,
+        action: 'void',
+        targetType: 'dist_order',
+        targetId: order.id,
+        summary: `作废分销单 ${order.orderNo}（总额 ${num(order.totalAmount)} 元，已收 ${paid} 元已退回，库存/串码/应收已回滚）`,
+      });
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+distributionRouter.post(
+  '/update-dist-order-note',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const orderId = reqId(b.orderId ?? b.id, '分销单 id');
+    const order = await requireDistOrder(db, tid, orderId);
+    if (b.note == null) fail('没有要修改的字段');
+    await db.update(distOrders).set({ note: s(b.note) }).where(eq(distOrders.id, order.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: (req as any).user?.accountId ?? null,
+      action: 'edit',
+      targetType: 'dist_order',
+      targetId: order.id,
+      summary: `修改分销单 ${order.orderNo} 备注`,
+    });
+    return res.json({ ok: true });
   }),
 );

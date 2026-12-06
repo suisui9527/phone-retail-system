@@ -554,6 +554,12 @@ export const api = {
     post<void>('/api/stocktake', body),
   auditPurchase: (id: string, approve: boolean) =>
     post<{ ok: boolean; status: string }>(`/api/purchases/${id}/audit`, { approve }),
+  updatePurchase: (id: string, body: { supplier?: string; remark?: string; items: { productId: string; qty: number; costPrice: number; serials?: string[] }[] }) =>
+    patch<{ ok: boolean }>(`/api/purchases/${id}`, body),
+  updatePurchaseNote: (id: string, body: { supplier?: string; remark?: string }) =>
+    patch<{ ok: boolean }>(`/api/purchases/${id}/note`, body),
+  deletePurchase: (id: string) => del<{ ok: boolean }>(`/api/purchases/${id}`),
+  deleteStocktake: (id: string) => del<{ ok: boolean }>(`/api/stocktakes/${id}`),
   stocktakes: (storeId = 'all') => get<StocktakeOrder[]>(`/api/stocktakes?storeId=${encodeURIComponent(storeId)}`),
   createStocktake: (storeId: string) => post<{ id: string; stocktake_no: string }>('/api/stocktakes', { storeId }),
   stocktakeDetail: (id: string) => get<StocktakeDetail>(`/api/stocktakes/${id}`),

@@ -51,6 +51,7 @@ import {
   round2,
   tenant,
   wrap,
+  writeOpLog,
   type FlowInput,
 } from './common';
 
@@ -2330,6 +2331,68 @@ financeRouter.post(
       return { doc: finDocRow(withNo ?? row) };
     });
     return res.json(out);
+  }),
+);
+
+/* 手工单据编辑/删除（第十一批）：仅草稿可改金额/备注/收票状态、可删除；已提交后请走驳回退回草稿。 */
+financeRouter.post(
+  '/update-fin-doc',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const docId = s(b.docId);
+    must(docId, '请选择单据');
+    const doc = await requireFinDoc(db, tid, docId);
+    if (doc.status !== 'draft') fail('只有草稿状态的手工单据可以编辑；已提交/已记账的请先驳回退回草稿，或走红冲');
+    const set: any = {};
+    if (b.amountYuan != null) {
+      const amount = round2(n(b.amountYuan, 0));
+      must(amount > 0, '金额必须大于 0');
+      set.amount = amount.toFixed(2);
+    }
+    if (b.note != null) set.note = s(b.note);
+    if (b.title != null) set.title = s(b.title);
+    if (b.ticketStatus != null) {
+      must(['未收票', '已收票', '不适用'].includes(s(b.ticketStatus)), '收票状态不正确（未收票/已收票/不适用）');
+      set.ticketStatus = s(b.ticketStatus);
+    }
+    if (!Object.keys(set).length) fail('没有要修改的字段');
+    await db.update(finDocs).set(set).where(eq(finDocs.id, doc.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: (req as any).user?.accountId ?? null,
+      action: 'edit',
+      targetType: 'fin_doc',
+      targetId: doc.id,
+      summary: `编辑草稿手工单据 ${doc.docNo}：${Object.keys(set).join('、')}`,
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+financeRouter.post(
+  '/delete-fin-doc',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const docId = s(b.docId);
+    must(docId, '请选择单据');
+    const doc = await requireFinDoc(db, tid, docId);
+    if (doc.status !== 'draft') fail('只有草稿状态的手工单据可以删除；已记账的请走红冲');
+    await db.transaction(async (tx) => {
+      await tx.delete(finDocs).where(eq(finDocs.id, doc.id));
+      await writeOpLog(tx, {
+        tenantId: tid,
+        accountId: (req as any).user?.accountId ?? null,
+        action: 'delete',
+        targetType: 'fin_doc',
+        targetId: doc.id,
+        summary: `删除草稿手工单据 ${doc.docNo}（金额 ${n(doc.amount)} 元）`,
+      });
+    });
+    return res.json({ ok: true });
   }),
 );
 

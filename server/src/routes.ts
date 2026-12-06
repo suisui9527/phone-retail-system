@@ -1607,6 +1607,146 @@ router.post(
   }),
 );
 
+/* 采购单编辑/删除（第十一批）：待审核可改明细与删除；已入库只能改供应商/备注等非关键字段。 */
+router.patch(
+  '/purchases/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(purchases).where(and(eq(purchases.id, req.params.id), eq(purchases.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '采购单不存在');
+    const pur = rows[0];
+    if (!storeInScope(req, pur.storeId)) return err(res, 403, '门店账号只能编辑本店或授权门店的采购单');
+    if (pur.status !== 'pending') return err(res, 400, '采购单已生效（已入库/已驳回），不能改明细；请驳回后重开，或只改供应商/备注');
+    const b = (req.body || {}) as any;
+    if (!Array.isArray(b.items) || !b.items.length) return err(res, 400, '采购明细不能为空');
+    const items = b.items.map((it: any) => ({
+      productId: String(it.productId || ''),
+      qty: Math.floor(num(it.qty)),
+      costPrice: num(it.costPrice),
+      serials: Array.isArray(it.serials) ? it.serials.map((x: any) => normalizeSerial(x)).filter(Boolean) : [],
+    }));
+    if (items.some((i: any) => !i.productId || i.qty < 1 || !(i.costPrice > 0))) {
+      return err(res, 400, '采购明细不正确：每行都要选商品，数量与进价必须大于 0');
+    }
+    const invalid = await validatePurchaseItems(tid, items);
+    if (invalid) return err(res, 400, invalid);
+    const totalCost = round2(items.reduce((sum, i) => sum + i.qty * i.costPrice, 0));
+    await db.transaction(async (tx) => {
+      await tx.delete(purchaseItems).where(eq(purchaseItems.purchaseId, pur.id));
+      for (const it of items) {
+        await tx.insert(purchaseItems).values({
+          purchaseId: pur.id,
+          productId: it.productId,
+          qty: it.qty,
+          costPrice: String(it.costPrice),
+          serials: JSON.stringify(it.serials ?? []),
+        });
+      }
+      await tx
+        .update(purchases)
+        .set({
+          supplier: b.supplier != null ? String(b.supplier) : pur.supplier,
+          remark: b.remark != null ? String(b.remark) : pur.remark,
+          totalCost: String(totalCost),
+        })
+        .where(eq(purchases.id, pur.id));
+      await writeOpLog(tx, {
+        tenantId: tid,
+        accountId: req.user!.accountId,
+        action: 'edit',
+        targetType: 'purchase',
+        targetId: pur.id,
+        summary: `编辑待审核采购单明细（供应商 ${b.supplier ?? pur.supplier ?? ''}，总成本 ${totalCost} 元）`,
+      });
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+router.patch(
+  '/purchases/:id/note',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(purchases).where(and(eq(purchases.id, req.params.id), eq(purchases.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '采购单不存在');
+    const pur = rows[0];
+    if (!storeInScope(req, pur.storeId)) return err(res, 403, '门店账号只能编辑本店或授权门店的采购单');
+    const b = (req.body || {}) as any;
+    const set: any = {};
+    if (b.supplier != null) set.supplier = String(b.supplier);
+    if (b.remark != null) set.remark = String(b.remark);
+    if (!Object.keys(set).length) return err(res, 400, '没有要修改的字段');
+    await db.update(purchases).set(set).where(eq(purchases.id, pur.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: req.user!.accountId,
+      action: 'edit',
+      targetType: 'purchase',
+      targetId: pur.id,
+      summary: `修改采购单非关键字段：${Object.keys(set).join('、')}`,
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+router.delete(
+  '/purchases/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(purchases).where(and(eq(purchases.id, req.params.id), eq(purchases.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '采购单不存在');
+    const pur = rows[0];
+    if (!storeInScope(req, pur.storeId)) return err(res, 403, '门店账号只能删除本店或授权门店的采购单');
+    if (pur.status !== 'pending') return err(res, 400, '只有待审核的采购单可以删除；已入库的单据请走驳回/备注说明');
+    await db.transaction(async (tx) => {
+      await tx.delete(purchaseItems).where(eq(purchaseItems.purchaseId, pur.id));
+      await tx.delete(purchases).where(eq(purchases.id, pur.id));
+      await writeOpLog(tx, {
+        tenantId: tid,
+        accountId: req.user!.accountId,
+        action: 'delete',
+        targetType: 'purchase',
+        targetId: pur.id,
+        summary: `删除待审核采购单（供应商 ${pur.supplier ?? ''}，总成本 ${num(pur.totalCost)} 元）`,
+      });
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+/* 操作日志查询（第十一批，商户管理员） */
+router.get(
+  '/op-logs',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db
+      .select()
+      .from(opLogs)
+      .where(eq(opLogs.tenantId, tid))
+      .orderBy(desc(opLogs.createdAt))
+      .limit(200);
+    return res.json({
+      logs: rows.map((r) => ({
+        id: r.id,
+        action: r.action,
+        target_type: r.targetType,
+        target_id: r.targetId,
+        summary: r.summary,
+        created_at: r.createdAt,
+      })),
+    });
+  }),
+);
+
 router.get(
   '/purchases',
   requireAuth,
@@ -2155,6 +2295,33 @@ router.post(
       .set({ status: 'rejected', auditedBy: req.user!.accountId, auditedAt: new Date() })
       .where(eq(stocktakeOrders.id, o.id));
     return res.json({ ok: true, status: 'rejected' });
+  }),
+);
+
+/* 盘点单删除（第十一批）：仅草稿可删（未提交、未调账）。 */
+router.delete(
+  '/stocktakes/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadStocktake(tid, req.params.id);
+    if (!o) return err(res, 404, '盘点单不存在');
+    if (!storeInScope(req, o.storeId)) return err(res, 403, '门店账号只能删除本店或授权门店的盘点单');
+    if (o.status !== 'draft') return err(res, 400, '只有草稿状态的盘点单可以删除；已提交的请让管理员驳回');
+    await db.transaction(async (tx) => {
+      await tx.delete(stocktakeItems).where(eq(stocktakeItems.stocktakeId, o.id));
+      await tx.delete(stocktakeOrders).where(eq(stocktakeOrders.id, o.id));
+      await writeOpLog(tx, {
+        tenantId: tid,
+        accountId: req.user!.accountId,
+        action: 'delete',
+        targetType: 'stocktake',
+        targetId: o.id,
+        summary: `删除草稿盘点单 ${o.stocktakeNo}`,
+      });
+    });
+    return res.json({ ok: true });
   }),
 );
 

@@ -25,7 +25,7 @@ import {
   subsidyRules,
   tenants,
 } from '../db/schema';
-import { express, fail, num, postFlow, round2, tenant, wrap } from './common';
+import { express, fail, num, postFlow, round2, tenant, wrap, writeOpLog } from './common';
 import { deleteUpload, resolveUploadPath, saveUpload, uploadExists } from './uploads';
 
 export const subsidyRouter = express.Router();
@@ -1235,5 +1235,59 @@ subsidyRouter.get(
       totalPendingYuan: total('pendingYuan'),
       tenants: perTenant,
     });
+  }),
+);
+
+/* ---------------- 单据编辑/取消（第十一批） ---------------- */
+
+subsidyRouter.post(
+  '/update-subsidy-order',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body ?? {};
+    const orderId = reqId(b.orderId ?? b.id, '订单 id');
+    const order = await requireSubsidyOrder(db, tid, orderId);
+    const set: any = {};
+    if (b.customerName != null) set.customerName = s(b.customerName);
+    if (b.phone != null) set.phone = s(b.phone);
+    if (b.address != null) set.address = s(b.address);
+    if (b.note != null) set.note = s(b.note);
+    if (!Object.keys(set).length) fail('没有要修改的字段');
+    await db.update(subsidyOrders).set(set).where(eq(subsidyOrders.id, order.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: (req as any).user?.accountId ?? null,
+      action: 'edit',
+      targetType: 'subsidy_order',
+      targetId: order.id,
+      summary: `编辑国补订单 ${order.orderNo} 非关键字段：${Object.keys(set).join('、')}`,
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+subsidyRouter.post(
+  '/cancel-subsidy-order',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body ?? {};
+    const orderId = reqId(b.orderId ?? b.id, '订单 id');
+    const order = await requireSubsidyOrder(db, tid, orderId);
+    if (order.status === 'received') fail('国补款已到账核销，不能取消；如需处理请走财务冲账');
+    if (order.status === 'approved') fail('国补订单已审核通过，不能直接取消；请先驳回后再取消');
+    if (order.status === 'rejected') fail('国补订单已驳回，无需取消');
+    if ((order as any).status === 'cancelled') fail('国补订单已取消');
+    await db.update(subsidyOrders).set({ status: 'cancelled' }).where(eq(subsidyOrders.id, order.id));
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: (req as any).user?.accountId ?? null,
+      action: 'cancel',
+      targetType: 'subsidy_order',
+      targetId: order.id,
+      summary: `取消国补订单 ${order.orderNo}（原状态 ${order.status}）`,
+    });
+    return res.json({ ok: true });
   }),
 );
