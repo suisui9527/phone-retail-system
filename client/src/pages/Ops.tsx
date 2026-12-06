@@ -176,6 +176,7 @@ function ComplaintForm(props: { storeId: string; onClose: () => void; onSaved: (
   const [classification, setClassification] = useState('');
   const [respArea, setRespArea] = useState('store');
   const [deduction, setDeduction] = useState('');
+  const [result, setResult] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
@@ -188,12 +189,18 @@ function ComplaintForm(props: { storeId: string; onClose: () => void; onSaved: (
       setError('请填写投诉类型与内容');
       return;
     }
+    // 后端：状态为 resolved 时处理结果必填
+    if (status === 'resolved' && !result.trim()) {
+      setError('标记已解决时请填写处理结果');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
       await apiRaw.post('/api/ops/save-complaint', {
         storeId, type: type.trim(), content: content.trim(), status,
         ...(classification ? { classification } : {}),
+        ...(result.trim() ? { result: result.trim() } : {}),
         respArea, ...(deduction ? { deductionPoints: Number(deduction) } : {}),
       });
       props.onSaved();
@@ -242,6 +249,12 @@ function ComplaintForm(props: { storeId: string; onClose: () => void; onSaved: (
             </select>
           </div>
         </div>
+        {status === 'resolved' && (
+          <div className="field">
+            <label>处理结果 *</label>
+            <input className="input" value={result} onChange={(e) => setResult(e.target.value)} />
+          </div>
+        )}
         <div className="field">
           <label>扣分（有效投诉未填时取排行配置默认值）</label>
           <input className="input" type="number" min={0} value={deduction} onChange={(e) => setDeduction(e.target.value)} />
@@ -805,9 +818,9 @@ function RankSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '门店', render: (r) => <span className="bold">{str(r, 'store_name', 'storeName', 'label')}</span> },
           { label: '销售额', num: true, render: (r) => yuanOf(r, 'sales_cents', 'salesYuan') },
           { label: '有效投诉', render: (r) => String(num(r, 'valid_complaints', 'validComplaints')) },
-          { label: '扣分', render: (r) => String(num(r, 'deduction_points', 'deductionPoints')) },
-          { label: '平均分', render: (r) => String(num(r, 'avg_rating', 'avgRating')) },
-          { label: '巡店分', render: (r) => String(num(r, 'inspect_score', 'inspectScore')) },
+          { label: '扣分', render: (r) => String(num(r, 'complaint_deduction') + num(r, 'review_deduction')) },
+          { label: '平均分', render: (r) => String(num(r, 'review_avg', 'avgRating')) },
+          { label: '巡店分', render: (r) => String(num(r, 'inspection_score', 'inspectScore')) },
         ]}
         rows={ranking}
       />
@@ -1099,8 +1112,8 @@ function DailySection(props: { storeId: string; toast: (m: string) => void }) {
         items={[
           { label: '暂离中人数', value: String(num(donStats, 'leaving_count', 'leavingCount') || leaves.filter((l) => !l.end_at && !l.endAt).length) },
           { label: '乐捐结余', value: fmtMoney(num(donStats, 'don_balance_cents', 'donBalanceYuan', 'balance_cents')) },
-          { label: '乐捐收入', value: fmtMoney(num(donStats, 'don_in_cents', 'donInYuan')) },
-          { label: '乐捐支出', value: fmtMoney(num(donStats, 'don_out_cents', 'donOutYuan')) },
+          { label: '乐捐收入', value: fmtMoney(num(donStats, 'in_cents', 'donInYuan')) },
+          { label: '乐捐支出', value: fmtMoney(num(donStats, 'out_cents', 'donOutYuan')) },
         ]}
       />
       <div className="toolbar">
@@ -1759,7 +1772,7 @@ function TasksSection(props: { storeId: string; toast: (m: string) => void }) {
         ]}
         rows={thirdOrders}
       />
-      <p className="muted small">三方商户：{merchants.filter((m) => m.active !== false).map((m) => `${str(m, 'name')}（订单 ${num(m, 'order_count', 'orderCount')} 笔，${fmtMoney(num(m, 'total_amount_cents', 'totalAmountYuan'))}）`).join('、') || '暂无'}</p>
+      <p className="muted small">三方商户：{merchants.filter((m) => m.active !== false).map((m) => `${str(m, 'name')}（订单 ${num(m, 'order_count', 'orderCount')} 笔，${fmtMoney(num(m, 'total_cents', 'totalAmountYuan'))}）`).join('、') || '暂无'}</p>
       {showTask && (
         <TaskForm
           storeId={props.storeId}

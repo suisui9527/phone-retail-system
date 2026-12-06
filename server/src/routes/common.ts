@@ -21,8 +21,12 @@ export const wrap =
       console.error(e);
       if (res.headersSent) return;
       if (e?.status) return err(res, e.status, e.message || '请求失败');
-      const msg = e?.code === '23505' ? '数据重复，请检查后重试' : e?.message || '服务器错误';
-      return err(res, 500, msg);
+      // 未知错误不回显原始 message（第二十九批）：DrizzleQueryError 的 message 含完整 SQL，不能漏给前端。
+      const code = e?.code ?? e?.cause?.code;
+      if (code === '23505') return err(res, 500, '数据重复，请检查后重试');
+      if (code === '23503') return err(res, 500, '关联数据不存在或已被删除，请刷新后重试');
+      if (code === '22P02') return err(res, 400, '参数格式不正确');
+      return err(res, 500, '服务器错误，请稍后重试');
     });
 
 /** 当前租户 id（未登录/未选商户时已向前端返回 403，返回 null）。 */

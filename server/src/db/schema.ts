@@ -1507,6 +1507,7 @@ export const distExchanges = pgTable('dist_exchanges', {
   outProductId: uuid('out_product_id'),
   outName: varchar('out_name', { length: 255 }).default('').notNull(),
   outImei: varchar('out_imei', { length: 64 }).default('').notNull(),
+  outPrice: numeric('out_price', { precision: 12, scale: 2 }).default('0').notNull(), // 换出新机分销价（第二十九批补列，历史单为 0）
   inProductId: uuid('in_product_id'),
   inName: varchar('in_name', { length: 255 }).default('').notNull(),
   inImei: varchar('in_imei', { length: 64 }).default('').notNull(),

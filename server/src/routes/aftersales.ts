@@ -34,6 +34,7 @@ import {
 import {
   and,
   assertSerialFormat,
+  assertSerialSellable,
   assertSerialsNotArchived,
   db,
   desc,
@@ -190,6 +191,8 @@ async function reverseAsReturnExchange(tx: any, order: any): Promise<void> {
       )).limit(1);
       if (!sr.length) fail('换货串号不在本店库存中', 400);
       if (sr[0].status !== 'in_stock') fail('换货串号已售出，不能再换出', 400);
+      // 可售校验（P3）：与 POS 同口径，业务态隔离/陈列机禁售的串码不能换出
+      await assertSerialSellable(tx, tid, sr[0]);
     }
   }
   if (order.productId) {
@@ -233,6 +236,8 @@ async function reverseAsReturnExchange(tx: any, order: any): Promise<void> {
       )).limit(1);
       if (!sr.length) fail('换货串号不在本店库存中', 400);
       if (sr[0].status !== 'in_stock') fail('换货串号已售出，不能再换出', 400);
+      // 可售校验（P3）：实际换出前再验一次，业务态隔离/陈列机禁售的串码不能换出
+      await assertSerialSellable(tx, tid, sr[0]);
       await tx.update(serials).set({ status: 'sold', orderId: order.salesOrderId ?? null }).where(eq(serials.id, sr[0].id));
     }
   }
@@ -1200,6 +1205,7 @@ aftersalesRouter.get('/get-after-sales-stats', wrap(async (req, res) => {
     pending_count: pending.length,
     done_count: done.length,
     buyout_count: scoped.filter((o) => o.buyout).length,
+    buyout_cents: sum(done.filter((o) => o.buyout), (o) => yuan(o.buyoutAmount)),
     factory_open_count: factoryOpen.length,
     old_part_sale_cents: sum(salesScoped, (x) => yuan(x.price)),
     price_payout_cents: sum(payoutsPaid, (p) => yuan(p.payout)),

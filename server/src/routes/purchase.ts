@@ -36,7 +36,9 @@ import {
   assertSerialFormat,
   assertSerialNoDupInBatch,
   assertSerialsNotArchived,
+  displayNoTransfer,
   fail,
+  lockedSerialSetCommon,
   normalizeSerial,
   postFlow,
   tenant,
@@ -1179,16 +1181,28 @@ purchaseRouter.post(
       }
       await db.transaction(async (tx) => {
         if (prod.serialManaged) {
-          const inStock = await tx
+          // 选串过滤（P4，与配串/调拨同口径）：业务态须为空、排除被待确认单据锁定的串码、
+          // 陈列机禁调拨开关开启时跳过陈列机；可选台数不足直接报错并说明缺口
+          const locked = await lockedSerialSetCommon(tx, tid);
+          const noTransferDisplay = await displayNoTransfer(tx, tid);
+          const allInStock = await tx
             .select()
             .from(serials)
             .where(
               and(
                 eq(serials.tenantId, tid), eq(serials.storeId, fromStoreId!),
                 eq(serials.productId, prod.id), eq(serials.status, 'in_stock'),
+                eq(serials.bizStatus, ''),
               ),
             )
-            .limit(moveQty);
+            .orderBy(serials.createdAt);
+          const eligible = allInStock.filter(
+            (r) => !locked.has(r.serial) && !(noTransferDisplay && (r.unitType ?? 'sale') === 'display'),
+          );
+          if (eligible.length < moveQty) {
+            fail(`「${prod.name}」来源门店可调拨串码不足：需要 ${moveQty} 台，可调拨 ${eligible.length} 台，缺口 ${moveQty - eligible.length} 台（业务态隔离、已被单据锁定或陈列机禁调拨的串码不能调拨）`);
+          }
+          const inStock = eligible.slice(0, moveQty);
           for (const sn of inStock) {
             await tx.update(serials).set({ storeId: prep.storeId }).where(eq(serials.id, sn.id));
           }

@@ -2,8 +2,8 @@
  * subsidy.ts — 国补模块路由（v26 同步）。
  * 挂载（由统筹在 routes.ts 接入）：router.use('/subsidy', subsidyRouter)
  * 金额：接口一律用元（number，2 位小数）；DB 用 numeric(12,2) 元。
- * 注意（用户已决定）：附件上传入口 addSubsidyAttachment / deleteSubsidyAttachment
- * 本次不同步，不提供；subsidy_attachments 表与查询/附件审核标记逻辑保留。
+ * 附件上传/预览/删除入口已在第九批落地（add/delete-subsidy-attachment，本地存储、登录鉴权），
+ * subsidy_attachments 表与查询/附件审核标记逻辑一并保留并在用。
  */
 import { and, desc, eq, gte, ilike, inArray, lte, or } from 'drizzle-orm';
 import type { Request, Response } from 'express';
@@ -41,6 +41,12 @@ const reqId = (v: any, label: string): string => {
 };
 const yuan = (v: any): number => round2(num(v));
 const iso = (v: any): string | null => (v instanceof Date ? v.toISOString() : v == null ? null : String(v));
+
+/** 服务端本地日期 YYYY-MM-DD（有效期校验一律用它，不吃客户端 today）。 */
+function localDateStr(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
 function orderNo(prefix: string): string {
   const d = new Date();
@@ -400,7 +406,8 @@ subsidyRouter.post(
     if (!idCard) fail('请填写身份证号');
     const priceYuan = yuan(b.priceYuan);
     if (priceYuan <= 0) fail('商品原价要大于 0');
-    const today = /^\d{4}-\d{2}-\d{2}$/.test(s(b.today)) ? s(b.today) : '';
+    // 有效期校验一律用服务端当天日期：不吃客户端 today、为空也不跳过校验
+    const today = localDateStr();
     const productId = idOrNull(b.productId);
     const linkedOrderId = idOrNull(b.linkedOrderId);
     const cashierMethodId = idOrNull(b.cashierMethodId);
@@ -457,7 +464,7 @@ subsidyRouter.post(
         policy = rows[0] ?? null;
         if (!policy) fail('所选政策不存在', 404);
         if (!policy.active) fail('所选政策已停用，不能用于新订单');
-        if (today && !inValidity(policy.validFrom, policy.validTo, today)) {
+        if (!inValidity(policy.validFrom, policy.validTo, today)) {
           fail(`政策「${policy.name}」不在有效期内（${policy.validFrom || '不限'} ~ ${policy.validTo || '不限'}）`);
         }
         if (s(policy.categories)) {
@@ -472,13 +479,15 @@ subsidyRouter.post(
         if (!subsidyType) subsidyType = policy.subsidyType;
         if (b.subsidyYuan != null && b.subsidyYuan !== '') {
           subsidyYuan = yuan(b.subsidyYuan);
-          if (num(policy.capAmount) > 0 && subsidyYuan > num(policy.capAmount)) {
-            fail(`补贴金额超过政策单件上限 ${num(policy.capAmount)} 元，请调低后再提交`);
+          // 手工补贴额不得绕过政策比例：上限 = 按政策算出的补贴额 min(比例/定额, 单件上限)
+          const allowed = computeSubsidy(policy, priceYuan).subsidy;
+          if (subsidyYuan > allowed) {
+            fail(`补贴金额超过按政策计算的补贴额 ${allowed} 元（比例/定额与单件上限 ${num(policy.capAmount)} 元取低），请调低后再提交`);
           }
         } else {
           subsidyYuan = computeSubsidy(policy, priceYuan).subsidy;
         }
-        // 限购校验：同一身份证 + 同一政策，已驳回的不占名额
+        // 限购校验：同一身份证 + 同一政策，已驳回/已取消的不占名额
         if (num(policy.perCustomerLimit) > 0) {
           const usedRows = await tx
             .select()
@@ -490,7 +499,7 @@ subsidyRouter.post(
                 eq(subsidyOrders.idCard, idCard),
               ),
             );
-          const activeUsed = usedRows.filter((u: any) => u.status !== 'rejected').length;
+          const activeUsed = usedRows.filter((u: any) => u.status !== 'rejected' && u.status !== 'cancelled').length;
           if (activeUsed >= num(policy.perCustomerLimit)) {
             fail(`该客户已享受政策「${policy.name}」${activeUsed} 次，达到每人限购 ${num(policy.perCustomerLimit)} 件，不能重复享受`);
           }
@@ -635,6 +644,36 @@ subsidyRouter.post(
     const note = s(b.note);
     await db.transaction(async (tx) => {
       const order = await requireSubsidyOrder(tx, tid, orderId);
+      // 驳回回退：已通过（approved）的订单可经本接口驳回退回 submitted，同步作废审核生成的应收单
+      if (order.status === 'approved' && decision === 'reject') {
+        if (order.billId) {
+          const billRows = await tx
+            .select()
+            .from(finBills)
+            .where(and(eq(finBills.id, order.billId), eq(finBills.tenantId, tid)))
+            .limit(1);
+          const bill = billRows[0];
+          if (bill && bill.status !== 'voided') {
+            // finBills 状态取值 open|settled|voided（finance.ts 作废口径：open 且无核销才可置 voided）
+            if (bill.status !== 'open' || num(bill.settledAmount) > 0) {
+              fail('这笔订单的补贴应收单已核销，不能驳回回退，请先到财务处理该应收单');
+            }
+            await tx.update(finBills).set({ status: 'voided' }).where(eq(finBills.id, bill.id));
+          }
+        }
+        await tx
+          .update(subsidyOrders)
+          .set({ status: 'submitted', billId: null, rejectReason: '' })
+          .where(eq(subsidyOrders.id, order.id));
+        // 附件审核态同步回退：已通过的附件回到待审核，等重新审核时再判定
+        await tx
+          .update(subsidyAttachments)
+          .set({ reviewStatus: 'pending', reviewNote: '' })
+          .where(
+            and(eq(subsidyAttachments.orderId, order.id), eq(subsidyAttachments.reviewStatus, 'approved')),
+          );
+        return;
+      }
       if (order.status !== 'submitted') fail('只有已提交（待审核）的订单可以审核');
       if (decision === 'reject') {
         if (!note) fail('驳回必须填写原因');
@@ -712,6 +751,10 @@ subsidyRouter.post(
         .limit(1);
       const bill = bills[0];
       if (!bill) fail('对应的财务应收单不存在', 404);
+      // 应收单非 open 时不再静默跳过：只有已全额核销才放行，未核销完一律拦截报错
+      if (bill.status !== 'open' && num(bill.settledAmount) < num(bill.amount)) {
+        fail(`对应的财务应收单状态异常（当前 ${bill.status}，已核销 ${num(bill.settledAmount)} 元 / 应收 ${num(bill.amount)} 元），不能标记到账，请先到财务处理`);
+      }
       if (bill.status === 'open') {
         const remaining = round2(num(bill.amount) - num(bill.settledAmount));
         if (remaining > 0) {
@@ -752,7 +795,7 @@ subsidyRouter.post(
   }),
 );
 
-/* ---------------- 附件（只读查询；上传入口本次不同步） ---------------- */
+/* ---------------- 附件查询 ---------------- */
 subsidyRouter.get(
   '/list-subsidy-attachments',
   wrap(async (req: Request, res: Response) => {
@@ -794,7 +837,11 @@ subsidyRouter.post(
     if (!tid) return;
     const b = req.body ?? {};
     const orderId = reqId(b.orderId, '订单 id');
-    await requireSubsidyOrder(db, tid, orderId);
+    const attachOrder = await requireSubsidyOrder(db, tid, orderId);
+    // 附件事后增删门禁：审核通过/已到账后附件已定版，禁止再新增
+    if (attachOrder.status === 'approved' || attachOrder.status === 'received') {
+      fail('订单已审核通过，附件已定版，不能再新增附件；如需增补请先驳回回退后再操作');
+    }
     const kind = ATTACH_KINDS.includes(s(b.kind)) ? s(b.kind) : '其他';
     const dataBase64 = s(b.dataBase64 || b.data_base64);
     if (!dataBase64) fail('请选择要上传的图片文件');
@@ -858,6 +905,14 @@ subsidyRouter.post(
       .where(and(eq(subsidyAttachments.tenantId, tid), eq(subsidyAttachments.id, id)))
       .limit(1);
     if (!row) fail('附件不存在', 404);
+    // 附件事后增删门禁：订单提交后附件进入审核链，禁止删除；通过/到账后更不允许
+    const delOrder = await requireSubsidyOrder(db, tid, row.orderId);
+    if (delOrder.status === 'approved' || delOrder.status === 'received') {
+      fail('订单已审核通过，附件已定版，不能删除附件；如需调整请先驳回回退后再操作');
+    }
+    if (delOrder.status === 'submitted') {
+      fail('订单已提交审核，附件不能删除；如需调整请先驳回或退回草稿后再操作');
+    }
     deleteUpload(row.blobKey);
     await db.delete(subsidyAttachments).where(eq(subsidyAttachments.id, id));
     return res.json({ ok: true });
@@ -1198,6 +1253,28 @@ subsidyRouter.post(
       fail('申报状态只能是 undeclared / declared / passed / failed');
     }
     const order = await requireSubsidyOrder(db, tid, orderId);
+    // 结算状态：settled 只能由 receive 到账流程产生，本接口禁止直接置位
+    if (settleStatus === 'settled') {
+      fail('结算状态不能在此直接置为已结算，只能通过补贴到账（标记到账）流程产生');
+    }
+    if (settleStatus && order.status !== 'approved' && order.status !== 'received') {
+      fail('只有已审核通过或已到账的订单才能设置结算进度');
+    }
+    // 申报状态只许单向推进：undeclared → declared → passed/failed；同态重复设置幂等放行，回退/跳级报错
+    if (declareStatus) {
+      const cur = s(order.declareStatus) || 'undeclared';
+      if (declareStatus !== cur) {
+        const allowedNext: Record<string, string[]> = {
+          undeclared: ['declared'],
+          declared: ['passed', 'failed'],
+          passed: [],
+          failed: [],
+        };
+        if (!(allowedNext[cur] ?? []).includes(declareStatus)) {
+          fail(`申报状态不能从「${cur}」改为「${declareStatus}」，只允许按 未申报→已申报→通过/不通过 单向推进`);
+        }
+      }
+    }
     const patch: any = {};
     if (settleStatus) patch.settleStatus = settleStatus;
     if (declareStatus) patch.declareStatus = declareStatus;
@@ -1235,6 +1312,40 @@ subsidyRouter.get(
       totalPendingYuan: total('pendingYuan'),
       tenants: perTenant,
     });
+  }),
+);
+
+/* ---------------- 驳回退回重提 ---------------- */
+subsidyRouter.post(
+  '/return-subsidy-order',
+  wrap(async (req: Request, res: Response) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body ?? {};
+    const orderId = reqId(b.orderId ?? b.id, '订单 id');
+    await db.transaction(async (tx) => {
+      const order = await requireSubsidyOrder(tx, tid, orderId);
+      if (order.status !== 'rejected') fail('只有已驳回的国补订单可以退回重提');
+      // 退回草稿重提：主状态回 draft，驳回原因与附件审核态一并重置，避免驳回成为死单
+      await tx
+        .update(subsidyOrders)
+        .set({ status: 'draft', rejectReason: '' })
+        .where(eq(subsidyOrders.id, order.id));
+      await tx
+        .update(subsidyAttachments)
+        .set({ reviewStatus: 'pending', reviewNote: '' })
+        .where(eq(subsidyAttachments.orderId, order.id));
+    });
+    const order = await requireSubsidyOrder(db, tid, orderId);
+    await writeOpLog(db, {
+      tenantId: tid,
+      accountId: (req as any).user?.accountId ?? null,
+      action: 'edit',
+      targetType: 'subsidy_order',
+      targetId: order.id,
+      summary: `国补订单 ${order.orderNo} 驳回退回草稿重提`,
+    });
+    return res.json({ ok: true });
   }),
 );
 

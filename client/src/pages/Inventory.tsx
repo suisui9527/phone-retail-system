@@ -164,7 +164,7 @@ function StockTab(props: { storeId: string; concreteStoreId: string; toast: (m: 
               <th>规格</th>
               <th>门店</th>
               <th className="num">在库数量</th>
-              <th>串号</th>
+              <th>串码</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -507,7 +507,7 @@ function NormalPurchaseTab(props: { storeId: string; storeName: string; toast: (
                     <option key={x.id} value={x.id}>
                       {x.name}
                       {x.spec ? ` · ${x.spec}` : ''}
-                      {isSerialManaged(x) ? '（串号）' : ''}
+                      {isSerialManaged(x) ? '（串码）' : ''}
                     </option>
                   ))}
                 </select>
@@ -1254,7 +1254,7 @@ function TransferTab(props: { stores: Store[]; fromStoreId: string; toast: (m: s
       return;
     }
     if (isSerialProduct && !serial.trim()) {
-      setError('串号商品请填写要调拨的串号');
+      setError('串号商品请填写要调拨的串码');
       return;
     }
     setBusy(true);
@@ -1321,13 +1321,13 @@ function TransferTab(props: { stores: Store[]; fromStoreId: string; toast: (m: s
       </div>
       {isSerialProduct ? (
         <div className="field">
-          <label htmlFor="tr-serial">串号（IMEI）</label>
+          <label htmlFor="tr-serial">串码（IMEI）</label>
           <input
             id="tr-serial"
             className="input"
             value={serial}
             onChange={(e) => setSerial(e.target.value)}
-            placeholder="填写要调拨的串号"
+            placeholder="填写要调拨的串码"
             list="tr-serial-list"
           />
           <datalist id="tr-serial-list">
@@ -1530,6 +1530,27 @@ function MovementsTab(props: { storeId: string }) {
   const [rows, setRows] = useState<Movement[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // /movements 返回原始流水行（productId/storeId/qtyChange），名称与数量在此映射
+  const [nameMaps, setNameMaps] = useState<{ products: Map<string, string>; stores: Map<string, string> }>({
+    products: new Map(),
+    stores: new Map(),
+  });
+
+  useEffect(() => {
+    let alive = true;
+    Promise.all([api.products(), api.stores()])
+      .then(([ps, ss]) => {
+        if (!alive) return;
+        setNameMaps({
+          products: new Map(asArray<Product>(ps).map((p) => [p.id, p.name])),
+          stores: new Map(asArray<Store>(ss).map((s) => [s.id, s.name])),
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -1564,7 +1585,7 @@ function MovementsTab(props: { storeId: string }) {
             <th>商品</th>
             <th>门店</th>
             <th className="num">数量</th>
-            <th>串号</th>
+            <th>串码</th>
             <th>备注</th>
           </tr>
         </thead>
@@ -1573,9 +1594,9 @@ function MovementsTab(props: { storeId: string }) {
             <tr key={m.id || i}>
               <td>{m.createdAt || '—'}</td>
               <td>{m.type || '—'}</td>
-              <td>{m.productName || '—'}</td>
-              <td>{m.storeName || '—'}</td>
-              <td className="num">{m.qty ?? '—'}</td>
+              <td>{m.productName || (m.productId ? nameMaps.products.get(m.productId) : undefined) || '—'}</td>
+              <td>{m.storeName || (m.storeId ? nameMaps.stores.get(m.storeId) : undefined) || '—'}</td>
+              <td className="num">{m.qty ?? m.qtyChange ?? '—'}</td>
               <td>{m.serial || '—'}</td>
               <td>{m.remark || '—'}</td>
             </tr>
@@ -1595,6 +1616,14 @@ function PurchasesTab(props: { storeId: string; toast: (m: string) => void }) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [editing, setEditing] = useState<Purchase | null>(null);
+  // 采购单接口只返回 storeId，门店名按 id 映射
+  const [storeNames, setStoreNames] = useState<Map<string, string>>(new Map());
+  useEffect(() => {
+    api
+      .stores()
+      .then((ss) => setStoreNames(new Map(asArray<Store>(ss).map((s) => [s.id, s.name]))))
+      .catch(() => undefined);
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1687,7 +1716,7 @@ function PurchasesTab(props: { storeId: string; toast: (m: string) => void }) {
                 <tr key={p.id || i}>
                   <td>{p.createdAt || '—'}</td>
                   <td>{p.supplier || '—'}</td>
-                  <td>{p.storeName || '—'}</td>
+                  <td>{p.storeName || (p.storeId ? storeNames.get(p.storeId) : undefined) || '—'}</td>
                   <td className="num bold">{fmtMoney(total)}</td>
                   <td>{statusTag(p)}</td>
                   <td>
@@ -2415,7 +2444,7 @@ function StocktakeOrdersSection(props: { storeId: string; toast: (m: string) => 
           新建盘点单（当前门店）
         </button>
       </div>
-      <p className="page-sub">流程：建单（快照系统库存）→ 逐项录实盘（串号商品逐码勾选）→ 提交 → 商户管理员确认后才调账；确认前不改库存。行内「盘点」按钮是旧的即时盘点，仅限数量商品。</p>
+      <p className="page-sub">流程：建单（快照系统库存）→ 逐项录实盘（串号商品逐码勾选）→ 提交 → 商户管理员确认后才调账；确认前不改库存。库存列表行内的「盘点」按钮为即时盘点（提交即调账），仅限数量商品。</p>
       {loading ? (
         <div className="empty">正在加载盘点单…</div>
       ) : list.length === 0 ? (
@@ -2869,11 +2898,11 @@ function ReturnsTab(props: { stores: Store[]; fromStoreId: string; toast: (m: st
     }
     const serials = splitSerialText(serialsText);
     if (isSerialProduct && serials.length === 0) {
-      setError('串号商品请填写要退库的串号（可多个，换行或逗号分隔）');
+      setError('串号商品请填写要退库的串码（可多个，换行或逗号分隔）');
       return;
     }
     if (isSerialProduct && serials.some((x) => !serialFormatOk(x))) {
-      setError('串号须为 15 位纯数字，请检查');
+      setError('串码须为 15 位纯数字，请检查');
       return;
     }
     const q = isSerialProduct ? serials.length : Math.floor(Number(qty) || 0);
@@ -2935,17 +2964,17 @@ function ReturnsTab(props: { stores: Store[]; fromStoreId: string; toast: (m: st
         </div>
         {isSerialProduct ? (
           <div className="field">
-            <label htmlFor="rt-serials">退库串号（可多个，换行/逗号/空格分隔）</label>
+            <label htmlFor="rt-serials">退库串码（可多个，换行/逗号/空格分隔）</label>
             <textarea
               id="rt-serials"
               className="input"
               rows={3}
               value={serialsText}
               onChange={(e) => setSerialsText(e.target.value)}
-              placeholder="逐个填写要退库的串号"
+              placeholder="逐个填写要退库的串码"
             />
             {(selectedStock?.serials?.length ?? 0) > 0 && (
-              <span className="small muted">本店在库串号：{selectedStock!.serials!.join('、')}</span>
+              <span className="small muted">本店在库串码：{selectedStock!.serials!.join('、')}</span>
             )}
           </div>
         ) : (
@@ -3023,7 +3052,7 @@ function ReturnOrdersList(props: { toast: (m: string) => void; refreshKey: numbe
                 <th>退库门店</th>
                 <th>商品</th>
                 <th className="num">数量</th>
-                <th>串号</th>
+                <th>串码</th>
                 <th>状态</th>
                 <th>发起人</th>
                 <th>时间</th>
@@ -3137,11 +3166,11 @@ function PurchaseReturnsSection(props: { stores: Store[]; toast: (m: string) => 
     }
     const serials = splitSerialText(serialsText);
     if (isSerialProduct && serials.length === 0) {
-      setError('串号商品请填写要退货的串号');
+      setError('串号商品请填写要退货的串码');
       return;
     }
     if (isSerialProduct && serials.some((x) => !serialFormatOk(x))) {
-      setError('串号须为 15 位纯数字，请检查');
+      setError('串码须为 15 位纯数字，请检查');
       return;
     }
     const q = isSerialProduct ? serials.length : Math.floor(Number(qty) || 0);
@@ -3231,10 +3260,10 @@ function PurchaseReturnsSection(props: { stores: Store[]; toast: (m: string) => 
         </div>
         {isSerialProduct ? (
           <div className="field">
-            <label htmlFor="pr-serials">退货串号（可多个，换行/逗号/空格分隔）</label>
-            <textarea id="pr-serials" className="input" rows={3} value={serialsText} onChange={(e) => setSerialsText(e.target.value)} placeholder="逐个填写要退货的串号" />
+            <label htmlFor="pr-serials">退货串码（可多个，换行/逗号/空格分隔）</label>
+            <textarea id="pr-serials" className="input" rows={3} value={serialsText} onChange={(e) => setSerialsText(e.target.value)} placeholder="逐个填写要退货的串码" />
             {(selectedStock?.serials?.length ?? 0) > 0 && (
-              <span className="small muted">在库串号：{selectedStock!.serials!.join('、')}</span>
+              <span className="small muted">在库串码：{selectedStock!.serials!.join('、')}</span>
             )}
           </div>
         ) : (

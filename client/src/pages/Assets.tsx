@@ -9,6 +9,11 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : '操作失败';
 }
 
+/** 固定资产状态（服务端 status 枚举） */
+const ASSET_STATUS: Record<string, string> = {
+  in_use: '使用中', idle: '闲置', repair: '维修中', scrapped: '已报废', sold: '已售出',
+};
+
 export default function AssetsPage(props: { storeId: string; toast: (m: string) => void }) {
   const [tab, setTab] = useState('fixed');
   return (
@@ -102,7 +107,7 @@ function FixedSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '累计折旧', num: true, render: (r) => yuanOf(r, 'accrued_cents', 'accruedYuan') },
           { label: '净值', num: true, render: (r) => yuanOf(r, 'net_cents', 'netYuan') },
           { label: '保管人', render: (r) => str(r, 'custodian_name', 'custodianName') || '—' },
-          { label: '状态', render: (r) => <Tag text={str(r, 'status') || '—'} tone={str(r, 'status') === 'in_use' ? 'green' : str(r, 'status') === 'scrapped' || str(r, 'status') === 'sold' ? 'red' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={ASSET_STATUS[str(r, 'status')] || str(r, 'status') || '—'} tone={str(r, 'status') === 'in_use' ? 'green' : str(r, 'status') === 'scrapped' || str(r, 'status') === 'sold' ? 'red' : 'amber'} /> },
           {
             label: '操作',
             render: (r) => (
@@ -910,7 +915,7 @@ function RecordsSection(_props: { toast: (m: string) => void }) {
           { label: '资产', render: (r) => str(r, 'asset_name', 'assetName') || '—' },
           { label: '类型', render: (r) => str(r, 'type') || '—' },
           { label: '说明', render: (r) => str(r, 'detail') || '—' },
-          { label: '费用', num: true, render: (r) => yuanOf(r, 'cost_cents', 'costYuan') },
+          { label: '费用', num: true, render: (r) => yuanOf(r, 'amount_cents', 'amountYuan') },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
         ]}
         rows={changes}
@@ -954,15 +959,15 @@ function StatsSection() {
   if (loading) return <div className="empty">正在加载统计…</div>;
   if (error) return <div className="error-box">{error}</div>;
   if (!stats) return <div className="empty">暂无统计数据。</div>;
-  const byStore = arrOf(stats, 'by_store', 'byStore');
+  const byStore = arrOf(stats, 'stores', 'by_store', 'byStore');
   return (
     <div>
       <Stats
         items={[
-          { label: '固定资产总值', value: fmtMoney(num(stats, 'total_original_cents', 'totalOriginalYuan')) },
-          { label: '累计折旧', value: fmtMoney(num(stats, 'total_accrued_cents', 'totalAccruedYuan')) },
-          { label: '固定资产净值', value: fmtMoney(num(stats, 'total_net_cents', 'totalNetYuan')) },
-          { label: '办公用品库存总值', value: fmtMoney(num(stats, 'total_office_cents', 'totalOfficeYuan')) },
+          { label: '固定资产总值', value: fmtMoney(num(stats, 'fixed_original_cents', 'totalOriginalYuan')) },
+          { label: '累计折旧', value: fmtMoney(num(stats, 'fixed_accrued_cents', 'totalAccruedYuan')) },
+          { label: '固定资产净值', value: fmtMoney(num(stats, 'fixed_net_cents', 'totalNetYuan')) },
+          { label: '办公用品库存总值', value: fmtMoney(num(stats, 'office_value_cents', 'totalOfficeYuan')) },
         ]}
       />
       {byStore.length > 0 && (
@@ -985,7 +990,7 @@ function StatsSection() {
         cols={[
           { label: '资产', render: (r) => <span className="bold">{str(r, 'name')}</span> },
           { label: '净值', num: true, render: (r) => yuanOf(r, 'net_cents', 'netYuan') },
-          { label: '状态', render: (r) => str(r, 'status') || '—' },
+          { label: '状态', render: (r) => ASSET_STATUS[str(r, 'status')] || str(r, 'status') || '—' },
         ]}
         rows={myAssets}
         emptyText="当前登录账号名下暂无保管资产。"

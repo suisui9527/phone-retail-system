@@ -11,6 +11,15 @@ function errMsg(e: unknown): string {
 
 const COUPON_KIND: Record<string, string> = { full: '满减券', cash: '代金券', discount: '折扣券' };
 
+/** 会员持券状态（服务端 effectiveStatus 枚举） */
+const MEMBER_COUPON_STATUS: Record<string, string> = { used: '已使用', disabled: '已停用', pending: '未生效', expired: '已过期', unused: '未使用' };
+
+/** 活动阶段（抢购/抽奖 stage 枚举） */
+const ACT_STAGE: Record<string, string> = { active: '进行中', disabled: '已停用', sold_out: '已售罄', not_started: '未开始', ended: '已结束' };
+
+/** 营销日历状态 */
+const CAL_STATUS: Record<string, string> = { active: '进行中', upcoming: '未开始', ended: '已结束' };
+
 export default function MarketingPage(props: { storeId: string; toast: (m: string) => void }) {
   const [tab, setTab] = useState('coupons');
   return (
@@ -175,7 +184,7 @@ function CouponsSection(_props: { toast: (m: string) => void }) {
           { label: '会员', render: (r) => str(r, 'member_name', 'memberName') || str(r, 'member_phone', 'memberPhone') || '—' },
           { label: '面值', num: true, render: (r) => yuanOf(r, 'value_cents', 'valueYuan') },
           { label: '来源', render: (r) => str(r, 'source') || '—' },
-          { label: '状态', render: (r) => <Tag text={str(r, 'effective_status', 'effectiveStatus') || str(r, 'status') || '—'} tone={str(r, 'effective_status', 'effectiveStatus') === 'used' || str(r, 'status') === 'used' ? 'green' : str(r, 'effective_status', 'effectiveStatus') === 'disabled' ? 'red' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={MEMBER_COUPON_STATUS[str(r, 'effective_status', 'effectiveStatus')] || MEMBER_COUPON_STATUS[str(r, 'status')] || str(r, 'effective_status', 'effectiveStatus') || str(r, 'status') || '—'} tone={str(r, 'effective_status', 'effectiveStatus') === 'used' || str(r, 'status') === 'used' ? 'green' : str(r, 'effective_status', 'effectiveStatus') === 'disabled' ? 'red' : 'amber'} /> },
           { label: '发放时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
         ]}
         rows={memberCoupons}
@@ -548,7 +557,7 @@ function FlashSection(_props: { toast: (m: string) => void }) {
           { label: '抢购价', num: true, render: (r) => yuanOf(r, 'flash_price_cents', 'flashPriceYuan') },
           { label: '剩余', render: (r) => String(num(r, 'remaining_qty', 'remainingQty')) },
           { label: '时间', render: (r) => `${dt(str(r, 'start_at', 'startAt'))} ~ ${dt(str(r, 'end_at', 'endAt'))}` },
-          { label: '阶段', render: (r) => <Tag text={str(r, 'stage') || '—'} tone={str(r, 'stage') === 'active' ? 'green' : 'amber'} /> },
+          { label: '阶段', render: (r) => <Tag text={ACT_STAGE[str(r, 'stage')] || str(r, 'stage') || '—'} tone={str(r, 'stage') === 'active' ? 'green' : 'amber'} /> },
           {
             label: '操作',
             render: (r) => (
@@ -1072,7 +1081,7 @@ function LotterySection(_props: { toast: (m: string) => void }) {
           { label: '活动', render: (r) => <span className="bold">{str(r, 'name')}</span> },
           { label: '奖品', render: (r) => (arrOf(r, 'prizes') as R[]).map((p) => str(p, 'name')).join('、') || '—' },
           { label: '参与人次', render: (r) => String(num(r, 'draw_count', 'drawCount')) },
-          { label: '阶段', render: (r) => <Tag text={str(r, 'stage') || '—'} tone={str(r, 'stage') === 'active' ? 'green' : 'amber'} /> },
+          { label: '阶段', render: (r) => <Tag text={ACT_STAGE[str(r, 'stage')] || str(r, 'stage') || '—'} tone={str(r, 'stage') === 'active' ? 'green' : 'amber'} /> },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
           {
             label: '操作',
@@ -1580,7 +1589,7 @@ function StatsSection() {
           { label: '名称', render: (r) => <span className="bold">{str(r, 'name')}</span> },
           { label: '开始', render: (r) => dt(str(r, 'start')) },
           { label: '结束', render: (r) => dt(str(r, 'end')) },
-          { label: '状态', render: (r) => <Tag text={str(r, 'status') || '—'} tone={str(r, 'status') === 'active' || str(r, 'status') === '进行中' ? 'green' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={CAL_STATUS[str(r, 'status')] || str(r, 'status') || '—'} tone={str(r, 'status') === 'active' ? 'green' : 'amber'} /> },
         ]}
         rows={events}
         emptyText="近期暂无营销活动。"

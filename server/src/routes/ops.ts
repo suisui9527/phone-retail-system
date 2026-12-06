@@ -634,6 +634,7 @@ opsRouter.get(
     const comps = (await db.select().from(opsComplaints).where(eq(opsComplaints.tenantId, tid))).filter((r) => inRange(r.createdAt));
     const payouts = (await db.select().from(opsIncentivePayouts).where(eq(opsIncentivePayouts.tenantId, tid))).filter((r) => inRange(r.createdAt));
     const donations = (await db.select().from(opsDonations).where(eq(opsDonations.tenantId, tid))).filter((r) => inRange(r.createdAt));
+    const paidOrders = (await db.select().from(orders).where(and(eq(orders.tenantId, tid), eq(orders.status, 'paid')))).filter((r) => inRange(r.createdAt));
     const pct = (arr: any[]) => {
       const valid = arr.filter((r) => r.maxScore > 0);
       if (!valid.length) return 0;
@@ -660,6 +661,8 @@ opsRouter.get(
         review_count: sr.length,
         review_avg: sr.length ? round2(sr.reduce((a, r) => a + r.rating, 0) / sr.length) : 0,
         pending_complaints: comps.filter((r) => r.storeId === sid && r.status === 'pending').length,
+        valid_complaints: comps.filter((r) => r.storeId === sid && r.classification === 'valid').length,
+        sales_cents: round2(paidOrders.filter((r) => r.storeId === sid).reduce((a, r) => a + yuan(r.total), 0)),
       };
     });
     out.sort((a, b) => b.service_score - a.service_score || b.inspection_score - a.inspection_score);
@@ -1612,6 +1615,7 @@ opsRouter.get(
     const revs = await db.select().from(opsReviews).where(eq(opsReviews.tenantId, tid));
     const insps = await db.select().from(opsInspections).where(eq(opsInspections.tenantId, tid));
     const tasks = await db.select().from(opsTasks).where(eq(opsTasks.tenantId, tid));
+    const rects = await db.select().from(opsRectifications).where(eq(opsRectifications.tenantId, tid));
     const payouts = await db.select().from(opsIncentivePayouts).where(eq(opsIncentivePayouts.tenantId, tid));
     const dons = await db.select().from(opsDonations).where(eq(opsDonations.tenantId, tid));
     const thirds = await db.select().from(opsThirdOrders).where(eq(opsThirdOrders.tenantId, tid));
@@ -1623,6 +1627,8 @@ opsRouter.get(
       review_avg: revs.length ? round2(revs.reduce((a, r) => a + r.rating, 0) / revs.length) : 0,
       inspection_count: insps.length,
       open_tasks: tasks.filter((r) => r.status !== 'done').length,
+      todo_task_count: tasks.filter((r) => r.status === 'todo').length,
+      pending_rectification_count: rects.filter((r) => r.status !== 'done').length,
       incentive_paid_cents: round2(payouts.reduce((a, r) => a + yuan(r.amountYuan), 0)),
       donation_balance_cents: round2(donIn - donOut),
       third_pending: thirds.filter((r) => r.status === 'pending').length,

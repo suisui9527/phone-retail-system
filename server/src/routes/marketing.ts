@@ -12,6 +12,7 @@ import { requireAuth, requireSuper } from '../auth';
 import { db } from '../db';
 import {
   finDeposits,
+  memberPointsFlows,
   members,
   mktBookings,
   mktCoupons,
@@ -49,6 +50,31 @@ function localToday(): string {
   const d = new Date();
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
+/**
+ * 积分流水（与 routes.ts 的 writePointsFlow 同口径）：凡改 members.points 必须同事务补写
+ * member_points_flows，否则会员积分明细查不到变动。delta/balanceAfter 均 Math.trunc 取整。
+ */
+async function writePointsFlowLocal(
+  q: any,
+  tenantId: string,
+  memberId: string,
+  delta: number,
+  balanceAfter: number,
+  source: string,
+  note: string,
+): Promise<void> {
+  const d = Math.trunc(delta);
+  if (!d) return;
+  await q.insert(memberPointsFlows).values({
+    tenantId,
+    memberId,
+    delta: d,
+    balanceAfter: Math.trunc(balanceAfter),
+    source,
+    note,
+  });
+}
+
 function orderNo(prefix: string): string {
   const d = new Date();
   const ymd = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
@@ -412,10 +438,13 @@ export async function applyNewMemberRewards(
     } else if (rule.rewardType === 'points' && num(rule.points) > 0) {
       const cur = await q.select().from(members).where(eq(members.id, newMember.id)).limit(1);
       if (cur.length) {
+        const delta = Math.trunc(num(rule.points));
+        const balanceAfter = num(cur[0].points) + delta;
         await q
           .update(members)
-          .set({ points: num(cur[0].points) + num(rule.points) })
+          .set({ points: balanceAfter })
           .where(eq(members.id, newMember.id));
+        await writePointsFlowLocal(q, tenantId, newMember.id, delta, balanceAfter, '新人礼', `新人礼「${rule.name}」：积分 +${delta}`);
         notes.push(`新人礼「${rule.name}」：积分 +${num(rule.points)}`);
       }
     }
@@ -446,10 +475,13 @@ export async function applyNewMemberRewards(
         } else if (rule.referrerRewardType === 'points' && num(rule.referrerPoints) > 0) {
           const cur = await q.select().from(members).where(eq(members.id, referrer.id)).limit(1);
           if (cur.length) {
+            const delta = Math.trunc(num(rule.referrerPoints));
+            const balanceAfter = num(cur[0].points) + delta;
             await q
               .update(members)
-              .set({ points: num(cur[0].points) + num(rule.referrerPoints) })
+              .set({ points: balanceAfter })
               .where(eq(members.id, referrer.id));
+            await writePointsFlowLocal(q, tenantId, referrer.id, delta, balanceAfter, '推荐奖励', `推荐奖励（推荐人）「${rule.name}」：推荐 ${newMember.name} 注册，积分 +${delta}`);
             refLabel = refLabel ? `${refLabel}；积分 +${num(rule.referrerPoints)}` : `积分 +${num(rule.referrerPoints)}`;
           }
         }
@@ -468,10 +500,13 @@ export async function applyNewMemberRewards(
         } else if (rule.newRewardType === 'points' && num(rule.newPoints) > 0) {
           const cur = await q.select().from(members).where(eq(members.id, newMember.id)).limit(1);
           if (cur.length) {
+            const delta = Math.trunc(num(rule.newPoints));
+            const balanceAfter = num(cur[0].points) + delta;
             await q
               .update(members)
-              .set({ points: num(cur[0].points) + num(rule.newPoints) })
+              .set({ points: balanceAfter })
               .where(eq(members.id, newMember.id));
+            await writePointsFlowLocal(q, tenantId, newMember.id, delta, balanceAfter, '推荐奖励', `推荐奖励（被推荐人）「${rule.name}」：由 ${referrer.name} 推荐注册，积分 +${delta}`);
             newLabel = newLabel ? `${newLabel}；积分 +${num(rule.newPoints)}` : `积分 +${num(rule.newPoints)}`;
           }
         }
@@ -577,6 +612,23 @@ marketingRouter.post(
     }
     const rateBp = Math.floor(num(b.rateBp) || 9000);
     if (rateBp < 1 || rateBp > 9999) fail('折扣率要在 1~9999（万分比）之间');
+    // 模板保存校验（新建/更新同样适用）：现金券面额必须大于 0（折扣券面额为 0、走 rateBp，上面已校验）、有效期起止不能倒置
+    if (kind !== 'discount' && yuan(b.valueYuan) <= 0) fail('优惠券面额必须大于 0');
+    const validFromIn = s(b.validFrom);
+    const validToIn = s(b.validTo);
+    if (validFromIn && validToIn && validFromIn > validToIn) fail('有效期开始日期不能晚于结束日期');
+    const totalQtyIn = Math.max(0, Math.floor(num(b.totalQty)));
+    const editId = idOrNull(b.id);
+    if (editId && totalQtyIn > 0) {
+      // 更新已有模板：发行总量不得小于已发放数（totalQty=0 为不限量，不受此限）
+      const issuedRows = await db
+        .select({ id: mktMemberCoupons.id })
+        .from(mktMemberCoupons)
+        .where(and(eq(mktMemberCoupons.tenantId, tid), eq(mktMemberCoupons.couponId, editId)));
+      if (totalQtyIn < issuedRows.length) {
+        fail(`发行总量不能小于已发放数量（已发放 ${issuedRows.length} 张），请调大总量后再保存`);
+      }
+    }
     const values = {
       tenantId: tid,
       name,
@@ -607,7 +659,9 @@ marketingRouter.post(
       row = u;
     } else {
       const d = new Date();
-      const ruleCode = `${String(d.getFullYear()).slice(2)}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+      // 秒级时间戳 + 4 位随机后缀，防同秒新建两张券 ruleCode 碰撞
+      const randSuffix = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, '0');
+      const ruleCode = `${String(d.getFullYear()).slice(2)}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}${randSuffix}`;
       const [ins] = await db.insert(mktCoupons).values({ ...values, ruleCode }).returning();
       row = ins;
     }
@@ -878,7 +932,8 @@ marketingRouter.post(
     const b = req.body || {};
     const couponId = reqId(b.couponId, '优惠券 id');
     const memberId = reqId(b.memberId, '会员 id');
-    const today = s(b.today) || localToday();
+    // 有效期一律以服务端日期为准，不吃客户端传入的 today（防改本地日期领过期券）
+    const today = localToday();
     await db.transaction(async (tx) => {
       const coupon = await requireCoupon(tx, tid, couponId);
       if (!coupon.active) fail('这张优惠券已停用');
@@ -1512,10 +1567,13 @@ marketingRouter.post(
             won = undefined;
           }
         } else if (won && won.prizeType === 'points') {
+          const delta = Math.trunc(num(won.points));
+          const balanceAfter = num(member.points) + delta;
           await tx
             .update(members)
-            .set({ points: num(member.points) + num(won.points) })
+            .set({ points: balanceAfter })
             .where(eq(members.id, member.id));
+          await writePointsFlowLocal(tx, tid, member.id, delta, balanceAfter, '抽奖', `抽奖「${lottery.name}」中奖「${won.name}」：积分 +${delta}`);
           detail = `积分 +${num(won.points)} 已入账`;
         } else if (won && won.prizeType === 'product') {
           const pname = won.productId

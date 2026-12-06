@@ -49,6 +49,7 @@ import express, { Request, Response } from 'express';
 import { requireAuth } from '../auth';
 import { db } from '../db';
 import {
+  asOrders,
   carrierOrders,
   members,
   orderItems,
@@ -58,6 +59,10 @@ import {
   products,
   purchaseItems,
   purchases,
+  recycleResales,
+  recycleReturns,
+  recycleStock,
+  recycleTransfers,
   reportConfigs,
   reportGroups,
   reportStatItems,
@@ -66,6 +71,7 @@ import {
   stockMovements,
   stores,
   tenants,
+  tradeIns,
 } from '../db/schema';
 import { fail, num, parseRange, round2, tenant, wrap } from './common';
 
@@ -803,12 +809,79 @@ reportsRouter.get(
       e.orders.add(p.id);
       supMap.set(name, e);
     }
+    // ----- 回收库存日报（第二十九批接入）：数据源 recycle_stock / recycle_resales / recycle_returns / recycle_transfers -----
+    // 口径：期末 = 区间末时点仍在库（createdAt < dayToMs 且当前 in_stock）+ 区间后才转售/退回的（按其出库记录回加）；
+    // 入库 = 区间内新建回收库存 + 调入；出库 = 区间内转售 + 退回 + 调出 + 区间内新建且已转销售机/移除的（转销售机/移除无独立时间记录，以新建时间近似）；
+    // 期初 = 期末 − 入库 + 出库。归属门店按回收库存当前门店（转售按转售单门店）。
+    const rcStock = await db.select().from(recycleStock).where(eq(recycleStock.tenantId, tid));
+    const rcResales = await db.select().from(recycleResales).where(eq(recycleResales.tenantId, tid));
+    const rcReturns = await db.select().from(recycleReturns).where(eq(recycleReturns.tenantId, tid));
+    const rcTransfers = await db.select().from(recycleTransfers).where(eq(recycleTransfers.tenantId, tid));
+    const rcById = new Map(rcStock.map((u) => [u.id, u]));
+    const inWin = (d: Date) => { const t = new Date(d).getTime(); return t >= dayFromMs && t < dayToMs; };
+    const rcAgg = new Map<string, { open: number; inQ: number; outQ: number; close: number }>();
+    const rcGet = (sid: string) => {
+      let e = rcAgg.get(sid);
+      if (!e) { e = { open: 0, inQ: 0, outQ: 0, close: 0 }; rcAgg.set(sid, e); }
+      return e;
+    };
+    const rcDetail: any[] = [];
+    for (const u of rcStock) {
+      const ct = new Date(u.createdAt).getTime();
+      if (ct < dayToMs && u.status === 'in_stock') rcGet(u.storeId).close += 1;
+      if (inWin(u.createdAt)) {
+        rcGet(u.storeId).inQ += 1;
+        rcDetail.push({ store_name: storeName.get(u.storeId) ?? '门店', product_name: `${u.brand} ${u.model}`.trim() || '回收机', spec: u.grade ?? '', type: 'recycle_in', qty_delta: 1, note: `回收入库 · 串号 ${u.imei}`, created_at: iso(u.createdAt) });
+        if (u.status === 'converted' || u.status === 'removed') rcGet(u.storeId).outQ += 1;
+      }
+    }
+    for (const r of rcResales) {
+      const rt = new Date(r.createdAt).getTime();
+      const unit = rcById.get(r.stockId);
+      if (rt >= dayToMs && unit && new Date(unit.createdAt).getTime() < dayToMs) rcGet(r.storeId).close += 1;
+      if (inWin(r.createdAt)) {
+        rcGet(r.storeId).outQ += 1;
+        rcDetail.push({ store_name: storeName.get(r.storeId) ?? '门店', product_name: unit ? `${unit.brand} ${unit.model}`.trim() || '回收机' : '回收机', spec: unit?.grade ?? '', type: 'recycle_resale', qty_delta: -1, note: `回收机转售 · 串号 ${unit?.imei ?? ''}`, created_at: iso(r.createdAt) });
+      }
+    }
+    for (const r of rcReturns) {
+      const unit = rcById.get(r.stockId);
+      if (!unit) continue;
+      const rt = new Date(r.createdAt).getTime();
+      if (rt >= dayToMs && new Date(unit.createdAt).getTime() < dayToMs) rcGet(unit.storeId).close += 1;
+      if (inWin(r.createdAt)) {
+        rcGet(unit.storeId).outQ += 1;
+        rcDetail.push({ store_name: storeName.get(unit.storeId) ?? '门店', product_name: `${unit.brand} ${unit.model}`.trim() || '回收机', spec: unit.grade ?? '', type: 'recycle_return', qty_delta: -1, note: `回收退回 · 串号 ${unit.imei}`, created_at: iso(r.createdAt) });
+      }
+    }
+    for (const t of rcTransfers) {
+      if (!inWin(t.createdAt)) continue;
+      rcGet(t.toStoreId).inQ += 1;
+      rcGet(t.fromStoreId).outQ += 1;
+      const unit = rcById.get(t.stockId);
+      rcDetail.push({ store_name: storeName.get(t.toStoreId) ?? '门店', product_name: unit ? `${unit.brand} ${unit.model}`.trim() || '回收机' : '回收机', spec: unit?.grade ?? '', type: 'recycle_transfer', qty_delta: 1, note: `回收调拨入 · 串号 ${unit?.imei ?? ''}`, created_at: iso(t.createdAt) });
+    }
+    for (const e of rcAgg.values()) e.open = e.close - (e.inQ - e.outQ);
+    const recycleDaily = [...rcAgg.entries()]
+      .filter(([sid]) => storeOk(sid))
+      .map(([sid, e]) => ({
+        store_id: sid,
+        store_name: storeName.get(sid) ?? '门店',
+        open_qty: e.open,
+        in_qty: e.inQ,
+        out_qty: e.outQ,
+        close_qty: e.close,
+      }))
+      .sort((a, b2) => (a.store_name < b2.store_name ? -1 : 1));
+    const recycleDailyDetail = rcDetail
+      .sort((a, b2) => (a.created_at < b2.created_at ? 1 : -1))
+      .slice(0, 300);
     return res.json({
       stock_daily: stockDaily,
       stock_daily_detail: stockDailyDetail,
-      recycle_daily: [],
-      recycle_daily_detail: [],
-      recycle_note: '回收库存日报数据源为回收模块（recycle_stock / recycle_resales / recycle_returns），回收模块尚未接入部署代码，暂返回空列表；待回收模块落地后按同一口径实时汇总。',
+      recycle_daily: recycleDaily,
+      recycle_daily_detail: recycleDailyDetail,
+      recycle_note: '口径：回收库存日报已接入回收模块（recycle_stock / recycle_resales / recycle_returns / recycle_transfers）。期末 = 区间末仍在库台数；入库 = 区间内回收入库 + 调入；出库 = 区间内转售 + 退回 + 调出（转销售机/移除无独立时间记录，以其回收入库时间近似计入同期出库）；期初 = 期末 − 入库 + 出库。',
       store_stock_sales: storeStockSales,
       purchase_stats: {
         count: purchaseRows.length,
@@ -1391,6 +1464,7 @@ reportsRouter.get(
       selfSvcOrders: Set<string>; officialSvcOrders: Set<string>; accOrders: Set<string>;
       orders: Set<string>; naked: number;
       attachGross: number; attachAssess: number; attachOrders: number;
+      attachSales: number; recycleQty: number;
     };
     const map = new Map<string, VA>();
     const getVA = (pid: string, name: string): VA => {
@@ -1400,10 +1474,14 @@ reportsRouter.get(
         selfSvcOrders: new Set<string>(), officialSvcOrders: new Set<string>(), accOrders: new Set<string>(),
         orders: new Set<string>(), naked: 0,
         attachGross: 0, attachAssess: 0, attachOrders: 0,
+        attachSales: 0, recycleQty: 0,
       };
       map.set(pid, e);
       return e;
     };
+    const tiRows = await db.select().from(tradeIns).where(eq(tradeIns.tenantId, tid));
+    const tiCountByOrder = new Map<string, number>();
+    for (const t of tiRows) tiCountByOrder.set(t.orderId, (tiCountByOrder.get(t.orderId) ?? 0) + 1);
     for (const o of b.orders) {
       const items = b.itemsByOrder.get(o.id) ?? [];
       const mains = items.filter((i) => {
@@ -1425,6 +1503,7 @@ reportsRouter.get(
         e.mainGross = round2(e.mainGross + lineSalesEff(b, m) - lineCostOf(b, m));
         e.orders.add(o.id);
         if (m.productId === primary.productId) {
+          e.recycleQty += tiCountByOrder.get(o.id) ?? 0;
           if (attach.length === 0) {
             e.naked += 1;
           } else {
@@ -1433,6 +1512,7 @@ reportsRouter.get(
             e.attachAssess = round2(e.attachAssess + orderAssess);
             for (const a of attach) {
               const ap = b.productById.get(a.productId);
+              e.attachSales = round2(e.attachSales + lineSalesEff(b, a));
               const cat = ap?.category ?? '';
               const nm = `${ap?.name ?? ''} ${cat}`;
               const aGross = round2(lineSalesEff(b, a) - lineCostOf(b, a));
@@ -1462,12 +1542,15 @@ reportsRouter.get(
           product_id: e.product_id,
           name: e.name,
           qty: e.qty,
+          main_sales_cents: round2(e.mainSales),
+          attach_cents: round2(e.attachSales),
+          attach_ratio_pct: totalOrders > 0 ? round2((e.attachOrders / totalOrders) * 100) : 0,
           avg_gross_cents: e.qty > 0 ? round2(e.mainGross / e.qty) : 0,
           self_service_cents: round2(e.selfSvc),
           official_service_cents: round2(e.officialSvc),
           accessory_gross_cents: round2(e.accGross),
-          paid_recycle_qty: 0,
-          total_recycle_qty: 0,
+          paid_recycle_qty: e.recycleQty,
+          total_recycle_qty: e.recycleQty,
           total_orders: totalOrders,
           naked_orders: e.naked,
           naked_rate: ratio4(e.naked, totalOrders),
@@ -1485,37 +1568,83 @@ reportsRouter.get(
       .sort((a, c) => c.qty - a.qty);
     return res.json({
       rows,
-      note: '口径：主商品 = 串号管理商品或分类含「手机」的商品；搭售 = 同一订单内主商品之外的商品行（分类含「服务」为自营服务、名称/分类含「官方」为官方服务、分类含「配件」或名称含壳/膜为配件，年包单独计）；裸单 = 只买主商品、未搭售任何服务/配件的订单。搭售归属到本单金额最大的主商品。连带回收数暂为 0：以旧换新记录表（trade_ins）属于回收模块，尚未接入部署代码。',
+      note: '口径：主商品 = 串号管理商品或分类含「手机」的商品；搭售 = 同一订单内主商品之外的商品行（分类含「服务」为自营服务、名称/分类含「官方」为官方服务、分类含「配件」或名称含壳/膜为配件，年包单独计）；裸单 = 只买主商品、未搭售任何服务/配件的订单。搭售归属到本单金额最大的主商品。搭售占比 = 搭售订单数 ÷ 主商品订单总数 ×100%。连带回收已接入回收模块 trade_ins：以旧换新记录按其销售订单归属到该单主商品（paid 与 total 同值，trade_ins 均为已成交抵扣记录）；回收均毛利暂为 0（抵扣额不是毛利口径，无成本基础）。',
     });
   }),
 );
 
-/* ---------------- 维修业务明细统计 ---------------- */
+/* ---------------- 维修业务明细统计（第二十九批接入售后单实算） ---------------- */
 reportsRouter.get(
   '/get-repair-detail-report',
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
+    const { storeId, fromMs, toMs } = reportRange(req);
+    const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+    const storeName = new Map(storeRows.map((st) => [st.id, st.name]));
+    const rows = (await db.select().from(asOrders).where(eq(asOrders.tenantId, tid)))
+      .filter((o) => o.kind === 'repair')
+      .filter((o) => storeId == null || o.storeId === storeId)
+      .filter((o) => { const t = new Date(o.createdAt).getTime(); return t >= fromMs && t <= toMs; })
+      .sort((a, b2) => new Date(b2.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const done = rows.filter((o) => o.status === 'done');
+    const sumY = (arr: any[], f: (x: any) => number) => round2(arr.reduce((a, x) => a + f(x), 0));
     return res.json({
-      total_count: 0,
-      rows: [],
-      note: '数据源为售后维修单（as_orders，售后模块尚未接入部署代码），暂返回空列表；待售后模块落地后按同一口径汇总：维修总毛利 = 维修费用 − 配件成本（未扣人工）。本系统维修单未逐项登记配件明细与人工费拆分，相应列届时显示「—」。',
+      total_count: rows.length,
+      total_fee_cents: sumY(done, (o) => yuan(o.fee)),
+      total_parts_cost_cents: sumY(done, (o) => yuan(o.partsCost)),
+      total_gross_cents: sumY(done, (o) => yuan(o.fee) - yuan(o.partsCost)),
+      rows: rows.slice(0, 500).map((o) => ({
+        order_no: o.orderNo,
+        store_id: o.storeId,
+        store_name: storeName.get(o.storeId) ?? '门店',
+        product_name: o.productName,
+        imei: o.imei,
+        customer_name: o.customerName,
+        fault_type: o.faultType,
+        status: o.status,
+        fee_cents: yuan(o.fee),
+        parts_cost_cents: yuan(o.partsCost),
+        gross_cents: round2(yuan(o.fee) - yuan(o.partsCost)),
+        created_at: iso(o.createdAt),
+      })),
+      note: '口径：维修总毛利 = 维修费用 − 配件成本（未扣人工），汇总只计已完成（done）的维修单；明细含全部状态。本系统维修单未逐项登记人工费拆分，人工成本不在此口径内。',
     });
   }),
 );
 
-/* ---------------- 电子验机明细 ---------------- */
+/* ---------------- 电子验机明细（第二十九批接入售后单实算） ---------------- */
 reportsRouter.get(
   '/get-inspection-report',
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
+    const { storeId, fromMs, toMs } = reportRange(req);
+    const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+    const storeName = new Map(storeRows.map((st) => [st.id, st.name]));
+    const rows = (await db.select().from(asOrders).where(eq(asOrders.tenantId, tid)))
+      .filter((o) => storeId == null || o.storeId === storeId)
+      .filter((o) => { const t = new Date(o.createdAt).getTime(); return t >= fromMs && t <= toMs; });
+    const byStore = new Map<string, { should: number; done: number }>();
+    for (const o of rows) {
+      const e = byStore.get(o.storeId) ?? { should: 0, done: 0 };
+      e.should += 1;
+      if (o.status === 'done') e.done += 1;
+      byStore.set(o.storeId, e);
+    }
+    const out = [...byStore.entries()].map(([sid, e]) => ({
+      store_id: sid,
+      store_name: storeName.get(sid) ?? '门店',
+      should: e.should,
+      done: e.done,
+      pending: e.should - e.done,
+    })).sort((a, b2) => (a.store_name < b2.store_name ? -1 : 1));
     return res.json({
-      rows: [],
-      total_should: 0,
-      total_done: 0,
-      total_pending: 0,
-      note: '数据源为售后单的检测/验机记录（as_orders，售后模块尚未接入部署代码），暂返回空列表；待售后模块落地后按同一口径汇总：接件即产生一条应验机记录，售后单已完成的计已验机，其余计未验机。商品 id 与 sku_id 相同（本系统无独立 SKU）。',
+      rows: out,
+      total_should: rows.length,
+      total_done: rows.filter((o) => o.status === 'done').length,
+      total_pending: rows.filter((o) => o.status !== 'done').length,
+      note: '口径：售后接件即产生一条应验机记录；售后单已完成（done）计已验机，其余计未验机。商品 id 与 sku_id 相同（本系统无独立 SKU）。',
     });
   }),
 );

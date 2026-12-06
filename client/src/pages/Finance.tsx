@@ -625,6 +625,31 @@ function DocForm(props: { onClose: () => void; onSaved: () => void }) {
   const [ticketStatus, setTicketStatus] = useState('未收票');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // 后端按类型必填：transfer 要转出/转入账户+付款金额；adjust 要往来单位+调整类型；hedge 要结算类别+双方单位+两边金额
+  const [accounts, setAccounts] = useState<R[]>([]);
+  const [partners, setPartners] = useState<R[]>([]);
+  const [fromAccountId, setFromAccountId] = useState('');
+  const [toAccountId, setToAccountId] = useState('');
+  const [partnerId, setPartnerId] = useState('');
+  const [adjustType, setAdjustType] = useState('调增应收');
+  const [hedgeType, setHedgeType] = useState('应收冲应付');
+  const [partnerAId, setPartnerAId] = useState('');
+  const [partnerBId, setPartnerBId] = useState('');
+  const [amountB, setAmountB] = useState('');
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [a, p] = await Promise.all([
+          apiRaw.get<R>('/api/finance/list-fin-accounts'),
+          apiRaw.get<R>(`/api/finance/list-fin-partners${qs({ includeInactive: true })}`),
+        ]);
+        setAccounts(arrOf(a, 'accounts'));
+        setPartners(arrOf(p, 'partners'));
+      } catch {
+        /* 账户/单位加载失败时下拉为空，后端必填校验会给出中文原因 */
+      }
+    })();
+  }, []);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const n = Number(amount);
@@ -632,10 +657,46 @@ function DocForm(props: { onClose: () => void; onSaved: () => void }) {
       setError('请输入大于 0 的金额');
       return;
     }
+    const extra: Record<string, unknown> = {};
+    if (docType === 'transfer') {
+      if (!fromAccountId || !toAccountId) {
+        setError('内部转账单要选转出和转入账户');
+        return;
+      }
+      if (fromAccountId === toAccountId) {
+        setError('转出和转入账户不能是同一个');
+        return;
+      }
+      extra.fromAccountId = fromAccountId;
+      extra.toAccountId = toAccountId;
+      extra.payAmountYuan = n;
+    } else if (docType === 'adjust') {
+      if (!partnerId) {
+        setError('往来调整单要选往来单位');
+        return;
+      }
+      extra.partnerId = partnerId;
+      extra.adjustType = adjustType;
+    } else if (docType === 'hedge') {
+      const nb = Number(amountB);
+      if (!partnerAId || !partnerBId) {
+        setError('往来结算单要选两边的往来单位');
+        return;
+      }
+      if (!Number.isFinite(nb) || nb <= 0) {
+        setError('请填写 B 方调减金额');
+        return;
+      }
+      extra.hedgeType = hedgeType;
+      extra.partnerAId = partnerAId;
+      extra.partnerBId = partnerBId;
+      extra.amountAYuan = n;
+      extra.amountBYuan = nb;
+    }
     setBusy(true);
     setError('');
     try {
-      await apiRaw.post('/api/finance/create-fin-doc', { docType, amountYuan: n, note: note.trim() || undefined, ticketStatus });
+      await apiRaw.post('/api/finance/create-fin-doc', { docType, amountYuan: n, note: note.trim() || undefined, ticketStatus, ...extra });
       props.onSaved();
     } catch (err) {
       setError(errMsg(err));
@@ -656,9 +717,88 @@ function DocForm(props: { onClose: () => void; onSaved: () => void }) {
           </select>
         </div>
         <div className="field">
-          <label>金额（元）*</label>
+          <label>{docType === 'hedge' ? 'A 方调减金额（元）*' : docType === 'transfer' ? '转账金额（元）*' : '金额（元）*'}</label>
           <input className="input" type="number" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
         </div>
+        {docType === 'transfer' && (
+          <div className="form-grid">
+            <div className="field">
+              <label>转出账户 *</label>
+              <select className="select" value={fromAccountId} onChange={(e) => setFromAccountId(e.target.value)}>
+                <option value="">请选择</option>
+                {accounts.map((a) => (
+                  <option key={str(a, 'id')} value={str(a, 'id')}>{str(a, 'name')}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>转入账户 *</label>
+              <select className="select" value={toAccountId} onChange={(e) => setToAccountId(e.target.value)}>
+                <option value="">请选择</option>
+                {accounts.map((a) => (
+                  <option key={str(a, 'id')} value={str(a, 'id')}>{str(a, 'name')}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+        {docType === 'adjust' && (
+          <div className="form-grid">
+            <div className="field">
+              <label>往来单位 *</label>
+              <select className="select" value={partnerId} onChange={(e) => setPartnerId(e.target.value)}>
+                <option value="">请选择</option>
+                {partners.map((p) => (
+                  <option key={str(p, 'id')} value={str(p, 'id')}>{str(p, 'name')}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>调整类型 *</label>
+              <select className="select" value={adjustType} onChange={(e) => setAdjustType(e.target.value)}>
+                {['调增应收', '调减应收', '调增应付', '调减应付'].map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+        {docType === 'hedge' && (
+          <>
+            <div className="field">
+              <label>结算类别 *</label>
+              <select className="select" value={hedgeType} onChange={(e) => setHedgeType(e.target.value)}>
+                {['应收冲应付', '应收冲应收', '应付冲应付'].map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+            </div>
+            <div className="form-grid">
+              <div className="field">
+                <label>A 方往来单位 *</label>
+                <select className="select" value={partnerAId} onChange={(e) => setPartnerAId(e.target.value)}>
+                  <option value="">请选择</option>
+                  {partners.map((p) => (
+                    <option key={str(p, 'id')} value={str(p, 'id')}>{str(p, 'name')}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>B 方往来单位 *</label>
+                <select className="select" value={partnerBId} onChange={(e) => setPartnerBId(e.target.value)}>
+                  <option value="">请选择</option>
+                  {partners.map((p) => (
+                    <option key={str(p, 'id')} value={str(p, 'id')}>{str(p, 'name')}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="field">
+              <label>B 方调减金额（元）*</label>
+              <input className="input" type="number" min={0} step="0.01" value={amountB} onChange={(e) => setAmountB(e.target.value)} />
+            </div>
+          </>
+        )}
         <div className="field">
           <label>备注</label>
           <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
@@ -2160,8 +2300,12 @@ function ReportsSection(props: { storeId: string; toast: (m: string) => void }) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.storeId]);
   const bs = (report?.balance_sheet ?? report?.balanceSheet ?? {}) as R;
-  const cf = (report?.cash_flow ?? report?.cashFlow ?? {}) as R;
+  const cf = (report?.cashflow ?? report?.cash_flow ?? report?.cashFlow ?? {}) as R;
   const pl = (report?.profit ?? report?.profit_loss ?? report?.profitLoss ?? {}) as R;
+  // 现金流量表后端只给分类明细（by_category: in_cents/out_cents），流入/流出总额前端汇总
+  const cfCats = arrOf(cf, 'by_category', 'byCategory');
+  const cfIn = cfCats.reduce((a, c) => a + num(c, 'in_cents', 'inYuan'), 0);
+  const cfOut = cfCats.reduce((a, c) => a + num(c, 'out_cents', 'outYuan'), 0);
   return (
     <div>
       {error && <div className="error-box">{error}</div>}
@@ -2175,10 +2319,10 @@ function ReportsSection(props: { storeId: string; toast: (m: string) => void }) 
             items={[
               { label: '总资产', value: yuanOf(bs, 'total_assets_cents', 'totalAssetsYuan') },
               { label: '总负债', value: yuanOf(bs, 'total_liabilities_cents', 'totalLiabilitiesYuan') },
-              { label: '现金流入', value: yuanOf(cf, 'total_in_cents', 'totalInYuan') },
-              { label: '现金流出', value: yuanOf(cf, 'total_out_cents', 'totalOutYuan') },
-              { label: '营业收入', value: yuanOf(pl, 'total_income_cents', 'totalIncomeYuan') },
-              { label: '净利润', value: yuanOf(pl, 'net_profit_cents', 'netProfitYuan') },
+              { label: '现金流入', value: fmtMoney(cfIn) },
+              { label: '现金流出', value: fmtMoney(cfOut) },
+              { label: '营业收入', value: yuanOf(pl, 'revenue_cents', 'totalIncomeYuan') },
+              { label: '净利润', value: yuanOf(pl, 'net_cents', 'netProfitYuan') },
             ]}
           />
           <p className="muted small" style={{ lineHeight: 1.7 }}>

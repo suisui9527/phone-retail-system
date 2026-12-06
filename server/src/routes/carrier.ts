@@ -39,6 +39,7 @@ import {
   carrierSettlements,
   carrierTargets,
   carrierWorkerNos,
+  finFlows,
   members,
   orders,
   stores,
@@ -271,6 +272,17 @@ carrierRouter.post(
         estRate = String(round2(n));
       }
     }
+    // 同租户同 kind 同名校验（排除自身）：避免同名配置重复导致按名称匹配时口径漂移
+    {
+      const dupConds: any[] = [
+        eq(carrierConfigs.tenantId, tid),
+        eq(carrierConfigs.kind, kind),
+        eq(carrierConfigs.name, name),
+      ];
+      if (b.id) dupConds.push(sql`${carrierConfigs.id} <> ${b.id}`);
+      const dup = await db.select().from(carrierConfigs).where(and(...dupConds)).limit(1);
+      if (dup.length) fail(`同类配置「${name}」已存在，请勿重复保存`);
+    }
     if (b.id) {
       const rows = await db
         .select()
@@ -288,6 +300,14 @@ carrierRouter.post(
         await db.update(carrierCommissionRules).set({ bizType: name }).where(and(eq(carrierCommissionRules.tenantId, tid), eq(carrierCommissionRules.bizType, old)));
         await db.update(carrierCommissionStandards).set({ bizType: name }).where(and(eq(carrierCommissionStandards.tenantId, tid), eq(carrierCommissionStandards.bizType, old)));
         await db.update(carrierPlans).set({ bizType: name }).where(and(eq(carrierPlans.tenantId, tid), eq(carrierPlans.bizType, old)));
+      }
+      // 运营商改名：规则/提成标准/套餐/工号均按运营商名称匹配，同步改名避免断链（历史业务单不改）
+      if (kind === 'operator' && rows[0].name !== name) {
+        const old = rows[0].name;
+        await db.update(carrierCommissionRules).set({ operatorName: name }).where(and(eq(carrierCommissionRules.tenantId, tid), eq(carrierCommissionRules.operatorName, old)));
+        await db.update(carrierCommissionStandards).set({ operatorName: name }).where(and(eq(carrierCommissionStandards.tenantId, tid), eq(carrierCommissionStandards.operatorName, old)));
+        await db.update(carrierPlans).set({ operatorName: name }).where(and(eq(carrierPlans.tenantId, tid), eq(carrierPlans.operatorName, old)));
+        await db.update(carrierWorkerNos).set({ operatorName: name }).where(and(eq(carrierWorkerNos.tenantId, tid), eq(carrierWorkerNos.operatorName, old)));
       }
       return res.json({ ok: true, id: rows[0].id });
     }
@@ -496,6 +516,17 @@ carrierRouter.post(
     const bizType = s(b.bizType, 30);
     if (!operatorName) fail('请选择运营商');
     if (!bizType) fail('请选择业务类型');
+    // 停用校验：运营商/业务类型配置已停用时拦截办单（无对应配置行时不拦，兼容历史自由录入）
+    {
+      const cfgs = await db
+        .select()
+        .from(carrierConfigs)
+        .where(eq(carrierConfigs.tenantId, tid));
+      const opCfg = cfgs.find((c) => c.kind === 'operator' && c.name === operatorName);
+      if (opCfg && !opCfg.active) fail(`运营商「${operatorName}」已停用，不能办单`);
+      const bizCfg = cfgs.find((c) => c.kind === 'biztype' && c.name === bizType);
+      if (bizCfg && !bizCfg.active) fail(`业务类型「${bizType}」已停用，不能办单`);
+    }
     // 第十二批：工号必须来自工号档案——选中工号自动带出归属门店作为订单门店（管理员可改选其他门店）
     const workerId = qid(b.workerId);
     const workerNoInput = s(b.workerNo, 30);
@@ -521,6 +552,7 @@ carrierRouter.post(
       workerRow = w.find((x) => x.storeId) ?? w[0];
     }
     if (!workerRow) fail('请选择办理工号');
+    if (!workerRow.active) fail('该工号已停用，不能办单，请选择启用中的工号');
     if (!workerRow.storeId) fail('该工号尚未登记归属门店，请先在「套餐与渠道 → 工号登记」中补齐归属后再办单');
     const workerNo = workerRow.workerNo;
     const storeId: string = qid(b.storeId) ?? (workerRow.storeId as string);
@@ -567,6 +599,7 @@ carrierRouter.post(
         .where(sql`${carrierSchemes.id} = ${schemeId} AND ${carrierSchemes.tenantId} = ${tid}`)
         .limit(1);
       if (!sc.length) fail('所选佣金方案不存在');
+      if (!sc[0].active) fail('所选佣金方案已停用，请选择启用中的方案');
       // 第十二批：方案使用范围校验——下哪个店的账就按哪个店的规则走，方案不适用于该店直接拦截
       const scScope = scopeIdsOf(sc[0].scopeStoreIds);
       if (scScope.length && !scScope.includes(storeId)) fail('所选佣金方案不适用于该门店，请选择该门店可用的方案');
@@ -693,10 +726,13 @@ carrierRouter.post(
       let refunded = 0;
       for (const r of rows) {
         if (r.status !== 'active') continue;
-        await tx
+        // 条件状态抢占：仅当仍为 active 时才置退款，抢不到说明已被并发处理，跳过且不记流水
+        const claimed = await tx
           .update(carrierOrders)
           .set({ status: 'refunded', refundNote: note })
-          .where(eq(carrierOrders.id, r.id));
+          .where(and(eq(carrierOrders.id, r.id), eq(carrierOrders.status, 'active')))
+          .returning();
+        if (!claimed.length) continue;
         if (num(r.amount) > 0) {
           await postFlow(tx, {
             tenantId: tid,
@@ -1087,6 +1123,19 @@ carrierRouter.post(
         .where(and(eq(carrierRuleCategories.id, categoryId), eq(carrierRuleCategories.tenantId, tid)))
         .limit(1);
       if (!c.length) fail('所选规则类别不存在');
+      // 停用类别不可被新规则引用；编辑已有规则且类别未变时不误拦（类别是保存后才停用的，允许改其他字段）
+      if (!c[0].active) {
+        let unchanged = false;
+        if (b.id) {
+          const cur = await db
+            .select()
+            .from(carrierCommissionRules)
+            .where(and(eq(carrierCommissionRules.id, b.id), eq(carrierCommissionRules.tenantId, tid)))
+            .limit(1);
+          unchanged = !!cur.length && cur[0].categoryId === categoryId;
+        }
+        if (!unchanged) fail('所选规则类别已停用，不能用于新规则，请选择启用中的类别');
+      }
       categoryName = c[0].name;
     }
     if (schemeId) {
@@ -1344,7 +1393,13 @@ carrierRouter.post(
       const r = rows[0];
       if (!r) fail('这条奖励不存在');
       if (r.status === 'paid') fail('这条奖励已经发放过了');
-      await tx.update(carrierRewards).set({ status: 'paid', accountId }).where(eq(carrierRewards.id, r.id));
+      // 条件状态抢占：仅 pending 可置 paid，抢不到说明已被并发发放，整单回滚防重复发放
+      const claimed = await tx
+        .update(carrierRewards)
+        .set({ status: 'paid', accountId })
+        .where(and(eq(carrierRewards.id, r.id), eq(carrierRewards.status, 'pending')))
+        .returning();
+      if (!claimed.length) fail('这条奖励已经发放过了');
       if (num(r.reward) > 0) {
         await postFlow(tx, {
           tenantId: tid,
@@ -1637,10 +1692,12 @@ carrierRouter.post(
         && (!r.effectiveFrom || r.effectiveFrom <= month)
         && (!r.effectiveTo || r.effectiveTo >= month),
     );
+    // 存在性检查与生成放进同一事务，降低并发双生概率（表上已有维度唯一约束时冲突会整批回滚报错，属预期保护）
+    const gen = await db.transaction(async (tx) => {
     let created = 0;
     let skipped = 0;
     for (const [storeId, g] of byStore) {
-      const exists = await db
+      const exists = await tx
         .select()
         .from(carrierSettlements)
         .where(and(
@@ -1685,7 +1742,7 @@ carrierRouter.post(
       const estAmount = estRate == null ? null : round2(g.sum * (1 - estRate / 100));
       // 第十批衔接：该月+门店+运营商已有逐单实际佣金时，自动汇总带入实际核发（仍可人工改）。
       const actualCommission = g.hasActual ? g.actual : null;
-      await db.insert(carrierSettlements).values({
+      await tx.insert(carrierSettlements).values({
         tenantId: tid,
         operatorName,
         storeId,
@@ -1703,7 +1760,9 @@ carrierRouter.post(
       });
       created += 1;
     }
-    return res.json({ created, skipped, stores_with_orders: byStore.size });
+    return { created, skipped };
+    });
+    return res.json({ created: gen.created, skipped: gen.skipped, stores_with_orders: byStore.size });
   }),
 );
 
@@ -1817,21 +1876,64 @@ carrierRouter.post(
         .returning();
       let matched = 0;
       let unmatched = 0;
+      let skipped = 0;
+      let duplicated = 0;
+      let overwritten = 0;
+      const seenOrderNos = new Set<string>();
       for (const p of parsed) {
+        // 同批重复单号去重：只处理首行，重复行计数提示、不重复写入
+        if (seenOrderNos.has(p.orderNo)) {
+          duplicated += 1;
+          continue;
+        }
+        seenOrderNos.add(p.orderNo);
         const conds: any[] = [eq(carrierOrders.tenantId, tid), eq(carrierOrders.orderNo, p.orderNo)];
         if (operatorName) conds.push(eq(carrierOrders.operatorName, operatorName));
         const found = await tx.select().from(carrierOrders).where(and(...conds)).limit(1);
         if (found.length) {
+          const ord = found[0];
+          // 月份一致性：订单创建月份须与导入账期一致，否则跳过不写
+          if (iso(ord.createdAt).slice(0, 7) !== month) {
+            await tx.insert(carrierReconLines).values({
+              tenantId: tid,
+              importId: imp.id,
+              rawOrderNo: p.orderNo,
+              actualCommission: String(p.actual),
+              matchedOrderId: null,
+              status: 'no_order',
+              note: '订单月份与导入账期不一致，已跳过',
+            });
+            skipped += 1;
+            unmatched += 1;
+            continue;
+          }
+          // 状态须为正常：已退款等异常状态不可写实际佣金
+          if (ord.status !== 'active') {
+            await tx.insert(carrierReconLines).values({
+              tenantId: tid,
+              importId: imp.id,
+              rawOrderNo: p.orderNo,
+              actualCommission: String(p.actual),
+              matchedOrderId: null,
+              status: 'no_order',
+              note: '订单状态异常（已退款等），已跳过',
+            });
+            skipped += 1;
+            unmatched += 1;
+            continue;
+          }
+          // 重复导入覆盖提示：该单已有对账值时本次覆盖并计数
+          if (ord.actualCommission != null) overwritten += 1;
           await tx
             .update(carrierOrders)
             .set({ actualCommission: String(p.actual) })
-            .where(eq(carrierOrders.id, found[0].id));
+            .where(eq(carrierOrders.id, ord.id));
           await tx.insert(carrierReconLines).values({
             tenantId: tid,
             importId: imp.id,
             rawOrderNo: p.orderNo,
             actualCommission: String(p.actual),
-            matchedOrderId: found[0].id,
+            matchedOrderId: ord.id,
             status: 'matched',
           });
           matched += 1;
@@ -1851,7 +1953,7 @@ carrierRouter.post(
         .update(carrierReconImports)
         .set({ matchedRows: matched, unmatchedRows: unmatched })
         .where(eq(carrierReconImports.id, imp.id));
-      return { import_id: imp.id, total: parsed.length, matched, unmatched };
+      return { import_id: imp.id, total: parsed.length, matched, unmatched, skipped, duplicated, overwritten };
     });
     return res.json(result);
   }),
@@ -1951,6 +2053,7 @@ carrierRouter.post(
         .where(and(eq(carrierOrders.id, orderId), eq(carrierOrders.tenantId, tid)))
         .limit(1);
       if (!ords.length) fail('业务单不存在');
+      if (ords[0].status !== 'active') fail('业务单状态异常（已退款等），不能关联对账');
       await tx
         .update(carrierOrders)
         .set({ actualCommission: String(yuan(lines[0].actualCommission)) })
@@ -1978,28 +2081,31 @@ carrierRouter.get(
       .orderBy(desc(carrierPrepaidFlows.createdAt))
       .limit(500);
     const names = await storeNameMap(tid);
-    const balMap = new Map<string, { operator_name: string; store_id: string; store_name: string; balance: number; total_recharge: number; total_deduct: number }>();
-    for (const f of [...flows].reverse()) {
-      const key = `${f.operatorName}|${f.storeId}`;
-      const g = balMap.get(key) ?? {
-        operator_name: f.operatorName,
-        store_id: f.storeId,
-        store_name: names.get(f.storeId) ?? '',
-        balance: 0,
-        total_recharge: 0,
-        total_deduct: 0,
+    // 汇总数字走 SQL 全量聚合（不受明细 500 条分页影响，保证余额/累计准确）
+    const aggRows = await db
+      .select({
+        operatorName: carrierPrepaidFlows.operatorName,
+        storeId: carrierPrepaidFlows.storeId,
+        totalRecharge: sql<string>`coalesce(sum(case when ${carrierPrepaidFlows.kind} = 'recharge' then ${carrierPrepaidFlows.amount} else 0 end), 0)`,
+        totalDeduct: sql<string>`coalesce(sum(case when ${carrierPrepaidFlows.kind} = 'deduct' then ${carrierPrepaidFlows.amount} else 0 end), 0)`,
+      })
+      .from(carrierPrepaidFlows)
+      .where(eq(carrierPrepaidFlows.tenantId, tid))
+      .groupBy(carrierPrepaidFlows.operatorName, carrierPrepaidFlows.storeId);
+    const balances = aggRows.map((g) => {
+      const totalRecharge = round2(num(g.totalRecharge));
+      const totalDeduct = round2(num(g.totalDeduct));
+      return {
+        operator_name: g.operatorName,
+        store_id: g.storeId,
+        store_name: names.get(g.storeId) ?? '',
+        balance: round2(totalRecharge - totalDeduct),
+        total_recharge: totalRecharge,
+        total_deduct: totalDeduct,
       };
-      if (f.kind === 'recharge') {
-        g.balance = round2(g.balance + num(f.amount));
-        g.total_recharge = round2(g.total_recharge + num(f.amount));
-      } else {
-        g.balance = round2(g.balance - num(f.amount));
-        g.total_deduct = round2(g.total_deduct + num(f.amount));
-      }
-      balMap.set(key, g);
-    }
+    });
     return res.json({
-      balances: [...balMap.values()],
+      balances,
       flows: flows.map((f) => ({
         id: f.id,
         operator_name: f.operatorName,
@@ -2029,22 +2135,26 @@ carrierRouter.post(
     if (kind !== 'recharge' && kind !== 'deduct') fail('流水类型不正确（充值/扣减）');
     const amount = yuan(b.amountYuan);
     if (!(amount > 0)) fail('金额必须大于 0');
-    if (kind === 'deduct') {
-      const flows = await db
-        .select()
-        .from(carrierPrepaidFlows)
-        .where(and(
-          eq(carrierPrepaidFlows.tenantId, tid),
-          eq(carrierPrepaidFlows.operatorName, operatorName),
-          eq(carrierPrepaidFlows.storeId, storeId),
-        ));
-      const balance = round2(flows.reduce((sum, f) => sum + (f.kind === 'recharge' ? num(f.amount) : -num(f.amount)), 0));
-      if (amount > balance) fail(`预存款余额不足：当前余额 ${balance} 元，本次扣减 ${amount} 元`);
-    }
-    const [row] = await db
-      .insert(carrierPrepaidFlows)
-      .values({ tenantId: tid, operatorName, storeId, kind, amount: String(amount), note: s(b.note, 200) })
-      .returning();
+    // 余额校验与插入包进同一事务，消除并发扣减的透支窗口（校验在 tx 内按最新流水计算）
+    const row = await db.transaction(async (tx) => {
+      if (kind === 'deduct') {
+        const flows = await tx
+          .select()
+          .from(carrierPrepaidFlows)
+          .where(and(
+            eq(carrierPrepaidFlows.tenantId, tid),
+            eq(carrierPrepaidFlows.operatorName, operatorName),
+            eq(carrierPrepaidFlows.storeId, storeId),
+          ));
+        const balance = round2(flows.reduce((sum, f) => sum + (f.kind === 'recharge' ? num(f.amount) : -num(f.amount)), 0));
+        if (amount > balance) fail(`预存款余额不足：当前余额 ${balance} 元，本次扣减 ${amount} 元`);
+      }
+      const [ins] = await tx
+        .insert(carrierPrepaidFlows)
+        .values({ tenantId: tid, operatorName, storeId, kind, amount: String(amount), note: s(b.note, 200) })
+        .returning();
+      return ins;
+    });
     return res.json({ ok: true, id: row.id });
   }),
 );
@@ -2105,6 +2215,26 @@ carrierRouter.post(
       .limit(1);
     if (settlements.length) fail('该业务单所在月份已生成月度结算单，不能删除；如办错请走业务退款');
     await db.transaction(async (tx) => {
+      // 删单前冲回本单资金流水：create 时 amount>0 已记「运营商业务收款」入账，逐笔反向冲回避免账实不符（做法同销售单整单作废）
+      const inFlows = await tx
+        .select()
+        .from(finFlows)
+        .where(and(eq(finFlows.tenantId, tid), eq(finFlows.refType, 'carrier'), eq(finFlows.refId, o.id), eq(finFlows.direction, 'in')));
+      for (const f of inFlows) {
+        if (!(num(f.amount) > 0)) continue;
+        await postFlow(tx, {
+          tenantId: tid,
+          storeId: o.storeId,
+          accountId: f.accountId ?? null,
+          direction: 'out',
+          amount: yuan(f.amount),
+          category: f.category,
+          sourceType: 'carrier',
+          sourceId: o.id,
+          refLabel: o.orderNo,
+          remark: `删除冲回 · ${o.orderNo}`,
+        });
+      }
       await tx.delete(carrierOrders).where(eq(carrierOrders.id, o.id));
       await writeOpLog(tx, {
         tenantId: tid,

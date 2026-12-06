@@ -212,7 +212,7 @@ function MemberCertsSection(_props: { toast: (m: string) => void }) {
   return (
     <div>
       {error && <div className="error-box">{error}</div>}
-      <UploadPendingNote where="会员认证照片暂不支持上传；" />
+      <UploadPendingNote where="会员认证凭申请信息审核，认证照片无需上传；" />
       <div className="toolbar">
         <select className="select" style={{ maxWidth: 140 }} value={kind} onChange={(e) => setKind(e.target.value)}>
           <option value="">全部类型</option>
@@ -357,7 +357,7 @@ function CertForm(props: { onClose: () => void; onSaved: () => void }) {
     <Modal title="提交会员认证申请" onClose={props.onClose}>
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
-        <p className="muted small" style={{ marginTop: 0 }}>附件上传暂未上线：认证照片本次不上传，照片字段留空。</p>
+        <p className="muted small" style={{ marginTop: 0 }}>认证照片无需上传，填写申请信息后可直接提交。</p>
         <div className="field">
           <label>会员 *</label>
           <select className="select" value={memberId} onChange={(e) => setMemberId(e.target.value)}>

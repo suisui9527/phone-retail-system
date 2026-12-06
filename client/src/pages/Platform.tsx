@@ -317,7 +317,37 @@ const MODULE_STATS: { key: string; label: string; url: string }[] = [
 
 type R = Record<string, unknown>;
 
+/** 平台汇总指标键 → 中文标签（键名来自各模块 platform-stats 接口） */
+const STAT_LABELS: Record<string, string> = {
+  cash_cents: '资金余额（元）', receivable_cents: '应收未结（元）', payable_cents: '应付未结（元）',
+  month_in_cents: '本月流入（元）', month_out_cents: '本月流出（元）',
+  sales_cents: '销售额（元）', order_count: '订单数', gross_cents: '毛利（元）',
+  recycled_count: '回收单数', carrier_count: '运营商单数',
+  total_sales_cents: '总销售额（元）', total_orders: '总订单数', total_gross_cents: '总毛利（元）',
+  recycled_cents: '回收金额（元）', resold_cents: '转售金额（元）', resold_count: '转售台数',
+  stock_count: '在库台数', stock_value_cents: '在库估值（元）',
+  total_recycled_cents: '总回收金额（元）', total_recycled_count: '总回收台数',
+  total_resold_cents: '总转售金额（元）', total_resold_count: '总转售台数',
+  total_stock_count: '总在库台数', total_stock_value_cents: '总在库估值（元）',
+  amount_cents: '业务金额（元）', commission_cents: '佣金（元）', count: '业务单数',
+  unpaid_commission_cents: '未付佣金（元）',
+  total_amount_cents: '总业务金额（元）', total_commission_cents: '总佣金（元）', total_count: '总单数',
+  distributorCount: '分销商数', orderCount: '订单数', salesYuan: '销售额（元）', dueYuan: '待结金额（元）',
+  totalDistributors: '分销商总数', totalOrders: '总订单数', totalSalesYuan: '总销售额（元）', totalDueYuan: '总待结金额（元）',
+  issuedCount: '发券数', usedCount: '用券数', discountYuan: '优惠金额（元）', heldYuan: '订金占用（元）',
+  totalIssued: '总发券数', totalUsed: '总用券数', totalDiscountYuan: '总优惠金额（元）', totalHeldYuan: '总订金占用（元）',
+  pendingYuan: '待到账（元）', receivedYuan: '已到账（元）', subsidyYuan: '补贴金额（元）',
+  totalPendingYuan: '总待到账（元）', totalReceivedYuan: '总已到账（元）', totalSubsidyYuan: '总补贴金额（元）',
+  original_cents: '资产原值（元）', net_cents: '资产净值（元）', office_value_cents: '办公用品总值（元）',
+  total_net_cents: '总净值（元）', total_office_cents: '办公用品总值（元）', total_original_cents: '资产原值总计（元）',
+  complaint_count: '投诉数', pending_complaints: '待处理投诉', review_count: '评价数', review_avg: '评价均分',
+  inspection_count: '巡检次数', incentive_cents: '激励金额（元）', donation_balance_cents: '公益金余额（元）', open_tasks: '待办任务数',
+  return_exchange_count: '退换货数', income_cents: '售后收入（元）', total_income_cents: '售后总收入（元）',
+  pending: '待处理数', total_pending: '待处理总数',
+};
+
 function statLabel(key: string): string {
+  if (STAT_LABELS[key]) return STAT_LABELS[key];
   return key
     .replace(/_cents$/, '（元）')
     .replace(/_yuan$/i, '（元）')

@@ -115,8 +115,13 @@ const wrap = (fn: (req: Request, res: Response) => Promise<any>) => (req: Reques
     console.error(e);
     if (res.headersSent) return;
     if (e?.status) return err(res, e.status, e.message || '请求失败');
-    const msg = e?.code === '23505' ? '数据重复，请检查后重试' : e?.message || '服务器错误';
-    return err(res, 500, msg);
+    // 未知错误不回显原始 message（第二十九批）：DrizzleQueryError 的 message 含完整 SQL，不能漏给前端。
+    // 按 PG 错误码给可读提示：唯一冲突 23505、外键 23503、参数格式 22P02（如非法 uuid）→ 400。
+    const code = e?.code ?? e?.cause?.code;
+    if (code === '23505') return err(res, 500, '数据重复，请检查后重试');
+    if (code === '23503') return err(res, 500, '关联数据不存在或已被删除，请刷新后重试');
+    if (code === '22P02') return err(res, 400, '参数格式不正确');
+    return err(res, 500, '服务器错误，请稍后重试');
   });
 
 function isBalancePay(payMethod?: string) {
@@ -421,6 +426,12 @@ router.use(async (req, res, next) => {
         for (const [re, mods] of MODULE_ROUTES) {
           if (re.test(p)) {
             if (!mods.some((m) => perms.modules[m] !== false)) return denied('当前角色无权访问该模块');
+            // 写操作收口（第二十九批）：读可借相邻模块（如收银借 products 读商品），但 POST/PATCH/DELETE
+            // 必须开通资源自身模块（候选列表第一项），防只有 pos 的角色建商品、改会员资料等越权写；
+            // POS 的串码校验是查询型 POST，单独豁免。
+            const isWrite = req.method !== 'GET' && req.method !== 'HEAD';
+            if (isWrite && p !== '/inventory/check-serials' && perms.modules[mods[0]] === false)
+              return denied('当前角色无权执行该操作（需开通对应模块）');
             break;
           }
         }
@@ -724,6 +735,11 @@ router.get(
       .innerJoin(products, eq(stock.productId, products.id));
     const todaySales = round2(await sumOrders(ts, te));
     const monthSales = round2(await sumOrders(ms, me));
+    const allSalesRows = await db
+      .select({ s: sql<string>`coalesce(sum(total),0)` })
+      .from(orders)
+      .where(eq(orders.status, 'paid'));
+    const totalSales = round2(num(allSalesRows[0]?.s));
     return res.json({
       tenants: num(tc[0]?.c),
       tenantCount: num(tc[0]?.c),
@@ -731,6 +747,7 @@ router.get(
       storeCount: num(sc[0]?.c),
       totalSalesToday: todaySales,
       todaySales,
+      totalSales,
       totalSalesMonth: monthSales,
       monthSales,
       totalStockValue: round2(num(sv[0]?.s)),
@@ -2181,13 +2198,18 @@ router.post(
     const o = await loadPendingTransfer(req, res, tid);
     if (!o) return;
     if (!storeInScope(req, o.toStoreId)) return err(res, 403, '只有调入门店（或其授权账号）可驳回该调拨单');
-    await db
-      .update(transferOrders)
-      .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
-      .where(eq(transferOrders.id, o.id));
-    for (const s of parseSerialList(o.serials)) {
-      await setSerialBizStatus(db, tid, s, '', { sourceType: 'transfer', sourceId: o.id, remark: `调拨单 ${o.transferNo} 已驳回` });
-    }
+    // 原子驳回（本批补齐）：事务内按「待确认」条件抢占状态 + 同事务清串码业务态，防并发重复处理
+    await db.transaction(async (tx) => {
+      const flipped = await tx
+        .update(transferOrders)
+        .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(and(eq(transferOrders.id, o.id), eq(transferOrders.status, 'pending')))
+        .returning({ id: transferOrders.id });
+      if (!flipped.length) fail('该调拨单已被处理，请刷新后重试');
+      for (const s of parseSerialList(o.serials)) {
+        await setSerialBizStatus(tx, tid, s, '', { sourceType: 'transfer', sourceId: o.id, remark: `调拨单 ${o.transferNo} 已驳回` });
+      }
+    });
     return res.json({ ok: true });
   }),
 );
@@ -2202,13 +2224,18 @@ router.post(
     const o = await loadPendingTransfer(req, res, tid);
     if (!o) return;
     if (req.user!.role === 'store_admin' && o.createdBy !== req.user!.accountId) return err(res, 403, '只能撤销自己发起的调拨单');
-    await db
-      .update(transferOrders)
-      .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
-      .where(eq(transferOrders.id, o.id));
-    for (const s of parseSerialList(o.serials)) {
-      await setSerialBizStatus(db, tid, s, '', { sourceType: 'transfer', sourceId: o.id, remark: `调拨单 ${o.transferNo} 已撤销` });
-    }
+    // 原子撤销（本批补齐）：事务内按「待确认」条件抢占状态 + 同事务清串码业务态，防并发重复处理
+    await db.transaction(async (tx) => {
+      const flipped = await tx
+        .update(transferOrders)
+        .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(and(eq(transferOrders.id, o.id), eq(transferOrders.status, 'pending')))
+        .returning({ id: transferOrders.id });
+      if (!flipped.length) fail('该调拨单已被处理，请刷新后重试');
+      for (const s of parseSerialList(o.serials)) {
+        await setSerialBizStatus(tx, tid, s, '', { sourceType: 'transfer', sourceId: o.id, remark: `调拨单 ${o.transferNo} 已撤销` });
+      }
+    });
     return res.json({ ok: true });
   }),
 );
@@ -2399,13 +2426,18 @@ router.post(
     if (denyStoreAdmin(req, res)) return;
     const o = await loadPendingReturn(req, res, tid);
     if (!o) return;
-    await db
-      .update(returnOrders)
-      .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
-      .where(eq(returnOrders.id, o.id));
-    for (const s of parseSerialList(o.serials)) {
-      await setSerialBizStatus(db, tid, s, '', { sourceType: 'return_order', sourceId: o.id, remark: `退库单 ${o.returnNo} 已驳回` });
-    }
+    // 原子驳回（本批补齐）：事务内按「待确认」条件抢占状态 + 同事务清串码业务态，防并发重复处理
+    await db.transaction(async (tx) => {
+      const flipped = await tx
+        .update(returnOrders)
+        .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(and(eq(returnOrders.id, o.id), eq(returnOrders.status, 'pending')))
+        .returning({ id: returnOrders.id });
+      if (!flipped.length) fail('该退库单已被处理，请刷新后重试');
+      for (const s of parseSerialList(o.serials)) {
+        await setSerialBizStatus(tx, tid, s, '', { sourceType: 'return_order', sourceId: o.id, remark: `退库单 ${o.returnNo} 已驳回` });
+      }
+    });
     return res.json({ ok: true });
   }),
 );
@@ -2420,13 +2452,18 @@ router.post(
     const o = await loadPendingReturn(req, res, tid);
     if (!o) return;
     if (req.user!.role === 'store_admin' && o.createdBy !== req.user!.accountId) return err(res, 403, '只能撤销自己发起的退库单');
-    await db
-      .update(returnOrders)
-      .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
-      .where(eq(returnOrders.id, o.id));
-    for (const s of parseSerialList(o.serials)) {
-      await setSerialBizStatus(db, tid, s, '', { sourceType: 'return_order', sourceId: o.id, remark: `退库单 ${o.returnNo} 已撤销` });
-    }
+    // 原子撤销（本批补齐）：事务内按「待确认」条件抢占状态 + 同事务清串码业务态，防并发重复处理
+    await db.transaction(async (tx) => {
+      const flipped = await tx
+        .update(returnOrders)
+        .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(and(eq(returnOrders.id, o.id), eq(returnOrders.status, 'pending')))
+        .returning({ id: returnOrders.id });
+      if (!flipped.length) fail('该退库单已被处理，请刷新后重试');
+      for (const s of parseSerialList(o.serials)) {
+        await setSerialBizStatus(tx, tid, s, '', { sourceType: 'return_order', sourceId: o.id, remark: `退库单 ${o.returnNo} 已撤销` });
+      }
+    });
     return res.json({ ok: true });
   }),
 );
@@ -2687,13 +2724,21 @@ router.post(
     const rows = await db.select().from(purchaseReturns).where(and(eq(purchaseReturns.id, req.params.id), eq(purchaseReturns.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 404, '采购退货单不存在');
     if (rows[0].status !== 'pending') return err(res, 400, '只有待确认的采购退货单可以撤销');
-    await db.update(purchaseReturns).set({ status: 'cancelled' }).where(eq(purchaseReturns.id, rows[0].id));
-    const cancelItems = await db.select().from(purchaseReturnItems).where(eq(purchaseReturnItems.returnId, rows[0].id));
-    for (const it of cancelItems) {
-      for (const s of parseSerialList(it.serials)) {
-        await setSerialBizStatus(db, tid, s, '', { sourceType: 'purchase_return', sourceId: rows[0].id, remark: `采购退货单 ${rows[0].returnNo} 已撤销` });
+    // 原子撤销（本批补齐）：事务内按「待确认」条件抢占状态 + 同事务清串码业务态，防并发重复处理
+    await db.transaction(async (tx) => {
+      const flipped = await tx
+        .update(purchaseReturns)
+        .set({ status: 'cancelled' })
+        .where(and(eq(purchaseReturns.id, rows[0].id), eq(purchaseReturns.status, 'pending')))
+        .returning({ id: purchaseReturns.id });
+      if (!flipped.length) fail('该采购退货单已被处理，请刷新后重试');
+      const cancelItems = await tx.select().from(purchaseReturnItems).where(eq(purchaseReturnItems.returnId, rows[0].id));
+      for (const it of cancelItems) {
+        for (const s of parseSerialList(it.serials)) {
+          await setSerialBizStatus(tx, tid, s, '', { sourceType: 'purchase_return', sourceId: rows[0].id, remark: `采购退货单 ${rows[0].returnNo} 已撤销` });
+        }
       }
-    }
+    });
     return res.json({ ok: true });
   }),
 );
@@ -2894,7 +2939,13 @@ router.post(
     if (o.status !== 'draft') return err(res, 400, '只有草稿状态的盘点单可以提交');
     const items = await db.select().from(stocktakeItems).where(eq(stocktakeItems.stocktakeId, o.id));
     if (items.some((i) => i.countedQty == null)) return err(res, 400, '还有商品未录入实盘结果，请先补齐');
-    await db.update(stocktakeOrders).set({ status: 'pending' }).where(eq(stocktakeOrders.id, o.id));
+    // 原子提交（本批补齐）：按「草稿」条件抢占状态，防并发重复提交
+    const flipped = await db
+      .update(stocktakeOrders)
+      .set({ status: 'pending' })
+      .where(and(eq(stocktakeOrders.id, o.id), eq(stocktakeOrders.status, 'draft')))
+      .returning({ id: stocktakeOrders.id });
+    if (!flipped.length) return err(res, 400, '该盘点单已被提交处理，请刷新后重试');
     return res.json({ ok: true, status: 'pending' });
   }),
 );
@@ -2926,7 +2977,7 @@ router.post(
         if (p.serialManaged) {
           const expected = parseSerialList(it.serials);
           const counted = parseSerialList(it.countedSerials);
-          // 实盘串码必须有档案且在本店在库（在其他门店/已售出/无档案 → 整单确认失败）
+          // 实盘串码必须有档案、属于本盘点行商品且在本店在库（在其他门店/已售出/无档案/串货 → 整单确认失败）
           for (const cs of counted) {
             const sr = await tx
               .select()
@@ -2934,9 +2985,18 @@ router.post(
               .where(and(eq(serials.tenantId, tid), eq(serials.serial, cs)))
               .limit(1);
             if (!sr.length) throw Object.assign(new Error(`串码 ${cs} 没有档案，无法确认盘点`), { status: 400 });
+            if (sr[0].productId !== it.productId) {
+              throw Object.assign(new Error(`串码 ${cs} 不属于本盘点行的商品，无法确认盘点`), { status: 400 });
+            }
             if (sr[0].status !== 'in_stock' || sr[0].storeId !== o.storeId) {
               throw Object.assign(new Error(`串码 ${cs} 不在本店在库（当前状态 ${sr[0].status}），无法确认盘点`), { status: 400 });
             }
+          }
+          // 盘盈拦截（本批补齐）：实盘多出账面（counted 有、expected 无）的串码无建档/盘盈通道，明确报错，不再静默忽略
+          const expectedSet = new Set(expected);
+          const extra = counted.filter((x) => !expectedSet.has(x));
+          if (extra.length) {
+            throw Object.assign(new Error(`串码 ${extra.join('、')} 不在账面库存中（盘盈），系统暂无盘盈建档通道，请先核对串码或走采购入库后再盘点`), { status: 400 });
           }
           const countedSet = new Set(counted);
           const missing = expected.filter((x) => !countedSet.has(x));
@@ -2989,10 +3049,13 @@ router.post(
     const o = await loadStocktake(tid, req.params.id);
     if (!o) return err(res, 404, '盘点单不存在');
     if (o.status !== 'pending') return err(res, 400, '只有待审核的盘点单可以驳回');
-    await db
+    // 原子驳回（本批补齐）：按「待审核」条件抢占状态，防与确认并发重复处理
+    const flipped = await db
       .update(stocktakeOrders)
       .set({ status: 'rejected', auditedBy: req.user!.accountId, auditedAt: new Date() })
-      .where(eq(stocktakeOrders.id, o.id));
+      .where(and(eq(stocktakeOrders.id, o.id), eq(stocktakeOrders.status, 'pending')))
+      .returning({ id: stocktakeOrders.id });
+    if (!flipped.length) return err(res, 400, '该盘点单已被处理，请刷新后重试');
     return res.json({ ok: true, status: 'rejected' });
   }),
 );
@@ -3141,7 +3204,7 @@ router.post(
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
-    const { storeId, items, memberPhone, discount, pointsUsed, payMethod, memberCouponId, bookingId, today, staffId } = req.body || {};
+    const { storeId, items, memberPhone, discount, pointsUsed, payMethod, memberCouponId, bookingId, staffId } = req.body || {};
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     if (!storeInScope(req, storeId)) return err(res, 403, '门店账号只能在本店或授权门店开单');
@@ -3242,7 +3305,8 @@ router.post(
     // 2. 优惠券核销（小计之后、积分抵现之前）
     let couponDiscount = 0;
     if (memberCouponId) {
-      const todayStr = typeof today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(today) ? today : localDateStr();
+      // 券有效期一律用服务端本地日期（本批修复）：不接受客户端传入的 today，防改日期绕过有效期
+      const todayStr = localDateStr();
       const { coupon } = await validateMemberCouponForCheckout(db, tid, String(memberCouponId), member.id, todayStr);
       const base = couponBase(coupon, effLines);
       if (base <= 0) {
@@ -3386,7 +3450,15 @@ router.post(
           await writePointsFlow(tx, tid, member.id, pointsEarned, Math.max(0, member.points - ptsUsed + pointsEarned), '消费赠送', `消费赠送积分 · 订单 ${no}`);
         }
       }
-      if (memberCouponId) await markMemberCouponUsed(tx, String(memberCouponId), o.id);
+      if (memberCouponId) {
+        // 券核销抢占（本批修复）：事务内按「未使用」条件更新，防并发双核销；抢不到整单回滚
+        const claimed = await tx
+          .update(mktMemberCoupons)
+          .set({ status: 'used', usedOrderId: o.id, usedAt: Date.now() })
+          .where(and(eq(mktMemberCoupons.id, String(memberCouponId)), eq(mktMemberCoupons.status, 'unused')))
+          .returning({ id: mktMemberCoupons.id });
+        if (!claimed.length) fail('这张优惠券已被使用或已失效，无法结账，请刷新后重试');
+      }
       if (bookingId) {
         const applied = await applyBookingPickup(tx, tid, String(bookingId), o.id);
         if (round2(applied) !== depositApplied) throw Object.assign(new Error('订金抵扣金额不一致，请重试'), { status: 400 });
@@ -3705,13 +3777,10 @@ router.post(
               ? round2((refundTotal * l.lineAmount) / thisLineAmt)
               : 0;
         allocated = round2(allocated + lineRefund);
-        // 退回成本：串码逐台取批次成本；有行成本快照时按累计比例结转；都没有时取最近批次。考核成本同理结转。
+        // 退回成本：有行成本快照时串码行与非串码行同法，按原订单行快照累计比例结转；快照缺失时才回退重算（串码逐台取批次成本）。考核成本同理结转。
         let retCost: number;
         let retAssess: number;
-        if (l.serials.length) {
-          retCost = await lineCostSnapshot(tx, tid, o.storeId, l.item.productId, l.qty, l.serials);
-          retAssess = await assessCostFor(tx, l.item.productId, l.qty, retCost);
-        } else if (l.item.costTotal != null) {
+        if (l.item.costTotal != null) {
           const already = priorQtyByItem.get(l.item.id) ?? 0;
           const cumCost = (q: number) => round2((num(l.item.costTotal) * q) / l.item.qty);
           retCost = round2(cumCost(already + l.qty) - cumCost(already));
@@ -3722,7 +3791,7 @@ router.post(
             retAssess = retCost;
           }
         } else {
-          retCost = await lineCostSnapshot(tx, tid, o.storeId, l.item.productId, l.qty, []);
+          retCost = await lineCostSnapshot(tx, tid, o.storeId, l.item.productId, l.qty, l.serials);
           retAssess = await assessCostFor(tx, l.item.productId, l.qty, retCost);
         }
         await tx.insert(orderReturnItems).values({
@@ -3797,6 +3866,20 @@ router.post(
           refLabel: o.orderNo,
           remark: `部分退货退款 · ${no}`,
         });
+      }
+      // 退满返券（本批修复）：本次退货后各行累计退货量都达到原量（整单实质退完）时，
+      // 比照整单作废口径恢复本单核销券为未使用，并回收本单赠送且未使用的买即赠券（已核销的不回收）。
+      const thisQtyByItem = new Map<string, number>();
+      for (const l of lines) thisQtyByItem.set(l.item.id, (thisQtyByItem.get(l.item.id) ?? 0) + l.qty);
+      const fullyReturned = items.every((it) => (priorQtyByItem.get(it.id) ?? 0) + (thisQtyByItem.get(it.id) ?? 0) >= it.qty);
+      if (fullyReturned) {
+        await tx
+          .update(mktMemberCoupons)
+          .set({ status: 'unused', usedOrderId: null, usedAt: null })
+          .where(and(eq(mktMemberCoupons.usedOrderId, o.id), eq(mktMemberCoupons.status, 'used')));
+        await tx
+          .delete(mktMemberCoupons)
+          .where(and(eq(mktMemberCoupons.grantOrderId, o.id), eq(mktMemberCoupons.source, 'gift'), eq(mktMemberCoupons.status, 'unused')));
       }
       return { returnNo: no, refundTotal, cashRefund };
     });
@@ -3913,25 +3996,31 @@ router.patch(
       const dup = await db.select().from(members).where(and(eq(members.tenantId, tid), eq(members.phone, phone), ne(members.id, req.params.id))).limit(1);
       if (dup.length) return err(res, 400, '该手机号已注册会员');
     }
-    const [m] = await db
-      .update(members)
-      .set({
-        ...(name !== undefined ? { name } : {}),
-        ...(phone !== undefined ? { phone } : {}),
-        ...(tier !== undefined ? { tier } : {}),
-        ...(points !== undefined ? { points: Number(points) } : {}),
-        ...(balance !== undefined ? { balance: String(round2(num(balance))) } : {}),
-      })
-      .where(eq(members.id, req.params.id))
-      .returning();
-    // 直改留痕（第二十八批）：手工改积分/余额必须同步写流水，否则两本账查不到变动来源
-    if (points !== undefined && Number(points) !== rows[0].points) {
-      await writePointsFlow(db, tid, req.params.id, Number(points) - rows[0].points, Number(points), '手工调整', '会员档案手工调整积分');
-    }
-    if (balance !== undefined && round2(num(balance)) !== round2(num(rows[0].balance))) {
-      const d = round2(num(balance) - num(rows[0].balance));
-      await writeBalanceFlow(db, tid, req.params.id, d, d, 0, round2(num(balance)), 'adjust', '会员档案手工调整余额');
-    }
+    // 事务化（本批修复）：改档与积分/余额流水同进同退；事务内重查会员行算差额，防并发下差额算错、流水与余额脱节
+    const m = await db.transaction(async (tx) => {
+      const cur = await tx.select().from(members).where(and(eq(members.id, req.params.id), eq(members.tenantId, tid))).limit(1);
+      if (!cur.length) fail('无权操作该会员', 403);
+      const [updated] = await tx
+        .update(members)
+        .set({
+          ...(name !== undefined ? { name } : {}),
+          ...(phone !== undefined ? { phone } : {}),
+          ...(tier !== undefined ? { tier } : {}),
+          ...(points !== undefined ? { points: Number(points) } : {}),
+          ...(balance !== undefined ? { balance: String(round2(num(balance))) } : {}),
+        })
+        .where(eq(members.id, req.params.id))
+        .returning();
+      // 直改留痕（第二十八批）：手工改积分/余额必须同步写流水，否则两本账查不到变动来源
+      if (points !== undefined && Number(points) !== cur[0].points) {
+        await writePointsFlow(tx, tid, req.params.id, Number(points) - cur[0].points, Number(points), '手工调整', '会员档案手工调整积分');
+      }
+      if (balance !== undefined && round2(num(balance)) !== round2(num(cur[0].balance))) {
+        const d = round2(num(balance) - num(cur[0].balance));
+        await writeBalanceFlow(tx, tid, req.params.id, d, d, 0, round2(num(balance)), 'adjust', '会员档案手工调整余额');
+      }
+      return updated;
+    });
     return res.json({ ...m, balance: num(m.balance), totalSpent: num(m.totalSpent) });
   }),
 );
@@ -4471,10 +4560,19 @@ router.post(
           if (tier && !tiers.includes(tier)) throw new Error('等级不正确');
           const dup = await db.select().from(members).where(and(eq(members.tenantId, tid), eq(members.phone, phone))).limit(1);
           if (dup.length) throw new Error('手机号已注册');
-          await db.insert(members).values({
+          const initPoints = Number(points) || 0;
+          const initBalance = round2(num(balance));
+          const [createdMember] = await db.insert(members).values({
             tenantId: tid, name, phone, tier: tier || '普通会员',
-            points: Number(points) || 0, balance: String(round2(num(balance))), totalSpent: '0',
-          });
+            points: initPoints, balance: String(initBalance), totalSpent: '0',
+          }).returning();
+          // 期初流水（本批修复）：导入带入的积分/余额同步补期初流水，避免两本账查不到来源
+          if (initPoints > 0) {
+            await writePointsFlow(db, tid, createdMember.id, initPoints, initPoints, '期初导入', '会员导入期初积分');
+          }
+          if (initBalance > 0) {
+            await writeBalanceFlow(db, tid, createdMember.id, initBalance, initBalance, 0, initBalance, '期初导入', '会员导入期初余额');
+          }
         } else {
           const [barcode, _pname, _spec, qtyStr] = r;
           if (!barcode) throw new Error('条码为空');

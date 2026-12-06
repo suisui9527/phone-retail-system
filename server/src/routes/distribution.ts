@@ -1032,6 +1032,7 @@ distributionRouter.post(
           outProductId,
           outName: outProduct.name,
           outImei,
+          outPrice: outPriceYuan.toFixed(2),
           inProductId: inSerial.productId,
           inName: inItem.name,
           inImei,
@@ -1123,15 +1124,22 @@ distributionRouter.get(
       .where(and(...conds))
       .orderBy(desc(distExchanges.createdAt))
       .limit(limit);
+    const orderIds = [...new Set(rows.map((r: any) => r.orderId))];
+    const orderRows = orderIds.length
+      ? await db.select({ id: distOrders.id, orderNo: distOrders.orderNo }).from(distOrders).where(inArray(distOrders.id, orderIds))
+      : [];
+    const orderNoById = new Map(orderRows.map((o: any) => [o.id, o.orderNo]));
     return res.json({
       exchanges: rows.map((r: any) => ({
         id: r.id,
         storeId: r.storeId,
         orderId: r.orderId,
+        orderNo: orderNoById.get(r.orderId) ?? '',
         distributorId: r.distributorId,
         outProductId: r.outProductId,
         outName: r.outName,
         outImei: r.outImei,
+        outPriceYuan: num(r.outPrice),
         inProductId: r.inProductId,
         inName: r.inName,
         inImei: r.inImei,

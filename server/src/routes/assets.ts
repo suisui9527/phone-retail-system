@@ -7,7 +7,7 @@
  * 前 n−1 月取整月额、最后一月补足差额；同一资产同一月份只计提一次。
  * 记账统一走 postFlow（common.ts 占位实现，财务模块落地前调用会抛错并回滚事务，见文档说明）。
  */
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, gte, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { assertStoreInTenant, err, num, requireAuth, round2 } from '../auth';
 import { db } from '../db';
@@ -199,6 +199,8 @@ assetsRouter.post(
     if (original < 0) fail('原值不能为负');
     const lifeYears = Number(b.lifeYears);
     if (!Number.isInteger(lifeYears) || lifeYears < 1 || lifeYears > 50) fail('使用年限应为 1-50 年');
+    const residualBp = b.residualBp != null ? Number(b.residualBp) : 500;
+    if (!Number.isInteger(residualBp) || residualBp < 0 || residualBp > 10000) fail('残值率应为 0-10000 之间的整数（万分比，10000 = 100%）');
     if (!b.storeId) fail('请选择门店');
     await needStore(tid, b.storeId);
     if (b.productId) {
@@ -217,7 +219,7 @@ assetsRouter.post(
             tenantId: tid, productId: b.productId ? String(b.productId) : null,
             name: s(b.name), category: s(b.category), purchaseDate: s(b.purchaseDate),
             originalYuan: moneyStr(original), lifeYears,
-            residualBp: b.residualBp != null ? Number(b.residualBp) : 500,
+            residualBp,
             storeId: String(b.storeId), custodianName: s(b.custodianName), status: 'in_use',
             accountId: b.accountId ? String(b.accountId) : null, note: s(b.note),
           })
@@ -294,6 +296,10 @@ assetsRouter.post(
     const b = req.body || {};
     if (!/^\d{4}-\d{2}$/.test(s(b.period))) fail('计提月份格式应为 YYYY-MM');
     const period = s(b.period);
+    // 折旧只能计提到当前月份，不能提到未来月（A-1）
+    const nowD = new Date();
+    const curPeriod = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, '0')}`;
+    if (period > curPeriod) fail(`计提月份 ${period} 不能晚于当前月份 ${curPeriod}`);
     const assets = await db
       .select()
       .from(fixedAssets)
@@ -421,9 +427,14 @@ assetsRouter.post(
       changeDetail = changeDetail || (s(b.statusTarget) === 'idle' ? '设为闲置' : '重新启用');
     }
     const updated = await db.transaction(async (tx) => {
-      const row = (
-        await tx.update(fixedAssets).set(patch).where(eq(fixedAssets.id, a.id)).returning()
-      )[0];
+      // 条件更新（A-3）：状态须仍非终态，抢不到说明已被报废/售出，整单回滚
+      const updRows = await tx
+        .update(fixedAssets)
+        .set(patch)
+        .where(and(eq(fixedAssets.id, a.id), sql`${fixedAssets.status} NOT IN ('scrapped', 'sold')`))
+        .returning();
+      if (!updRows.length) fail('该资产已报废或已售出，不能再变动');
+      const row = updRows[0];
       await tx.insert(assetChanges).values({
         tenantId: tid, assetId: a.id, assetName: a.name, type: s(b.type),
         fromStoreId: a.storeId, toStoreId: s(b.type) === 'transfer' ? String(b.toStoreId) : a.storeId,
@@ -473,7 +484,13 @@ assetsRouter.post(
     const acc = accrued.get(a.id) ?? 0;
     const net = round2(yuan(a.originalYuan) - acc);
     const sale = await db.transaction(async (tx) => {
-      await tx.update(fixedAssets).set({ status: 'sold' }).where(eq(fixedAssets.id, a.id));
+      // 条件更新（A-3）：状态须仍非终态，抢不到说明已被报废/售出，整单回滚
+      const updRows = await tx
+        .update(fixedAssets)
+        .set({ status: 'sold' })
+        .where(and(eq(fixedAssets.id, a.id), sql`${fixedAssets.status} NOT IN ('scrapped', 'sold')`))
+        .returning();
+      if (!updRows.length) fail('该资产已报废或已售出，不能再出售');
       await tx.insert(assetChanges).values({
         tenantId: tid, assetId: a.id, assetName: a.name, type: 'sale',
         fromStoreId: a.storeId, toStoreId: a.storeId, detail: '售出', amountYuan: moneyStr(price),
@@ -657,30 +674,46 @@ assetsRouter.post(
       .limit(1);
     const sup = rows[0];
     if (!sup) fail('办公用品不存在或不属于当前商户', 404);
-    let newQty = sup.qty;
-    let delta = 0;
-    let moveType: 'in' | 'stocktake' | 'loss' = 'in';
-    if (s(b.type) === 'restock') {
-      newQty = sup.qty + qty;
-      delta = qty;
-      moveType = 'in';
-    } else if (s(b.type) === 'stocktake') {
-      newQty = qty; // 按盘点数校准
-      delta = qty - sup.qty;
-      moveType = 'stocktake';
-    } else {
-      if (qty > sup.qty) fail('报损数量超过当前库存');
-      newQty = sup.qty - qty;
-      delta = -qty;
-      moveType = 'loss';
-    }
     const updated = await db.transaction(async (tx) => {
-      const row = (
-        await tx.update(officeSupplies).set({ qty: newQty }).where(eq(officeSupplies.id, sup.id)).returning()
-      )[0];
+      // 事务内重读现值再计算（A-2）：避免用事务外的旧库存算出绝对值覆盖并发更新；
+      // 更新带旧值条件（乐观锁），抢不到说明库存刚被改动，整单回滚报错
+      const curRows = await tx
+        .select()
+        .from(officeSupplies)
+        .where(and(eq(officeSupplies.id, sup.id), eq(officeSupplies.tenantId, tid)))
+        .limit(1);
+      const cur = curRows[0];
+      if (!cur) fail('办公用品不存在或不属于当前商户', 404);
+      let newQty = cur.qty;
+      let delta = 0;
+      let moveType: 'in' | 'stocktake' | 'loss' = 'in';
+      if (s(b.type) === 'restock') {
+        newQty = cur.qty + qty;
+        delta = qty;
+        moveType = 'in';
+      } else if (s(b.type) === 'stocktake') {
+        newQty = qty; // 按盘点数校准
+        delta = qty - cur.qty;
+        moveType = 'stocktake';
+      } else {
+        if (qty > cur.qty) fail('报损数量超过当前库存');
+        newQty = cur.qty - qty;
+        delta = -qty;
+        moveType = 'loss';
+      }
+      const updRows = await tx
+        .update(officeSupplies)
+        .set({ qty: newQty })
+        .where(and(eq(officeSupplies.id, sup.id), eq(officeSupplies.qty, cur.qty)))
+        .returning();
+      if (!updRows.length) fail('库存刚被其他操作改动，请刷新后重试');
+      const row = updRows[0];
+      // qtyAfter 用更新后同事务回查的真实值
+      const afterRows = await tx.select().from(officeSupplies).where(eq(officeSupplies.id, sup.id)).limit(1);
+      const qtyAfter = afterRows.length ? afterRows[0].qty : row.qty;
       await tx.insert(officeMovements).values({
         tenantId: tid, supplyId: sup.id, supplyName: sup.name, storeId: sup.storeId,
-        type: moveType, qtyDelta: delta, qtyAfter: newQty, note: s(b.note),
+        type: moveType, qtyDelta: delta, qtyAfter, note: s(b.note),
       });
       if (s(b.type) === 'restock' && b.accountId && delta > 0) {
         const total = round2(delta * yuan(sup.priceYuan));
@@ -724,10 +757,22 @@ assetsRouter.post(
     if (!sup) fail('办公用品不存在或不属于当前商户', 404);
     if (qty > sup.qty) fail(`库存不足：当前库存 ${sup.qty}，领用 ${qty}`);
     const usage = await db.transaction(async (tx) => {
-      await tx.update(officeSupplies).set({ qty: sup.qty - qty }).where(eq(officeSupplies.id, sup.id));
+      // 条件更新（A-2）：事务内 qty = qty − n 且要求 qty >= n，影响 0 行说明库存已被并发领用，整单回滚
+      const updRows = await tx
+        .update(officeSupplies)
+        .set({ qty: sql`${officeSupplies.qty} - ${qty}` })
+        .where(and(eq(officeSupplies.id, sup.id), eq(officeSupplies.tenantId, tid), gte(officeSupplies.qty, qty)))
+        .returning();
+      if (!updRows.length) {
+        const curRows = await tx.select().from(officeSupplies).where(eq(officeSupplies.id, sup.id)).limit(1);
+        fail(`库存不足：当前库存 ${curRows.length ? curRows[0].qty : 0}，领用 ${qty}`);
+      }
+      // qtyAfter 用更新后同事务回查的真实值
+      const afterRows = await tx.select().from(officeSupplies).where(eq(officeSupplies.id, sup.id)).limit(1);
+      const qtyAfter = afterRows.length ? afterRows[0].qty : updRows[0].qty;
       await tx.insert(officeMovements).values({
         tenantId: tid, supplyId: sup.id, supplyName: sup.name, storeId: sup.storeId,
-        type: 'usage', qtyDelta: -qty, qtyAfter: sup.qty - qty, note: s(b.purpose),
+        type: 'usage', qtyDelta: -qty, qtyAfter, note: s(b.purpose),
       });
       return (
         await tx

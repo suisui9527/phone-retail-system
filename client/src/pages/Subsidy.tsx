@@ -13,6 +13,11 @@ const ORDER_STATUS: Record<string, string> = {
   draft: '草稿', submitted: '已提交', approved: '已通过', received: '已到账', rejected: '已驳回', cancelled: '已取消',
 };
 
+/** 补贴商品配置生效状态（服务端 effectStatus 枚举） */
+const EFFECT_STATUS: Record<string, string> = {
+  effective: '已生效', disabled: '已停用', not_started: '未开始', expired: '已过期',
+};
+
 export default function SubsidyPage(props: { storeId: string; toast: (m: string) => void }) {
   const [tab, setTab] = useState('orders');
   return (
@@ -117,7 +122,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
             <option key={k} value={k}>{v}</option>
           ))}
         </select>
-        <input className="input" style={{ maxWidth: 220 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="单号 / 客户 / 电话 / 身份证 / 商品 / 串号" />
+        <input className="input" style={{ maxWidth: 220 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="单号 / 客户 / 电话 / 身份证 / 商品 / 串码" />
         <button className="btn btn-sm" type="button" onClick={() => void load()}>搜索</button>
         <div className="spacer" />
         <button className="btn btn-red btn-sm" type="button" onClick={() => setShowForm(true)}>新建国补订单</button>
@@ -382,7 +387,7 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>串号</label>
+            <label>串码</label>
             <input className="input" value={imei} onChange={(e) => setImei(e.target.value)} />
           </div>
           <div className="field">
@@ -1002,7 +1007,7 @@ function ConfigsSection(_props: { toast: (m: string) => void }) {
           { label: '维度', render: (r) => (str(r, 'dimension') === 'sku' ? '按商品' : '按分类') },
           { label: '目标', render: (r) => str(r, 'targets') || '—' },
           { label: '有效期', render: (r) => `${str(r, 'valid_from', 'validFrom') || '—'} ~ ${str(r, 'valid_to', 'validTo') || '—'}` },
-          { label: '生效状态', render: (r) => <Tag text={str(r, 'effect_status', 'effectStatus') || '—'} tone={str(r, 'effect_status', 'effectStatus') === 'effective' ? 'green' : 'amber'} /> },
+          { label: '生效状态', render: (r) => <Tag text={EFFECT_STATUS[str(r, 'effect_status', 'effectStatus')] || str(r, 'effect_status', 'effectStatus') || '—'} tone={str(r, 'effect_status', 'effectStatus') === 'effective' ? 'green' : 'amber'} /> },
           {
             label: '操作',
             render: (r) => (
@@ -1264,7 +1269,7 @@ function RulesSection(_props: { toast: (m: string) => void }) {
       <form onSubmit={submit}>
         {[
           ['attachCheck', '附件检查', attachCheck, setAttachCheck],
-          ['snCheck', '串号检查', snCheck, setSnCheck],
+          ['snCheck', '串码检查', snCheck, setSnCheck],
           ['noPremium', '不加价', noPremium, setNoPremium],
           ['addressRequired', '地址必填', addressRequired, setAddressRequired],
           ['priceDiffRefund', '差价退款', priceDiffRefund, setPriceDiffRefund],

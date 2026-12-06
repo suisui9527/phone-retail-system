@@ -10,10 +10,15 @@ function errMsg(e: unknown): string {
 }
 
 const AS_STATUS: Record<string, string> = {
-  pending_inspect: '待检测', pending_quote: '待报价', pending_repair: '待维修', repairing: '维修中',
-  pending_pickup: '待取机', completed: '已完成', cancelled: '已取消',
+  pending_check: '待检测', pending_quote: '待报价', pending_repair: '待维修', repairing: '维修中',
+  pending_pickup: '待取机', done: '已完成', cancelled: '已取消',
 };
-const AS_STATUS_ORDER = ['pending_inspect', 'pending_quote', 'pending_repair', 'repairing', 'pending_pickup', 'completed', 'cancelled'];
+const AS_STATUS_ORDER = ['pending_check', 'pending_quote', 'pending_repair', 'repairing', 'pending_pickup', 'done', 'cancelled'];
+
+/** 转地区记录状态（服务端 as_transfers.status 枚举） */
+const TRANSFER_STATUS: Record<string, string> = {
+  pending: '待接收', received: '已接收', cancelled: '已取消',
+};
 
 export default function AftersalesPage(props: { storeId: string; toast: (m: string) => void }) {
   const [tab, setTab] = useState('orders');
@@ -173,7 +178,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
     }
   };
   const nextStatus = (cur: string): string | null => {
-    const flow = ['pending_inspect', 'pending_quote', 'pending_repair', 'repairing', 'pending_pickup'];
+    const flow = ['pending_check', 'pending_quote', 'pending_repair', 'repairing', 'pending_pickup'];
     const i = flow.indexOf(cur);
     return i >= 0 && i < flow.length - 1 ? flow[i + 1] : null;
   };
@@ -193,7 +198,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
             <option key={s} value={s}>{AS_STATUS[s]}</option>
           ))}
         </select>
-        <input className="input" style={{ maxWidth: 200 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="单号 / 客户 / 串号" />
+        <input className="input" style={{ maxWidth: 200 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="单号 / 客户 / 串码" />
         <button className="btn btn-sm" type="button" onClick={() => void load()}>搜索</button>
         <div className="spacer" />
         <button className="btn btn-red btn-sm" type="button" onClick={() => setShowForm(true)}>添加售后单</button>
@@ -209,7 +214,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '故障', render: (r) => `${str(r, 'fault_type', 'faultType') || ''} ${str(r, 'fault_desc', 'faultDesc') || ''}`.trim() || '—' },
           { label: '报价', num: true, render: (r) => yuanOf(r, 'quote_cents', 'quoteYuan') },
           { label: '建议退款', num: true, render: (r) => (num(r, 'suggested_refund_cents', 'suggestedRefundYuan') ? yuanOf(r, 'suggested_refund_cents', 'suggestedRefundYuan') : '—') },
-          { label: '状态', render: (r) => <Tag text={AS_STATUS[str(r, 'status')] || str(r, 'status')} tone={str(r, 'status') === 'completed' ? 'green' : str(r, 'status') === 'cancelled' ? 'red' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={AS_STATUS[str(r, 'status')] || str(r, 'status')} tone={str(r, 'status') === 'done' ? 'green' : str(r, 'status') === 'cancelled' ? 'red' : 'amber'} /> },
           {
             label: '操作',
             render: (r) => {
@@ -220,16 +225,16 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
                     <button className="btn btn-sm" type="button" onClick={() => void advanceStatus(r, nx)}>推进：{AS_STATUS[nx]}</button>
                   )}
                   {str(r, 'status') === 'pending_pickup' && (
-                    <button className="btn btn-sm btn-red" type="button" onClick={() => void advanceStatus(r, 'completed')}>完成</button>
+                    <button className="btn btn-sm btn-red" type="button" onClick={() => void advanceStatus(r, 'done')}>完成</button>
                   )}
-                  {str(r, 'status') !== 'completed' && str(r, 'status') !== 'cancelled' && (
+                  {str(r, 'status') !== 'done' && str(r, 'status') !== 'cancelled' && (
                     <>
                       <button className="btn btn-sm" type="button" onClick={() => setEditOrder(r)}>更新</button>
                       <button className="btn btn-sm" type="button" onClick={() => setTransferOrder(r)}>转地区</button>
                       <button className="btn btn-sm" type="button" onClick={() => void advanceStatus(r, 'cancelled')}>取消</button>
                     </>
                   )}
-                  {str(r, 'status') === 'completed' && (
+                  {str(r, 'status') === 'done' && (
                     <button className="btn btn-sm" type="button" onClick={() => setConvertOrder(r)}>转库存</button>
                   )}
                 </span>
@@ -367,7 +372,7 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>串号</label>
+            <label>串码</label>
             <input className="input" value={imei} onChange={(e) => setImei(e.target.value)} />
           </div>
           <div className="field">
@@ -869,7 +874,7 @@ function QuotesSection(props: { storeId: string; toast: (m: string) => void }) {
   return (
     <div>
       {error && <div className="error-box">{error}</div>}
-      <UploadPendingNote where="维修报价图片暂不支持上传；" />
+      <UploadPendingNote where="维修报价凭机型与故障类型维护，报价图片无需上传；" />
       <div className="toolbar">
         <input className="input" style={{ maxWidth: 180 }} value={model} onChange={(e) => setModel(e.target.value)} placeholder="机型" />
         <input className="input" style={{ maxWidth: 180 }} value={faultType} onChange={(e) => setFaultType(e.target.value)} placeholder="故障类型" />
@@ -1071,11 +1076,11 @@ function PartsSection(props: { storeId: string; toast: (m: string) => void }) {
         cols={[
           { label: '名称', render: (r) => <span className="bold">{str(r, 'name')}</span> },
           { label: '规格', render: (r) => str(r, 'spec') || '—' },
-          { label: '串号', render: (r) => str(r, 'serial') || '—' },
+          { label: '串码', render: (r) => str(r, 'serial') || '—' },
           { label: '数量', render: (r) => String(num(r, 'qty')) },
           { label: '成本', num: true, render: (r) => yuanOf(r, 'cost_cents', 'costYuan') },
           { label: '保修', render: (r) => str(r, 'warranty') || '—' },
-          { label: '状态', render: (r) => <Tag text={str(r, 'status') === 'in_stock' ? '在库' : str(r, 'status') === 'scrapped' ? '已报废' : str(r, 'status') === 'used' ? '已转售/再利用' : str(r, 'status')} tone={str(r, 'status') === 'in_stock' ? 'green' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={str(r, 'status') === 'in_stock' ? '在库' : str(r, 'status') === 'scrapped' ? '已报废' : str(r, 'status') === 'used' ? '已转售/再利用' : str(r, 'status') === 'sold' ? '已转售' : str(r, 'status')} tone={str(r, 'status') === 'in_stock' ? 'green' : 'amber'} /> },
           {
             label: '操作',
             render: (r) =>
@@ -1188,7 +1193,7 @@ function OldPartForm(props: { storeId: string; onClose: () => void; onSaved: () 
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>串号</label>
+            <label>串码</label>
             <input className="input" value={serial} onChange={(e) => setSerial(e.target.value)} />
           </div>
           <div className="field">
@@ -1377,7 +1382,7 @@ function RulesSection(_props: { toast: (m: string) => void }) {
           { label: '规则', render: (r) => <span className="bold">{str(r, 'name')}</span> },
           { label: '分类', render: (r) => str(r, 'category') || '全部' },
           { label: '天数上限', render: (r) => String(num(r, 'days_limit', 'daysLimit') || '—') },
-          { label: '折退比例', render: (r) => `${num(r, 'rate_percent', 'ratePercent')}%` },
+          { label: '折退比例', render: (r) => `${num(r, 'rate_bp', 'rateBp') / 100}%` },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
           {
             label: '操作',
@@ -1617,7 +1622,7 @@ function StatsSection(props: { storeId: string }) {
   if (loading) return <div className="empty">正在加载统计…</div>;
   if (error) return <div className="error-box">{error}</div>;
   if (!stats) return <div className="empty">暂无统计数据。</div>;
-  const byStore = arrOf(stats, 'by_store', 'byStore');
+  const byStore = arrOf(stats, 'stores', 'by_store', 'byStore');
   return (
     <div>
       <Stats
@@ -1629,7 +1634,7 @@ function StatsSection(props: { storeId: string }) {
           { label: '退款总额', value: fmtMoney(num(stats, 'refund_cents', 'refundYuan')) },
           { label: '待处理', value: String(num(stats, 'pending_count', 'total_pending')) },
           { label: '厂家买断', value: fmtMoney(num(stats, 'buyout_cents', 'buyoutYuan')) },
-          { label: '旧件转售', value: fmtMoney(num(stats, 'old_part_sales_cents', 'oldPartSalesYuan')) },
+          { label: '旧件转售', value: fmtMoney(num(stats, 'old_part_sale_cents', 'oldPartSalesYuan')) },
           { label: '价保已发', value: fmtMoney(num(stats, 'price_payout_cents', 'pricePayoutYuan')) },
         ]}
       />
@@ -1653,7 +1658,7 @@ function StatsSection(props: { storeId: string }) {
           { label: '售后单号', render: (r) => str(r, 'as_order_no', 'asOrderNo') || '—' },
           { label: '转出门店', render: (r) => str(r, 'from_store_name', 'fromStoreName') || '—' },
           { label: '转入', render: (r) => str(r, 'to_store_name', 'toStoreName') || str(r, 'to_label', 'toLabel') || '—' },
-          { label: '状态', render: (r) => <Tag text={str(r, 'status') || '—'} tone={str(r, 'status') === 'received' ? 'green' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={TRANSFER_STATUS[str(r, 'status')] || str(r, 'status') || '—'} tone={str(r, 'status') === 'received' ? 'green' : str(r, 'status') === 'cancelled' ? 'red' : 'amber'} /> },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
         ]}
         rows={transfers}

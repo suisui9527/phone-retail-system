@@ -95,9 +95,9 @@ export interface Staff {
   phone?: string;
   status?: string;
   active?: boolean;
-  /** 工号（schema 已有列；保存接口尚待服务端放开接收，见 Manage.tsx 提示） */
+  /** 工号（staff 表 employee_no 列；POST/PATCH /staff 已接收并回显，审计 2026-12-06 核实） */
   employeeNo?: string;
-  /** 识别码（同上） */
+  /** 识别码（recog_code 列，同上） */
   recogCode?: string;
   [key: string]: unknown;
 }
@@ -196,6 +196,8 @@ export interface Order {
   orderNo?: string;
   storeId?: string;
   storeName?: string;
+  /** 会员 id（订单列表接口只返回 id 不带姓名/电话，前端按 id 映射展示） */
+  memberId?: string | null;
   total?: number;
   amount?: number;
   status?: string;
@@ -264,6 +266,10 @@ export interface StockRow {
 export interface Movement {
   id: string;
   type?: string;
+  /** 流水接口返回原始行：只有 productId/storeId/qtyChange，名称由前端按 id 映射 */
+  productId?: string;
+  storeId?: string;
+  qtyChange?: number;
   productName?: string;
   storeName?: string;
   qty?: number;
@@ -576,7 +582,7 @@ export const api = {
     memberCouponId?: string;
     /** 订金预订提货抵扣（营销） */
     bookingId?: string;
-    /** 业务日期 YYYY-MM-DD（营销送券等规则用） */
+    /** 业务日期 YYYY-MM-DD：后端明确不采用客户端日期（券有效期一律用服务端本地日期防绕过），传了也被忽略 */
     today?: string;
   }) => post<{ orderNo: string; pointsEarned: number; total: number; cashDue?: number; giftCoupons?: { name: string; count?: number }[]; tierMultiplier?: number; pointsPerYuanOff?: number }>('/api/orders/checkout', body),
   voidOrder: (id: string) => post<void>(`/api/orders/${id}/void`),

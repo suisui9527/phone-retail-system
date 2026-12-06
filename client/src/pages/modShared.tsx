@@ -192,12 +192,11 @@ export function Tbl(props: { cols: Col[]; rows: R[]; emptyText?: string; loading
   );
 }
 
-/** 附件未上线提示（国补/维修报价/会员认证三处共用文案） */
+/** 无附件环节说明（维修报价/会员认证共用文案：这两处凭记录内容办理，不收附件） */
 export function UploadPendingNote(props: { where: string }) {
   return (
     <p className="note-box">
-      附件上传暂未上线：{props.where}
-      暂不支持上传附件文件，记录与审核流程可正常使用；上传功能上线后此处可补传附件。
+      {props.where}本环节凭记录内容办理与审核，无需上传附件文件。
     </p>
   );
 }

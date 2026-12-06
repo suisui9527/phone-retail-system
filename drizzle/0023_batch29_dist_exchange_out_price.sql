@@ -1,0 +1,1 @@
+ALTER TABLE "dist_exchanges" ADD COLUMN "out_price" numeric(12, 2) DEFAULT '0' NOT NULL;

@@ -346,12 +346,12 @@ function InventoryReport(props: { storeId: string }) {
       <h2 className="section-title">库存日报</h2>
       <Tbl
         cols={[
-          { label: '日期', render: (r) => str(r, 'day', 'date') || '—' },
+          { label: '日期', render: () => `${from} ~ ${to}` },
           { label: '门店', render: (r) => str(r, 'store_name', 'storeName') || '—' },
-          { label: '期初', render: (r) => String(num(r, 'opening', 'opening_qty')) },
+          { label: '期初', render: (r) => String(num(r, 'open_qty', 'opening_qty')) },
           { label: '入库', render: (r) => String(num(r, 'in_qty', 'inQty')) },
           { label: '出库', render: (r) => String(num(r, 'out_qty', 'outQty')) },
-          { label: '期末', render: (r) => String(num(r, 'closing', 'closing_qty')) },
+          { label: '期末', render: (r) => String(num(r, 'close_qty', 'closing_qty')) },
         ]}
         rows={stockDaily}
         emptyText="所选日期暂无库存日报。"
@@ -359,12 +359,12 @@ function InventoryReport(props: { storeId: string }) {
       <h2 className="section-title">回收库存日报</h2>
       <Tbl
         cols={[
-          { label: '日期', render: (r) => str(r, 'day', 'date') || '—' },
+          { label: '日期', render: () => `${from} ~ ${to}` },
           { label: '门店', render: (r) => str(r, 'store_name', 'storeName') || '—' },
-          { label: '期初', render: (r) => String(num(r, 'opening', 'opening_qty')) },
+          { label: '期初', render: (r) => String(num(r, 'open_qty', 'opening_qty')) },
           { label: '入库', render: (r) => String(num(r, 'in_qty', 'inQty')) },
           { label: '出库', render: (r) => String(num(r, 'out_qty', 'outQty')) },
-          { label: '期末', render: (r) => String(num(r, 'closing', 'closing_qty')) },
+          { label: '期末', render: (r) => String(num(r, 'close_qty', 'closing_qty')) },
         ]}
         rows={recycleDaily}
         emptyText="所选日期暂无回收库存日报。"
@@ -510,7 +510,7 @@ function CustomReports(props: { storeId: string; toast: (m: string) => void }) {
     <div>
       {error && <div className="error-box">{error}</div>}
       <div className="toolbar">
-        <h2 className="section-title" style={{ margin: 0 }}>自定义报表（旧版配置）</h2>
+        <h2 className="section-title" style={{ margin: 0 }}>自定义报表（维度配置）</h2>
         <div className="spacer" />
         <button className="btn btn-red btn-sm" type="button" onClick={() => setShowConfig(true)}>新增配置</button>
       </div>
@@ -549,7 +549,7 @@ function CustomReports(props: { storeId: string; toast: (m: string) => void }) {
               { label: '销售额', num: true, render: (r) => yuanOf(r, 'sales_cents', 'salesYuan') },
               { label: '销量', render: (r) => String(num(r, 'qty', 'count')) },
               { label: '毛利', num: true, render: (r) => yuanOf(r, 'gross_cents', 'grossYuan') },
-              { label: '均价', num: true, render: (r) => yuanOf(r, 'avg_cents', 'avgYuan') },
+              { label: '单均价', num: true, render: (r) => yuanOf(r, 'avg_order_cents', 'avgYuan') },
             ]}
             rows={runRows}
             emptyText="本月该维度暂无数据。"
@@ -850,9 +850,17 @@ function ReportGroupForm(props: { items: R[]; onClose: () => void; onSaved: () =
 
 /* ---------------- 增值与其他 ---------------- */
 
+/** 维修单状态中文映射（与售后页 AS_STATUS 同口径） */
+const REPAIR_STATUS: Record<string, string> = {
+  pending_check: '待检测', pending_quote: '待报价', pending_repair: '待维修', repairing: '维修中',
+  pending_pickup: '待取机', done: '已完成', cancelled: '已取消',
+};
+
 function ValueAdded(props: { storeId: string }) {
   const [value, setValue] = useState<R | null>(null);
   const [extras, setExtras] = useState<R | null>(null);
+  const [repair, setRepair] = useState<R | null>(null);
+  const [inspection, setInspection] = useState<R | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [from, setFrom] = useState(() => {
@@ -869,10 +877,14 @@ function ValueAdded(props: { storeId: string }) {
     Promise.all([
       apiRaw.get<R>(`/api/reports/get-value-added-report${q}`),
       apiRaw.get<R>(`/api/reports/get-sales-extras${q}`),
+      apiRaw.get<R>(`/api/reports/get-repair-detail-report${q}`),
+      apiRaw.get<R>(`/api/reports/get-inspection-report${q}`),
     ])
-      .then(([v, e]) => {
+      .then(([v, e, rp, ins]) => {
         setValue(v);
         setExtras(e);
+        setRepair(rp);
+        setInspection(ins);
       })
       .catch((e: unknown) => setError(errMsg(e)))
       .finally(() => setLoading(false));
@@ -884,6 +896,11 @@ function ValueAdded(props: { storeId: string }) {
   const giftRows = gifts ? arrOf(gifts, 'rows') : [];
   const services = extras ? (extras.services as R | undefined) : undefined;
   const serviceRows = services ? arrOf(services, 'rows') : [];
+  const repairRows = repair ? arrOf(repair, 'rows') : [];
+  const inspectionRows = inspection ? arrOf(inspection, 'rows') : [];
+  const inspectionTableRows: R[] = inspectionRows.length > 0 && inspection
+    ? [...inspectionRows, { store_name: '合计', should: num(inspection, 'total_should'), done: num(inspection, 'total_done'), pending: num(inspection, 'total_pending') } as R]
+    : [];
   return (
     <div>
       <div className="toolbar">
@@ -898,7 +915,7 @@ function ValueAdded(props: { storeId: string }) {
           { label: '主商品销售额', num: true, render: (r) => yuanOf(r, 'main_sales_cents', 'mainSalesYuan') },
           { label: '搭售金额', num: true, render: (r) => yuanOf(r, 'attach_cents', 'attachYuan') },
           { label: '搭售占比', render: (r) => `${num(r, 'attach_ratio_pct', 'attachRatioPct')}%` },
-          { label: '裸单数', render: (r) => String(num(r, 'bare_count', 'bareCount')) },
+          { label: '裸单数', render: (r) => String(num(r, 'naked_orders', 'bareCount')) },
           { label: '连带回收', render: (r) => String(num(r, 'tradein_count', 'tradeInCount')) },
         ]}
         rows={rows}
@@ -930,9 +947,52 @@ function ValueAdded(props: { storeId: string }) {
         rows={serviceRows}
         emptyText="所选时间段暂无服务明细。"
       />
-      <p className="muted small" style={{ lineHeight: 1.7 }}>
-        维修明细、电子验机、年包与分销报表接口服务端暂返回空列表与数据源说明（见 ENDPOINTS-reports.md），本页不展示编造数据。
+      <h2 className="section-title">维修明细</h2>
+      <p className="muted small">
+        共 {num(repair, 'total_count')} 单（汇总只计已完成维修单）：维修费用 {fmtMoney(num(repair, 'total_fee_cents'))}，配件成本 {fmtMoney(num(repair, 'total_parts_cost_cents'))}，毛利 {fmtMoney(num(repair, 'total_gross_cents'))}。
       </p>
+      <Tbl
+        cols={[
+          { label: '单号', render: (r) => str(r, 'order_no', 'orderNo') || '—' },
+          { label: '门店', render: (r) => str(r, 'store_name', 'storeName') || '—' },
+          {
+            label: '商品',
+            render: (r) => (
+              <span>
+                <span className="bold">{str(r, 'product_name', 'productName')}</span>
+                {str(r, 'imei') ? <span className="muted small">（IMEI：{str(r, 'imei')}）</span> : null}
+                {str(r, 'customer_name', 'customerName') ? <span className="muted small"> · {str(r, 'customer_name', 'customerName')}</span> : null}
+              </span>
+            ),
+          },
+          { label: '故障', render: (r) => str(r, 'fault_type', 'faultType') || '—' },
+          { label: '费用', num: true, render: (r) => yuanOf(r, 'fee_cents', 'feeYuan') },
+          { label: '配件成本', num: true, render: (r) => yuanOf(r, 'parts_cost_cents', 'partsCostYuan') },
+          { label: '毛利', num: true, render: (r) => yuanOf(r, 'gross_cents', 'grossYuan') },
+          {
+            label: '状态',
+            render: (r) => (
+              <span className={`tag${str(r, 'status') === 'done' ? ' tag-green' : str(r, 'status') === 'cancelled' ? ' tag-red' : ' tag-amber'}`}>
+                {REPAIR_STATUS[str(r, 'status')] || str(r, 'status') || '—'}
+              </span>
+            ),
+          },
+          { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
+        ]}
+        rows={repairRows}
+        emptyText="所选时间段暂无维修单。"
+      />
+      <h2 className="section-title">电子验机</h2>
+      <Tbl
+        cols={[
+          { label: '门店', render: (r) => <span className="bold">{str(r, 'store_name', 'storeName') || '—'}</span> },
+          { label: '应验', render: (r) => String(num(r, 'should')) },
+          { label: '已验', render: (r) => String(num(r, 'done')) },
+          { label: '未验', render: (r) => String(num(r, 'pending')) },
+        ]}
+        rows={inspectionTableRows}
+        emptyText="所选时间段暂无验机记录。"
+      />
     </div>
   );
 }

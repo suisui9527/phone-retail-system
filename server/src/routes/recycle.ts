@@ -870,14 +870,8 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
   }
   const imeis = items.filter((i) => s(i.imei)).map((i) => s(i.imei));
   let serialRows: any[] = [];
-  if (imeis.length > 0) {
-    if (new Set(imeis).size !== imeis.length) return err(res, 400, '同一台机器不能卖两次，请检查串号');
-    serialRows = await db.select().from(serials).where(and(
-      eq(serials.storeId, storeId), eq(serials.status, 'in_stock'), inArray(serials.serial, imeis),
-    ));
-    if (serialRows.length !== imeis.length) return err(res, 400, '有串号不在本店库存中，请重新选择');
-    // 可售校验（第二十八批）：与 POS 同口径，业务态隔离/陈列机禁售的串码不能以旧换新售出
-    for (const sr of serialRows) await assertSerialSellable(db, tid, sr);
+  if (imeis.length > 0 && new Set(imeis).size !== imeis.length) {
+    return err(res, 400, '同一台机器不能卖两次，请检查串号');
   }
   const priceYuanOf = (it: any): number => (it.priceCents != null ? centsToYuan(it.priceCents) : yuan(it.price));
   const subtotal = round2(items.reduce((a, i) => a + priceYuanOf(i) * i.qty, 0));
@@ -908,6 +902,15 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
   const orderNo = docNo('XS');
   const tradeInCents = Math.round(tradeInYuan * 100);
   const result = await db.transaction(async (tx) => {
+    // 串码查询 + 可售校验移入事务（P2）：避免事务外查到的状态在下单前被其他通道改掉
+    if (imeis.length > 0) {
+      serialRows = await tx.select().from(serials).where(and(
+        eq(serials.tenantId, tid), eq(serials.storeId, storeId), eq(serials.status, 'in_stock'), inArray(serials.serial, imeis),
+      ));
+      if (serialRows.length !== imeis.length) fail('有串号不在本店库存中，请重新选择', 400);
+      // 可售校验：与 POS 同口径，业务态隔离/陈列机禁售的串码不能以旧换新售出
+      for (const sr of serialRows) await assertSerialSellable(tx, tid, sr);
+    }
     const [recycleOrder] = await tx.insert(recycleOrders).values({
       tenantId: tid, storeId, orderNo: docNo('HS'),
       brand: s(b.oldBrand), model: oldModel, imei: oldImei, grade: s(b.oldGrade),
@@ -947,7 +950,11 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
       });
     }
     for (const sr of serialRows) {
-      await tx.update(serials).set({ status: 'sold', orderId: order.id }).where(eq(serials.id, sr.id));
+      // 条件置 sold：仍须在库且业务态为空，抢不到说明状态已被其他通道改掉，整单回滚
+      const upd = await tx.update(serials).set({ status: 'sold', orderId: order.id }).where(and(
+        eq(serials.id, sr.id), eq(serials.status, 'in_stock'), eq(serials.bizStatus, ''),
+      )).returning();
+      if (!upd.length) fail(`串码 ${sr.serial} 已不在库或状态已变化，以旧换新已取消，请重新选择`, 400);
     }
     if (member) {
       await tx.update(members).set({

@@ -12,7 +12,7 @@ function errMsg(e: unknown): string {
 /** 全系统统一串码校验：去空白后恰好 15 位纯数字；合格返回空串，不合格返回中文提示（指明串码）。 */
 function serialError(raw: string): string {
   const v = raw.replace(/\s+/g, '');
-  if (!v) return '请填写串号 IMEI';
+  if (!v) return '请填写串码 IMEI';
   return /^\d{15}$/.test(v) ? '' : `串码 ${v} 不合格：手机串码必须是 15 位纯数字`;
 }
 
@@ -20,12 +20,22 @@ const ORDER_STATUS: Record<string, string> = {
   pending: '待检测', recycled: '已回收', cancelled: '已取消', resold: '已转售',
 };
 
+/** 回收库存台状态（服务端 recycle_stock.status 枚举） */
+const STOCK_STATUS: Record<string, string> = {
+  in_stock: '在库', converted: '已转销售机', removed: '已移除', resold: '已转售', returned: '已退回',
+};
+
+/** 增值单状态（服务端 status 枚举：pending/done/void） */
+const VALUE_ADD_STATUS: Record<string, string> = {
+  pending: '待处理', done: '已完成', void: '已作废',
+};
+
 export default function RecyclePage(props: { storeId: string; toast: (m: string) => void }) {
   const [tab, setTab] = useState('orders');
   return (
     <div>
       <h1 className="page-title">回收</h1>
-      <p className="page-sub">回收单、回收库存、以旧换新、转售与取消回访。金额均为元；以旧换新抵扣额（trade_in_cents）是分，显示时已换算为元。</p>
+      <p className="page-sub">回收单、回收库存、以旧换新、转售与取消回访。金额均为元。</p>
       <SubTabs
         cur={tab}
         onChange={setTab}
@@ -97,7 +107,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
             <option key={k} value={k}>{v}</option>
           ))}
         </select>
-        <input className="input" style={{ maxWidth: 220 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="品牌 / 型号 / 串号 / 客户" />
+        <input className="input" style={{ maxWidth: 220 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="品牌 / 型号 / 串码 / 客户" />
         <button className="btn btn-sm" type="button" onClick={() => void load()}>搜索</button>
         <div className="spacer" />
         <button className="btn btn-red btn-sm" type="button" onClick={() => setShowForm(true)}>新增回收单</button>
@@ -108,7 +118,7 @@ function OrdersSection(props: { storeId: string; toast: (m: string) => void }) {
         cols={[
           { label: '单号', render: (r) => <span className="bold">{str(r, 'order_no', 'orderNo') || '—'}</span> },
           { label: '品牌型号', render: (r) => `${str(r, 'brand')} ${str(r, 'model')}`.trim() || '—' },
-          { label: '串号', render: (r) => str(r, 'imei') || '—' },
+          { label: '串码', render: (r) => str(r, 'imei') || '—' },
           { label: '成色', render: (r) => str(r, 'grade') || '—' },
           { label: '回收价', num: true, render: (r) => yuanOf(r, 'price_cents', 'priceYuan') },
           { label: '客户', render: (r) => `${str(r, 'customer_name', 'customerName') || ''} ${str(r, 'customer_phone', 'customerPhone') || ''}`.trim() || '—' },
@@ -294,7 +304,7 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>串号（IMEI）</label>
+            <label>串码（IMEI）</label>
             <input className="input" value={imei} onChange={(e) => setImei(e.target.value)} />
           </div>
           <div className="field">
@@ -441,10 +451,10 @@ function StockSection(props: { storeId: string; toast: (m: string) => void }) {
         emptyText="回收库存暂无机器。"
         cols={[
           { label: '品牌型号', render: (r) => `${str(r, 'brand')} ${str(r, 'model')}`.trim() || '—' },
-          { label: '串号', render: (r) => str(r, 'imei') || '—' },
+          { label: '串码', render: (r) => str(r, 'imei') || '—' },
           { label: '成本', num: true, render: (r) => yuanOf(r, 'cost_cents', 'costYuan') },
           { label: '估值', num: true, render: (r) => yuanOf(r, 'value_cents', 'valueYuan') },
-          { label: '状态', render: (r) => <Tag text={str(r, 'status') || '—'} tone={str(r, 'status') === 'in_stock' ? 'green' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={STOCK_STATUS[str(r, 'status')] || str(r, 'status') || '—'} tone={str(r, 'status') === 'in_stock' ? 'green' : 'amber'} /> },
           {
             label: '操作',
             render: (r) => (
@@ -467,7 +477,7 @@ function StockSection(props: { storeId: string; toast: (m: string) => void }) {
           { label: '类型', render: (r) => str(r, 'kind') || '—' },
           { label: '成本', num: true, render: (r) => yuanOf(r, 'cost_cents', 'costYuan') },
           { label: '新估值', num: true, render: (r) => yuanOf(r, 'new_value_cents', 'newValueYuan') },
-          { label: '状态', render: (r) => <Tag text={str(r, 'status') || '—'} tone={str(r, 'status') === 'done' ? 'green' : str(r, 'status') === 'voided' ? 'red' : 'amber'} /> },
+          { label: '状态', render: (r) => <Tag text={VALUE_ADD_STATUS[str(r, 'status')] || str(r, 'status') || '—'} tone={str(r, 'status') === 'done' ? 'green' : str(r, 'status') === 'void' ? 'red' : 'amber'} /> },
           {
             label: '操作',
             render: (r) =>
@@ -743,7 +753,7 @@ function StocktakeForm(props: { storeId: string; onClose: () => void; onSaved: (
           <input className="input" type="number" min={0} value={counted} onChange={(e) => setCounted(e.target.value)} />
         </div>
         <div className="field">
-          <label>盘亏串号（多个用逗号分隔）</label>
+          <label>盘亏串码（多个用逗号分隔）</label>
           <textarea className="textarea" value={missing} onChange={(e) => setMissing(e.target.value)} placeholder="IMEI1, IMEI2" />
         </div>
         <div className="field">
@@ -799,11 +809,12 @@ function TradeInSection(props: { storeId: string; toast: (m: string) => void }) 
         emptyText="暂无以旧换新订单。"
         cols={[
           { label: '单号', render: (r) => <span className="bold">{str(r, 'order_no', 'orderNo') || '—'}</span> },
-          { label: '旧机', render: (r) => `${str(r, 'old_brand', 'oldBrand') || ''} ${str(r, 'old_model', 'oldModel') || ''}`.trim() || '—' },
-          { label: '旧机串号', render: (r) => str(r, 'old_imei', 'oldImei') || '—' },
-          // trade_in_cents 是真正的“分”，显示时 ÷100（本页唯一例外）
-          { label: '抵扣额', num: true, render: (r) => fmtMoney(num(r, 'trade_in_cents', 'tradeInYuan') / (r.trade_in_cents !== undefined ? 100 : 1)) },
-          { label: '实收', num: true, render: (r) => yuanOf(r, 'total_cents', 'totalYuan') },
+          { label: '旧机', render: (r) => str(r, 'old_label', 'oldLabel') || '—' },
+          { label: '旧机串码', render: (r) => str(r, 'old_imei', 'oldImei') || '—' },
+          // 本列表接口（list-trade-ins）返回 trade_value_cents，值是“元”（模块约定），直接显示；
+          // orders.trade_in_cents 的“分”口径只出现在销售订单数据里，不适用于本列表
+          { label: '抵扣额', num: true, render: (r) => yuanOf(r, 'trade_value_cents', 'tradeInYuan') },
+          { label: '实收', num: true, render: (r) => yuanOf(r, 'order_total_cents', 'totalYuan') },
           { label: '客户', render: (r) => str(r, 'customer_name', 'customerName') || '—' },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
         ]}
@@ -829,6 +840,7 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
   const [storeId] = useState(props.storeId !== 'all' ? props.storeId : '');
   const [products, setProducts] = useState<R[]>([]);
   const [productId, setProductId] = useState('');
+  const [newImei, setNewImei] = useState('');
   const [price, setPrice] = useState('');
   const [oldModel, setOldModel] = useState('');
   const [oldBrand, setOldBrand] = useState('');
@@ -858,17 +870,27 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
       return;
     }
     if (!oldModel.trim() || !oldImei.trim()) {
-      setError('请填写旧机型号与串号');
+      setError('请填写旧机型号与串码');
       return;
     }
     const se = serialError(oldImei);
     if (se) {
-      setError(se.replace('串号', '旧机串号'));
+      setError(se.replace('串号', '旧机串码'));
       return;
     }
     if (!Number.isFinite(t) || t < 0) {
       setError('请输入旧机抵扣额');
       return;
+    }
+    // 串号商品后端要求逐台带新机串码（items[].imei），否则建单被拒
+    const selProduct = products.find((x) => str(x, 'id') === productId);
+    const needNewImei = !!selProduct && (selProduct.serialManaged === true || selProduct.serial_managed === true);
+    if (needNewImei) {
+      const ne = serialError(newImei);
+      if (ne) {
+        setError(ne.replace('串号', '新机串码'));
+        return;
+      }
     }
     setBusy(true);
     setError('');
@@ -877,7 +899,7 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
         storeId, payMethod, oldBrand: oldBrand.trim() || undefined, oldModel: oldModel.trim(),
         oldImei: oldImei.replace(/\s+/g, ''), tradeInYuan: t,
         customerName: customerName.trim() || undefined,
-        items: [{ productId, qty: 1, price: p }],
+        items: [{ productId, qty: 1, price: p, ...(needNewImei ? { imei: newImei.replace(/\s+/g, '') } : {}) }],
       });
       props.onSaved();
     } catch (err) {
@@ -899,6 +921,15 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
             ))}
           </select>
         </div>
+        {(() => {
+          const sel = products.find((x) => str(x, 'id') === productId);
+          return sel && (sel.serialManaged === true || sel.serial_managed === true) ? (
+            <div className="field">
+              <label>新机串码 *（串号商品逐台出售）</label>
+              <input className="input" value={newImei} onChange={(e) => setNewImei(e.target.value)} />
+            </div>
+          ) : null;
+        })()}
         <div className="form-grid">
           <div className="field">
             <label>新机单价（元）*</label>
@@ -921,13 +952,14 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>旧机串号 *</label>
+            <label>旧机串码 *</label>
             <input className="input" value={oldImei} onChange={(e) => setOldImei(e.target.value)} />
           </div>
           <div className="field">
             <label>支付方式</label>
             <select className="select" value={payMethod} onChange={(e) => setPayMethod(e.target.value)}>
-              {['现金', '微信', '支付宝', '银行卡', '会员余额', '其他'].map((m) => (
+              {/* 本表单不挂会员，后端「会员余额」付款必须带 memberId，故不提供该选项 */}
+              {['现金', '微信', '支付宝', '银行卡', '其他'].map((m) => (
                 <option key={m} value={m}>{m}</option>
               ))}
             </select>
@@ -1008,7 +1040,7 @@ function ResaleSection(props: { storeId: string; toast: (m: string) => void }) {
         emptyText="暂无转售记录。"
         cols={[
           { label: '品牌型号', render: (r) => `${str(r, 'brand')} ${str(r, 'model')}`.trim() || '—' },
-          { label: '串号', render: (r) => str(r, 'imei') || '—' },
+          { label: '串码', render: (r) => str(r, 'imei') || '—' },
           { label: '成本', num: true, render: (r) => yuanOf(r, 'cost_cents', 'costYuan') },
           { label: '售价', num: true, render: (r) => yuanOf(r, 'price_cents', 'priceYuan') },
           { label: '毛利', num: true, render: (r) => yuanOf(r, 'gross_cents', 'grossYuan') },
@@ -1081,7 +1113,7 @@ function PurchaseForm(props: { storeId: string; onClose: () => void; onSaved: ()
     }
     const n = Number(price);
     if (!brand.trim() || !model.trim() || !imei.trim() || !Number.isFinite(n) || n <= 0) {
-      setError('请填写品牌、型号、串号与单台收购价');
+      setError('请填写品牌、型号、串码与单台收购价');
       return;
     }
     const se = serialError(imei);
@@ -1124,7 +1156,7 @@ function PurchaseForm(props: { storeId: string; onClose: () => void; onSaved: ()
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>串号 *</label>
+            <label>串码 *</label>
             <input className="input" value={imei} onChange={(e) => setImei(e.target.value)} />
           </div>
           <div className="field">
@@ -1271,7 +1303,7 @@ function StatsSection(props: { storeId: string }) {
           { label: '回收金额', value: fmtMoney(num(stats, 'recycled_cents', 'recycleAmountYuan')) },
           { label: '转售单数', value: String(num(stats, 'resold_count', 'resaleCount')) },
           { label: '转售金额', value: fmtMoney(num(stats, 'resold_cents', 'resaleAmountYuan')) },
-          { label: '以旧换新单数', value: String(num(stats, 'trade_in_count', 'tradeInCount')) },
+          { label: '以旧换新单数', value: String(num(stats, 'tradein_count', 'tradeInCount')) },
           { label: '在库台数', value: String(num(stats, 'stock_count', 'inStockCount')) },
           { label: '在库价值', value: fmtMoney(num(stats, 'stock_value_cents', 'stockValueYuan')) },
         ]}

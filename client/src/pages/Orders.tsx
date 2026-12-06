@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import api, { asArray, fmtMoney, type Order } from '../api';
+import api, { asArray, fmtMoney, type Member, type Order, type Store } from '../api';
 import { Empty, Modal, useToast } from '../components/ui';
 
 export default function OrdersPage(props: { storeId: string; toast: (m: string) => void }) {
@@ -24,6 +24,20 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
   }, []);
   const [staffFilter, setStaffFilter] = useState('all');
   const { toast, node: toastNode } = useToast();
+
+  // 订单接口只返回 storeId / memberId（无门店名、会员名），前端拉一次映射表展示
+  const [storeNames, setStoreNames] = useState<Map<string, string>>(new Map());
+  const [memberNames, setMemberNames] = useState<Map<string, string>>(new Map());
+  useEffect(() => {
+    api
+      .stores()
+      .then((ss) => setStoreNames(new Map(asArray<Store>(ss).map((s) => [s.id, s.name]))))
+      .catch(() => undefined);
+    api
+      .members('')
+      .then((ms) => setMemberNames(new Map(asArray<Member>(ms).map((m) => [m.id, `${m.name}（${m.phone}）`]))))
+      .catch(() => undefined);
+  }, []);
 
   const staffOptions = useMemo(
     () =>
@@ -142,8 +156,8 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
                         </button>
                       </td>
                       <td>{o.createdAt || '—'}</td>
-                      <td>{o.storeName || '—'}</td>
-                      <td>{o.memberName || o.memberPhone || '—'}</td>
+                      <td>{o.storeName || (o.storeId ? storeNames.get(o.storeId) : undefined) || '—'}</td>
+                      <td>{o.memberName || o.memberPhone || (o.memberId ? memberNames.get(o.memberId) : undefined) || '—'}</td>
                       <td>
                         {o.staffName || '—'}
                         {o.staffCode ? <span className="muted small">（{o.staffCode}）</span> : ''}
@@ -357,7 +371,7 @@ function ReturnModal(props: { order: Order; onClose: () => void; onDone: (msg: s
       </div>
       <div className="field" style={{ marginTop: 10 }}>
         <label>退货原因（可选）</label>
-        <input className="input" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="如：顾客不想要了" />
+        <input className="input" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="如：客户不想要了" />
       </div>
       <p className="small muted">退款按行金额占整单比例分摊整单优惠与积分抵扣，提交后即时生效。</p>
       <div className="form-actions">

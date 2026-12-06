@@ -394,7 +394,7 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
           </div>
         </div>
         <div className="field">
-          <label>串号（串号商品必填，多个用逗号分隔）</label>
+          <label>串码（串号商品必填，多个用逗号分隔）</label>
           <input className="input" value={imei} onChange={(e) => setImei(e.target.value)} placeholder="IMEI" />
         </div>
         <div className="field">
@@ -518,8 +518,8 @@ function ReturnsSection(_props: { toast: (m: string) => void }) {
         emptyText="暂无分销换货。"
         cols={[
           { label: '分销单号', render: (r) => str(r, 'order_no', 'orderNo') || '—' },
-          { label: '退回串号', render: (r) => str(r, 'in_imei', 'inImei') || '—' },
-          { label: '换出串号', render: (r) => str(r, 'out_imei', 'outImei') || '—' },
+          { label: '退回串码', render: (r) => str(r, 'in_imei', 'inImei') || '—' },
+          { label: '换出串码', render: (r) => str(r, 'out_imei', 'outImei') || '—' },
           { label: '新机分销价', num: true, render: (r) => yuanOf(r, 'out_price_cents', 'outPriceYuan') },
           { label: '时间', render: (r) => dt(str(r, 'created_at', 'createdAt')) },
         ]}
@@ -614,7 +614,7 @@ function ReturnForm(props: { onClose: () => void; onSaved: () => void }) {
           </div>
         </div>
         <div className="field">
-          <label>串号（串号商品逐台，逗号分隔）</label>
+          <label>串码（串号商品逐台，逗号分隔）</label>
           <input className="input" value={imei} onChange={(e) => setImei(e.target.value)} />
         </div>
         <div className="field">
@@ -648,7 +648,7 @@ function ExchangeForm(props: { onClose: () => void; onSaved: () => void }) {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!orderId || !outProductId || !inImei.trim() || !outImei.trim()) {
-      setError('请填写分销单、换出商品与新旧串号');
+      setError('请填写分销单、换出商品与新旧串码');
       return;
     }
     setBusy(true);
@@ -680,11 +680,11 @@ function ExchangeForm(props: { onClose: () => void; onSaved: () => void }) {
         </div>
         <div className="form-grid">
           <div className="field">
-            <label>退回旧机串号 *</label>
+            <label>退回旧机串码 *</label>
             <input className="input" value={inImei} onChange={(e) => setInImei(e.target.value)} />
           </div>
           <div className="field">
-            <label>换出新机串号 *</label>
+            <label>换出新机串码 *</label>
             <input className="input" value={outImei} onChange={(e) => setOutImei(e.target.value)} />
           </div>
         </div>
