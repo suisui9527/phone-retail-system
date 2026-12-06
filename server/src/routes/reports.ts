@@ -232,9 +232,9 @@ function orderGiftAssessCost(b: SalesBundle, orderId: string): number {
     (b.itemsByOrder.get(orderId) ?? []).reduce((sum, i) => sum + (num(i.price) === 0 ? lineAssessCostOf(b, i) : 0), 0),
   );
 }
-/** 订单优惠承担 = 整单优惠 discount（已含优惠券抵扣）＋ 积分抵现（pointsUsed，100 积分 = 1 元）。 */
+/** 订单优惠承担 = 整单优惠 discount（已含优惠券抵扣）＋ 积分抵现（按本单比例快照 points_rate_off，空回退 100 积分 = 1 元）。 */
 function orderBurden(o: OrderRow): number {
-  return round2(num(o.discount) + num(o.pointsUsed) / 100);
+  return round2(num(o.discount) + num(o.pointsUsed) / (o.pointsRateOff ?? 100));
 }
 
 type BucketAcc = { sales: number; orders: Set<string>; qty: number; gross: number; cost: number; gift: number; burden: number; evalCost: number; evalGift: number };

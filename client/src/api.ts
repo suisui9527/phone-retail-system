@@ -132,6 +132,22 @@ export interface OrderReturn {
   items: OrderReturnItem[];
 }
 
+export interface MemberTier {
+  id: string;
+  name: string;
+  threshold: number;
+  pointsMultiplier: number;
+  sortOrder: number;
+  active: boolean;
+}
+
+export interface MemberRechargeRule {
+  id: string;
+  thresholdAmount: number;
+  giftAmount: number;
+  active: boolean;
+}
+
 export interface Order {
   id: string;
   orderNo?: string;
@@ -314,6 +330,8 @@ const post = <T,>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 const patch = <T,>(path: string, body: unknown) =>
   request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+const put = <T,>(path: string, body: unknown) =>
+  request<T>(path, { method: 'PUT', body: JSON.stringify(body) });
 const del = <T,>(path: string) => request<T>(path, { method: 'DELETE' });
 
 /** 通用请求入口（新模块页面用）：与上面 api 对象同一契约（同源 /api，cookie 会话，失败抛 ApiError）。 */
@@ -389,7 +407,24 @@ export const api = {
     post<Member>('/api/members', body),
   updateMember: (id: string, body: Partial<Member>) => patch<Member>(`/api/members/${id}`, body),
   rechargeMember: (id: string, amount: number) =>
-    post<Member>(`/api/members/${id}/recharge`, { amount }),
+    post<Member & { gift_amount?: number }>(`/api/members/${id}/recharge`, { amount }),
+  memberTiers: () => get<MemberTier[]>('/api/member-tiers'),
+  createMemberTier: (body: { name: string; threshold: number; pointsMultiplier: number }) =>
+    post<MemberTier>('/api/member-tiers', body),
+  updateMemberTier: (id: string, body: Partial<{ name: string; threshold: number; pointsMultiplier: number; active: boolean }>) =>
+    patch<MemberTier>(`/api/member-tiers/${id}`, body),
+  deleteMemberTier: (id: string) => del<{ ok: boolean }>(`/api/member-tiers/${id}`),
+  memberSettings: () => get<{ points_per_yuan_off: number }>('/api/member-settings'),
+  saveMemberSettings: (pointsPerYuanOff: number) =>
+    put<{ points_per_yuan_off: number }>('/api/member-settings', { pointsPerYuanOff }),
+  memberRechargeRules: () => get<MemberRechargeRule[]>('/api/member-recharge-rules'),
+  createMemberRechargeRule: (body: { thresholdAmount: number; giftAmount: number }) =>
+    post<MemberRechargeRule>('/api/member-recharge-rules', body),
+  updateMemberRechargeRule: (id: string, body: Partial<{ thresholdAmount: number; giftAmount: number; active: boolean }>) =>
+    patch<MemberRechargeRule>(`/api/member-recharge-rules/${id}`, body),
+  deleteMemberRechargeRule: (id: string) => del<{ ok: boolean }>(`/api/member-recharge-rules/${id}`),
+  memberBalanceFlows: (id: string) =>
+    get<{ id: string; delta: number; principal: number; gift: number; balanceAfter: number; source: string; note: string; createdAt?: string }[]>(`/api/members/${id}/balance-flows`),
   memberByPhone: (phone: string) => get<Member>(`/api/members/by-phone/${encodeURIComponent(phone)}`),
 
   // ---- 订单 / 采购 / 库存 ----
@@ -409,7 +444,7 @@ export const api = {
     bookingId?: string;
     /** 业务日期 YYYY-MM-DD（营销送券等规则用） */
     today?: string;
-  }) => post<{ orderNo: string; pointsEarned: number; total: number; cashDue?: number; giftCoupons?: { name: string; count?: number }[] }>('/api/orders/checkout', body),
+  }) => post<{ orderNo: string; pointsEarned: number; total: number; cashDue?: number; giftCoupons?: { name: string; count?: number }[]; tierMultiplier?: number; pointsPerYuanOff?: number }>('/api/orders/checkout', body),
   voidOrder: (id: string) => post<void>(`/api/orders/${id}/void`),
   createOrderReturn: (
     orderId: string,

@@ -24,7 +24,11 @@ import {
   finAccounts,
   finDeposits,
   finFlows,
+  memberBalanceFlows,
+  memberRechargeRules,
+  memberTiers,
   members,
+  tenantSettings,
   mktBookings,
   mktFlashRecords,
   mktFlashSales,
@@ -284,6 +288,8 @@ const STORE_ADMIN_ALLOW: [string, RegExp][] = [
   ['GET', /^\/inventory\/list-serials$/],
   ['POST', /^\/inventory\/check-serials$/],
   ['GET', /^\/inventory\/serial-trace$/],
+  ['GET', /^\/member-tiers$/], // 收银台显示等级倍率（第六批）
+  ['GET', /^\/member-settings$/], // 收银台显示积分抵扣比例（第六批）
 ];
 router.use(async (req, res, next) => {
   try {
@@ -861,6 +867,96 @@ async function lineCostSnapshot(
   return round2(unit * qty);
 }
 
+/* ---------------- 会员等级/积分配置（第六批） ----------------
+ * 成长值 = 累计消费 totalSpent；结账后自动升、只升不降；赚分按等级倍率；
+ * 积分抵扣比例为商户级配置 points_per_yuan_off（默认 100 积分抵 1 元）。 */
+const DEFAULT_MEMBER_TIERS: { name: string; threshold: number; multiplier: number; sortOrder: number }[] = [
+  { name: '普通会员', threshold: 0, multiplier: 1, sortOrder: 1 },
+  { name: '银卡会员', threshold: 2000, multiplier: 1.2, sortOrder: 2 },
+  { name: '金卡会员', threshold: 10000, multiplier: 1.5, sortOrder: 3 },
+  { name: '钻石会员', threshold: 30000, multiplier: 2, sortOrder: 4 },
+];
+
+async function ensureMemberTiers(exec: any, tid: string) {
+  let rows = await exec.select().from(memberTiers).where(eq(memberTiers.tenantId, tid)).orderBy(memberTiers.threshold);
+  if (!rows.length) {
+    for (const d of DEFAULT_MEMBER_TIERS) {
+      await exec.insert(memberTiers).values({
+        tenantId: tid,
+        name: d.name,
+        threshold: String(d.threshold),
+        pointsMultiplier: String(d.multiplier),
+        sortOrder: d.sortOrder,
+        active: true,
+      });
+    }
+    rows = await exec.select().from(memberTiers).where(eq(memberTiers.tenantId, tid)).orderBy(memberTiers.threshold);
+  }
+  return rows as (typeof memberTiers.$inferSelect)[];
+}
+
+async function getPointsPerYuanOff(exec: any, tid: string): Promise<number> {
+  const rows = await exec
+    .select()
+    .from(tenantSettings)
+    .where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, 'points_per_yuan_off')))
+    .limit(1);
+  const v = rows.length ? Math.floor(Number(rows[0].value)) : NaN;
+  return Number.isFinite(v) && v >= 1 && v <= 100000 ? v : 100;
+}
+
+async function setTenantSetting(exec: any, tid: string, key: string, value: string) {
+  const rows = await exec
+    .select()
+    .from(tenantSettings)
+    .where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, key)))
+    .limit(1);
+  if (rows.length) await exec.update(tenantSettings).set({ value }).where(eq(tenantSettings.id, rows[0].id));
+  else await exec.insert(tenantSettings).values({ tenantId: tid, key, value });
+}
+
+/** 按累计消费算应得等级（启用中、门槛达标的最高一档）。 */
+function tierForSpent(tiers: (typeof memberTiers.$inferSelect)[], totalSpent: number) {
+  let best: (typeof memberTiers.$inferSelect) | null = null;
+  for (const t of tiers) {
+    if (!t.active) continue;
+    if (num(t.threshold) <= totalSpent && (!best || num(t.threshold) > num(best.threshold))) best = t;
+  }
+  return best;
+}
+
+/** 只升不降：应得等级门槛高于当前等级门槛时才换；当前等级不在配置中则不动。 */
+function upgradedTierName(tiers: (typeof memberTiers.$inferSelect)[], currentName: string, totalSpent: number): string {
+  const best = tierForSpent(tiers, totalSpent);
+  if (!best || best.name === currentName) return currentName;
+  const cur = tiers.find((t) => t.name === currentName);
+  if (!cur) return currentName;
+  return num(best.threshold) > num(cur.threshold) ? best.name : currentName;
+}
+
+async function writeBalanceFlow(
+  tx: any,
+  tid: string,
+  memberId: string,
+  delta: number,
+  principal: number,
+  gift: number,
+  balanceAfter: number,
+  source: string,
+  note: string,
+) {
+  await tx.insert(memberBalanceFlows).values({
+    tenantId: tid,
+    memberId,
+    delta: String(round2(delta)),
+    principal: String(round2(principal)),
+    gift: String(round2(gift)),
+    balanceAfter: String(round2(balanceAfter)),
+    source,
+    note,
+  });
+}
+
 /* 采购入库 */
 router.post(
   '/purchases',
@@ -1395,7 +1491,9 @@ router.post(
     }
     const totalDiscount = round2(disc + couponDiscount);
     if (totalDiscount > subtotal) return err(res, 400, '优惠金额不正确');
-    const pointsDiscount = round2(ptsUsed / 100);
+    // 积分抵扣比例：商户级配置（第六批，默认 100 积分抵 1 元），本单比例写快照
+    const pointsPerYuanOff = await getPointsPerYuanOff(db, tid);
+    const pointsDiscount = round2(ptsUsed / pointsPerYuanOff);
     const total = round2(subtotal - totalDiscount - pointsDiscount);
     if (total < 0) return err(res, 400, '应付金额不能为负');
     if (ptsUsed > 0) {
@@ -1419,7 +1517,11 @@ router.post(
     const cashDue = round2(total - depositApplied);
     if (member && isBalancePay(payMethod) && num(member.balance) < cashDue) return err(res, 400, '会员余额不足');
     if (!member && isBalancePay(payMethod)) return err(res, 400, '余额支付需先选择会员');
-    const pointsEarned = Math.floor(total);
+    // 赚分按会员等级倍率（第六批）；结账后按累计消费自动升级（只升不降）
+    const tiers = member ? await ensureMemberTiers(db, tid) : [];
+    const memberTierRow = member ? tiers.find((t) => t.name === member.tier && t.active) : undefined;
+    const memberMultiplier = memberTierRow ? num(memberTierRow.pointsMultiplier) : 1;
+    const pointsEarned = Math.floor(total * memberMultiplier);
     const result = await db.transaction(async (tx) => {
       let no = orderNo();
       for (let i = 0; i < 5; i++) {
@@ -1442,6 +1544,7 @@ router.post(
           staffCode,
           pointsUsed: ptsUsed,
           pointsEarned,
+          pointsRateOff: ptsUsed > 0 ? pointsPerYuanOff : null,
           total: String(total),
           payMethod: payMethod || 'cash',
           status: 'paid',
@@ -1473,14 +1576,20 @@ router.post(
         }
       }
       if (member) {
+        const newTotalSpent = round2(num(member.totalSpent) + total);
+        const newBalance = isBalancePay(payMethod) ? round2(num(member.balance) - cashDue) : num(member.balance);
         await tx
           .update(members)
           .set({
             points: Math.max(0, member.points - ptsUsed + pointsEarned),
-            balance: isBalancePay(payMethod) ? String(round2(num(member.balance) - cashDue)) : member.balance,
-            totalSpent: String(round2(num(member.totalSpent) + total)),
+            balance: String(newBalance),
+            totalSpent: String(newTotalSpent),
+            tier: upgradedTierName(tiers, member.tier, newTotalSpent),
           })
           .where(eq(members.id, member.id));
+        if (isBalancePay(payMethod) && cashDue > 0) {
+          await writeBalanceFlow(tx, tid, member.id, -cashDue, -cashDue, 0, newBalance, 'consume', `收银消费 · 订单 ${no}`);
+        }
       }
       if (memberCouponId) await markMemberCouponUsed(tx, String(memberCouponId), o.id);
       if (bookingId) {
@@ -1507,7 +1616,7 @@ router.post(
           remark: `${payMethod || 'cash'}收款${depositApplied > 0 ? ` · 订金抵扣 ${depositApplied}` : ''}${couponDiscount > 0 ? ` · 券抵扣 ${couponDiscount}` : ''}`,
         });
       }
-      return { orderNo: no, pointsEarned, total, cashDue, giftCoupons };
+      return { orderNo: no, pointsEarned, total, cashDue, giftCoupons, tierMultiplier: memberMultiplier, pointsPerYuanOff };
     });
     return res.status(201).json(result);
   }),
@@ -1537,14 +1646,19 @@ router.post(
       if (o.memberId) {
         const m = await tx.select().from(members).where(eq(members.id, o.memberId)).limit(1);
         if (m.length) {
+          const balBack = isBalancePay(o.payMethod || '') ? round2(num(o.total) - num(o.depositAmount)) : 0;
+          const newBal = round2(num(m[0].balance) + balBack);
           await tx
             .update(members)
             .set({
               points: Math.max(0, m[0].points + o.pointsUsed - o.pointsEarned),
-              balance: isBalancePay(o.payMethod || '') ? String(round2(num(m[0].balance) + num(o.total) - num(o.depositAmount))) : m[0].balance,
+              balance: isBalancePay(o.payMethod || '') ? String(newBal) : m[0].balance,
               totalSpent: String(Math.max(0, round2(num(m[0].totalSpent) - num(o.total)))),
             })
             .where(eq(members.id, o.memberId));
+          if (balBack > 0) {
+            await writeBalanceFlow(tx, tid, o.memberId, balBack, balBack, 0, newBal, 'refund', `订单作废退回余额 · ${o.orderNo}`);
+          }
         }
       }
       // 1. 反向冲流水：冲回本单收银时记的入账流水（余额支付的纯记账流水一并冲回）
@@ -1819,14 +1933,19 @@ router.post(
       if (o.memberId) {
         const m = await tx.select().from(members).where(eq(members.id, o.memberId)).limit(1);
         if (m.length) {
+          const balPay = isBalancePay(o.payMethod || '');
+          const newBal = balPay ? round2(num(m[0].balance) + cashRefund) : num(m[0].balance);
           await tx
             .update(members)
             .set({
               points: Math.max(0, m[0].points + pointsUsedBack - pointsEarnedBack),
-              balance: isBalancePay(o.payMethod || '') ? String(round2(num(m[0].balance) + cashRefund)) : m[0].balance,
+              balance: balPay ? String(newBal) : m[0].balance,
               totalSpent: String(Math.max(0, round2(num(m[0].totalSpent) - refundTotal))),
             })
             .where(eq(members.id, o.memberId));
+          if (balPay && cashRefund > 0) {
+            await writeBalanceFlow(tx, tid, o.memberId, cashRefund, cashRefund, 0, newBal, 'refund', `部分退货退款回充 · ${no}`);
+          }
         }
       }
       if (cashRefund > 0) {
@@ -1925,8 +2044,8 @@ router.post(
     if (!tid) return;
     const { name, phone, tier, referrerId } = req.body || {};
     if (!name || !phone) return err(res, 400, '请填写会员姓名和手机号');
-    const tiers = ['普通会员', '银卡会员', '金卡会员', '钻石会员'];
-    if (tier && !tiers.includes(tier)) return err(res, 400, '会员等级不正确');
+    const tierRows = await ensureMemberTiers(db, tid);
+    if (tier && !tierRows.some((t) => t.name === tier)) return err(res, 400, '会员等级不正确');
     const dup = await db.select().from(members).where(and(eq(members.tenantId, tid), eq(members.phone, phone))).limit(1);
     if (dup.length) return err(res, 400, '该手机号已注册会员');
     const { m, notes } = await db.transaction(async (tx) => {
@@ -1987,27 +2106,255 @@ router.post(
     if (!num(amount) || num(amount) <= 0) return err(res, 400, '充值金额不正确');
     const rows = await db.select().from(members).where(and(eq(members.id, req.params.id), eq(members.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该会员');
+    const amt = round2(num(amount));
+    // 充赠阶梯（第六批）：命中多档时取赠送额最高的一档，不叠加
+    const rules = await db
+      .select()
+      .from(memberRechargeRules)
+      .where(and(eq(memberRechargeRules.tenantId, tid), eq(memberRechargeRules.active, true)));
+    let gift = 0;
+    for (const r of rules) {
+      if (num(r.thresholdAmount) <= amt && num(r.giftAmount) > gift) gift = num(r.giftAmount);
+    }
     const [m] = await db.transaction(async (tx) => {
+      const newBal = round2(num(rows[0].balance) + amt + gift);
       const [updated] = await tx
         .update(members)
-        .set({ balance: String(round2(num(rows[0].balance) + num(amount))) })
+        .set({ balance: String(newBal) })
         .where(eq(members.id, req.params.id))
         .returning();
+      await writeBalanceFlow(tx, tid, updated.id, round2(amt + gift), amt, gift, newBal, 'recharge', gift > 0 ? `储值充值（本金 ${amt} + 赠送 ${gift}）` : '储值充值');
+      // 资金流水只记本金实收（赠送额是商户让利，不算现金收入）
       await postFlow(tx, {
         tenantId: tid,
         storeId: null,
         accountId: undefined,
         direction: 'in',
-        amount: round2(num(amount)),
+        amount: amt,
         category: '会员充值',
         sourceType: 'member_recharge',
         sourceId: updated.id,
         refLabel: updated.phone,
-        remark: `会员 ${updated.name} 充值`,
+        remark: `会员 ${updated.name} 充值${gift > 0 ? `（含赠送 ${gift} 元）` : ''}`,
       });
       return [updated];
     });
-    return res.json({ ...m, balance: num(m.balance), totalSpent: num(m.totalSpent) });
+    return res.json({ ...m, balance: num(m.balance), totalSpent: num(m.totalSpent), gift_amount: gift });
+  }),
+);
+
+/* ---------------- 会员等级 / 积分 / 充赠配置（第六批） ---------------- */
+const tierOut = (t: typeof memberTiers.$inferSelect) => ({
+  ...t,
+  threshold: num(t.threshold),
+  pointsMultiplier: num(t.pointsMultiplier),
+});
+
+router.get(
+  '/member-tiers',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await ensureMemberTiers(db, tid);
+    return res.json(rows.map(tierOut));
+  }),
+);
+
+router.post(
+  '/member-tiers',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const name = String(req.body?.name || '').trim();
+    const threshold = round2(Number(req.body?.threshold ?? NaN));
+    const multiplier = Number(req.body?.pointsMultiplier ?? NaN);
+    if (!name) return err(res, 400, '请填写等级名称');
+    if (!Number.isFinite(threshold) || threshold < 0) return err(res, 400, '成长值门槛不正确');
+    if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 100) return err(res, 400, '积分倍率不正确');
+    const tiers = await ensureMemberTiers(db, tid);
+    if (tiers.some((t) => t.name === name)) return err(res, 400, '等级名称已存在');
+    const [row] = await db
+      .insert(memberTiers)
+      .values({
+        tenantId: tid,
+        name,
+        threshold: String(threshold),
+        pointsMultiplier: String(multiplier),
+        sortOrder: Math.floor(Number(req.body?.sortOrder ?? tiers.length + 1)) || tiers.length + 1,
+        active: true,
+      })
+      .returning();
+    return res.status(201).json(tierOut(row));
+  }),
+);
+
+router.patch(
+  '/member-tiers/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(memberTiers).where(and(eq(memberTiers.id, req.params.id), eq(memberTiers.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '等级不存在');
+    const patch: Record<string, unknown> = {};
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name).trim();
+      if (!name) return err(res, 400, '等级名称不能为空');
+      const dup = await db.select().from(memberTiers).where(and(eq(memberTiers.tenantId, tid), eq(memberTiers.name, name)));
+      if (dup.length && dup[0].id !== req.params.id) return err(res, 400, '等级名称已存在');
+      patch.name = name;
+    }
+    if (req.body?.threshold !== undefined) {
+      const v = round2(Number(req.body.threshold));
+      if (!Number.isFinite(v) || v < 0) return err(res, 400, '成长值门槛不正确');
+      patch.threshold = String(v);
+    }
+    if (req.body?.pointsMultiplier !== undefined) {
+      const v = Number(req.body.pointsMultiplier);
+      if (!Number.isFinite(v) || v <= 0 || v > 100) return err(res, 400, '积分倍率不正确');
+      patch.pointsMultiplier = String(v);
+    }
+    if (req.body?.sortOrder !== undefined) patch.sortOrder = Math.floor(Number(req.body.sortOrder)) || 0;
+    if (req.body?.active !== undefined) patch.active = !!req.body.active;
+    const oldName = rows[0].name;
+    const [row] = await db.update(memberTiers).set(patch).where(eq(memberTiers.id, req.params.id)).returning();
+    // 改名同步会员档案（等级以名称关联）
+    if (patch.name && patch.name !== oldName) {
+      await db.update(members).set({ tier: String(patch.name) }).where(and(eq(members.tenantId, tid), eq(members.tier, oldName)));
+    }
+    return res.json(tierOut(row));
+  }),
+);
+
+router.delete(
+  '/member-tiers/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(memberTiers).where(and(eq(memberTiers.id, req.params.id), eq(memberTiers.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '等级不存在');
+    const tiers = await ensureMemberTiers(db, tid);
+    if (tiers.filter((t) => t.active).length <= 1 && rows[0].active) return err(res, 400, '至少保留一个启用的等级');
+    // 软删除：置停用；持有该等级的会员不自动降级，赚分倍率回退 1
+    await db.update(memberTiers).set({ active: false }).where(eq(memberTiers.id, req.params.id));
+    return res.json({ ok: true });
+  }),
+);
+
+router.get(
+  '/member-settings',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const pointsPerYuanOff = await getPointsPerYuanOff(db, tid);
+    return res.json({ points_per_yuan_off: pointsPerYuanOff });
+  }),
+);
+
+router.put(
+  '/member-settings',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const v = Math.floor(Number(req.body?.pointsPerYuanOff ?? req.body?.points_per_yuan_off ?? NaN));
+    if (!Number.isFinite(v) || v < 1 || v > 100000) return err(res, 400, '积分抵扣比例不正确（多少积分抵 1 元，1–100000）');
+    await setTenantSetting(db, tid, 'points_per_yuan_off', String(v));
+    return res.json({ points_per_yuan_off: v });
+  }),
+);
+
+const rechargeRuleOut = (r: typeof memberRechargeRules.$inferSelect) => ({
+  ...r,
+  thresholdAmount: num(r.thresholdAmount),
+  giftAmount: num(r.giftAmount),
+});
+
+router.get(
+  '/member-recharge-rules',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(memberRechargeRules).where(eq(memberRechargeRules.tenantId, tid)).orderBy(memberRechargeRules.thresholdAmount);
+    return res.json(rows.map(rechargeRuleOut));
+  }),
+);
+
+router.post(
+  '/member-recharge-rules',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const thresholdAmount = round2(Number(req.body?.thresholdAmount ?? NaN));
+    const giftAmount = round2(Number(req.body?.giftAmount ?? NaN));
+    if (!Number.isFinite(thresholdAmount) || thresholdAmount <= 0) return err(res, 400, '请填写充值门槛金额');
+    if (!Number.isFinite(giftAmount) || giftAmount <= 0) return err(res, 400, '请填写赠送金额');
+    const [row] = await db
+      .insert(memberRechargeRules)
+      .values({ tenantId: tid, thresholdAmount: String(thresholdAmount), giftAmount: String(giftAmount), active: true })
+      .returning();
+    return res.status(201).json(rechargeRuleOut(row));
+  }),
+);
+
+router.patch(
+  '/member-recharge-rules/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(memberRechargeRules).where(and(eq(memberRechargeRules.id, req.params.id), eq(memberRechargeRules.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '充赠规则不存在');
+    const patch: Record<string, unknown> = {};
+    if (req.body?.thresholdAmount !== undefined) {
+      const v = round2(Number(req.body.thresholdAmount));
+      if (!Number.isFinite(v) || v <= 0) return err(res, 400, '充值门槛金额不正确');
+      patch.thresholdAmount = String(v);
+    }
+    if (req.body?.giftAmount !== undefined) {
+      const v = round2(Number(req.body.giftAmount));
+      if (!Number.isFinite(v) || v <= 0) return err(res, 400, '赠送金额不正确');
+      patch.giftAmount = String(v);
+    }
+    if (req.body?.active !== undefined) patch.active = !!req.body.active;
+    const [row] = await db.update(memberRechargeRules).set(patch).where(eq(memberRechargeRules.id, req.params.id)).returning();
+    return res.json(rechargeRuleOut(row));
+  }),
+);
+
+router.delete(
+  '/member-recharge-rules/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(memberRechargeRules).where(and(eq(memberRechargeRules.id, req.params.id), eq(memberRechargeRules.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '充赠规则不存在');
+    await db.delete(memberRechargeRules).where(eq(memberRechargeRules.id, req.params.id));
+    return res.json({ ok: true });
+  }),
+);
+
+/* 会员余额流水（第六批：本金/赠送分开记账） */
+router.get(
+  '/members/:id/balance-flows',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db
+      .select()
+      .from(memberBalanceFlows)
+      .where(and(eq(memberBalanceFlows.tenantId, tid), eq(memberBalanceFlows.memberId, req.params.id)))
+      .orderBy(desc(memberBalanceFlows.createdAt))
+      .limit(200);
+    return res.json(rows.map((r) => ({ ...r, delta: num(r.delta), principal: num(r.principal), gift: num(r.gift), balanceAfter: num(r.balanceAfter) })));
   }),
 );
 /* 导入 / 模板 */
@@ -2079,7 +2426,8 @@ router.post(
     const errors: { row: number; reason: string }[] = [];
     let success = 0;
     const cats = ['手机', '平板', '配件', '穿戴设备', '服务', '其他'];
-    const tiers = ['普通会员', '银卡会员', '金卡会员', '钻石会员'];
+    const tierRows = await ensureMemberTiers(db, tid);
+    const tiers = tierRows.map((t) => t.name);
     for (let i = 1; i < rows.length; i++) {
       const r = rows[i];
       const rowNo = i + 1;

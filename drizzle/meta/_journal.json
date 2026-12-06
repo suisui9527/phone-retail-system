@@ -35,6 +35,20 @@
       "when": 1796547291791,
       "tag": "0004_batch5_cost_returns_invoice_red",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796547727292,
+      "tag": "0005_batch6_member_tiers",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796547818621,
+      "tag": "0006_batch6b_order_points_rate",
+      "breakpoints": true
     }
   ],
   "version": "7"

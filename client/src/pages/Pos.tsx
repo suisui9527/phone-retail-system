@@ -93,12 +93,15 @@ export default function PosPage(props: {
   const [bookingId, setBookingId] = useState('');
 
   const [checkingOut, setCheckingOut] = useState(false);
+  const [pointsRate, setPointsRate] = useState(100);
+  const [tierMults, setTierMults] = useState<Record<string, number>>({});
   const [success, setSuccess] = useState<{
     orderNo: string;
     pointsEarned: number;
     total: number;
     cashDue?: number;
     giftCoupons?: string[];
+    tierMultiplier?: number;
   } | null>(null);
 
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -142,6 +145,16 @@ export default function PosPage(props: {
       .staff()
       .then((s) => setStaffList(asArray<Staff>(s)))
       .catch(() => setStaffList([]));
+    // 积分抵扣比例 + 等级倍率（第六批配置）
+    api.memberSettings().then((s) => setPointsRate(s.points_per_yuan_off || 100)).catch(() => undefined);
+    api
+      .memberTiers()
+      .then((rows) => {
+        const m: Record<string, number> = {};
+        for (const t of rows) if (t.active) m[t.name] = t.pointsMultiplier;
+        setTierMults(m);
+      })
+      .catch(() => undefined);
   }, []);
   // 挂上会员后，拉取该会员可用的券与待提货订金预订
   useEffect(() => {
@@ -250,7 +263,8 @@ export default function PosPage(props: {
   const subtotal = cart.reduce((s, c) => s + c.price * c.qty, 0);
   const discountNum = Math.max(0, Number(discount) || 0);
   const pointsNum = Math.max(0, Math.floor(Number(pointsUsed) || 0));
-  const pointsOff = Math.floor(pointsNum / 100);
+  const pointsOff = Math.round((pointsNum / pointsRate) * 100) / 100;
+  const memberMult = member ? tierMults[member.tier || '普通会员'] ?? 1 : 1;
   const total = Math.max(0, subtotal - discountNum - pointsOff);
 
   const lookupMember = async () => {
@@ -328,6 +342,7 @@ export default function PosPage(props: {
         orderNo: res.orderNo,
         pointsEarned: res.pointsEarned ?? 0,
         total: res.total ?? total,
+        ...(typeof res.tierMultiplier === 'number' ? { tierMultiplier: res.tierMultiplier } : {}),
         ...(typeof res.cashDue === 'number' ? { cashDue: res.cashDue } : {}),
         ...(Array.isArray(res.giftCoupons) && res.giftCoupons.length > 0
           ? { giftCoupons: res.giftCoupons.map((g) => (typeof g === 'string' ? g : g.name || '')) }
@@ -508,7 +523,7 @@ export default function PosPage(props: {
               {member && (
                 <span className="small">
                   已挂会员：{member.name}（{member.tier || '普通会员'}）· 积分 {member.points || 0} · 余额{' '}
-                  {fmtMoney(member.balance)}
+                  {fmtMoney(member.balance)} · 赚分倍率 ×{memberMult} · {pointsRate} 积分抵 1 元
                 </span>
               )}
             </div>
@@ -547,13 +562,13 @@ export default function PosPage(props: {
                 />
               </div>
               <div className="field">
-                <label htmlFor="pos-points">积分抵现（100 积分 = ¥1）</label>
+                <label htmlFor="pos-points">积分抵现（{pointsRate} 积分 = ¥1）</label>
                 <input
                   id="pos-points"
                   className="input"
                   type="number"
                   min={0}
-                  step={100}
+                  step={pointsRate}
                   value={pointsUsed}
                   onChange={(e) => setPointsUsed(e.target.value)}
                   placeholder="0"
@@ -688,7 +703,10 @@ export default function PosPage(props: {
             <div className="big">✓ 结算完成</div>
             <div className="order-no">单号：{success.orderNo}</div>
             <p className="muted" style={{ lineHeight: 1.7 }}>
-              本次积分 +{success.pointsEarned}（消费 1 元积 1 分）
+              本次积分 +{success.pointsEarned}
+              {success.tierMultiplier && success.tierMultiplier !== 1
+                ? `（等级倍率 ×${success.tierMultiplier}）`
+                : '（消费 1 元积 1 分）'}
               <br />
               实收 {fmtMoney(success.total)}
               {typeof success.cashDue === 'number' && success.cashDue !== success.total && (

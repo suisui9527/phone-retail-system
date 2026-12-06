@@ -138,6 +138,7 @@ export const orders = pgTable('orders', {
   depositAmount: numeric('deposit_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 本单订金抵扣（元）
   pointsUsed: integer('points_used').default(0).notNull(),
   pointsEarned: integer('points_earned').default(0).notNull(),
+  pointsRateOff: integer('points_rate_off'), // 本单积分抵扣比例快照（多少积分抵 1 元，第六批）；空 = 历史订单按 100
   total: numeric('total', { precision: 12, scale: 2 }).default('0').notNull(),
   payMethod: varchar('pay_method', { length: 64 }),
   status: varchar('status', { length: 32 }).default('paid').notNull(), // paid | voided
@@ -216,6 +217,62 @@ export const members = pgTable(
   },
   (t) => [unique('members_tenant_phone_unique').on(t.tenantId, t.phone)],
 );
+
+/* 会员等级配置（第六批）：成长值 = 累计消费 totalSpent；结账后自动升、只升不降。
+ * points_multiplier = 赚分倍率（如 1.5 表示消费 1 元得 1.5 分，向下取整）。 */
+export const memberTiers = pgTable(
+  'member_tiers',
+  {
+    id: id(),
+    tenantId: tenantId().references(() => tenants.id),
+    name: varchar('name', { length: 64 }).notNull(),
+    threshold: numeric('threshold', { precision: 12, scale: 2 }).default('0').notNull(), // 成长值门槛（累计消费达到即升入）
+    pointsMultiplier: numeric('points_multiplier', { precision: 5, scale: 2 }).default('1').notNull(),
+    sortOrder: integer('sort_order').default(0).notNull(),
+    active: boolean('active').default(true).notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [unique('member_tiers_tenant_name_unique').on(t.tenantId, t.name)],
+);
+
+/* 商户级键值配置（第六批起）：如 points_per_yuan_off（积分抵扣：多少积分抵 1 元）、
+ * stale_days（库龄积压阈值天数，第八批）等。 */
+export const tenantSettings = pgTable(
+  'tenant_settings',
+  {
+    id: id(),
+    tenantId: tenantId().references(() => tenants.id),
+    key: varchar('key', { length: 64 }).notNull(),
+    value: text('value').notNull().default(''),
+    createdAt: createdAt(),
+  },
+  (t) => [unique('tenant_settings_tenant_key_unique').on(t.tenantId, t.key)],
+);
+
+/* 储值充值赠送阶梯（第六批）：充值达到 threshold_amount 时赠送 gift_amount；
+ * 多档命中时取赠送额最高的一档（不叠加）。 */
+export const memberRechargeRules = pgTable('member_recharge_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  thresholdAmount: numeric('threshold_amount', { precision: 12, scale: 2 }).notNull(),
+  giftAmount: numeric('gift_amount', { precision: 12, scale: 2 }).notNull(),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+/* 会员余额流水（第六批）：充值时本金/赠送分开记账；余额消费/退款也留痕。 */
+export const memberBalanceFlows = pgTable('member_balance_flows', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  memberId: uuid('member_id').notNull(),
+  delta: numeric('delta', { precision: 12, scale: 2 }).notNull(), // 余额变动（元，可负）
+  principal: numeric('principal', { precision: 12, scale: 2 }).default('0').notNull(), // 其中本金部分（元）
+  gift: numeric('gift', { precision: 12, scale: 2 }).default('0').notNull(), // 其中赠送部分（元）
+  balanceAfter: numeric('balance_after', { precision: 12, scale: 2 }).notNull(),
+  source: varchar('source', { length: 32 }).default('').notNull(), // recharge 充值 | consume 余额消费 | refund 退款回充 | adjust 调整
+  note: text('note').default('').notNull(),
+  createdAt: createdAt(),
+});
 
 export const stockMovements = pgTable('stock_movements', {
   id: id(),

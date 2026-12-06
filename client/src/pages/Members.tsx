@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import api, { apiRaw, asArray, fmtInt, fmtMoney, MEMBER_TIERS, type Member } from '../api';
+import api, { apiRaw, asArray, fmtInt, fmtMoney, MEMBER_TIERS, type Member, type MemberRechargeRule, type MemberTier } from '../api';
 import { Empty, Modal, useToast } from '../components/ui';
 import { dt, qs, str, SubTabs, Tag, Tbl, UploadPendingNote, type R } from './modShared';
 
@@ -16,7 +16,12 @@ export default function MembersPage() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Member | null>(null);
   const [recharging, setRecharging] = useState<Member | null>(null);
+  const [pointsRate, setPointsRate] = useState(100);
   const { toast, node: toastNode } = useToast();
+
+  useEffect(() => {
+    api.memberSettings().then((s) => setPointsRate(s.points_per_yuan_off || 100)).catch(() => undefined);
+  }, []);
 
   const load = useCallback(async (q: string) => {
     setLoading(true);
@@ -59,16 +64,18 @@ export default function MembersPage() {
           </>
         )}
       </div>
-      <p className="page-sub">消费 1 元积 1 分 · 100 积分抵 1 元</p>
+      <p className="page-sub">赚分按会员等级倍率 · {pointsRate} 积分抵 1 元 · 等级按累计消费自动升（只升不降）</p>
       <SubTabs
         cur={tab}
         onChange={setTab}
         tabs={[
           { key: 'members', label: '会员列表' },
           { key: 'certs', label: '认证申请' },
+          { key: 'config', label: '等级与积分配置' },
         ]}
       />
       {tab === 'certs' && <MemberCertsSection toast={toast} />}
+      {tab === 'config' && <MemberConfigSection toast={toast} />}
       {tab === 'members' && (
         <>
       {error && <div className="error-box">{error}</div>}
@@ -143,9 +150,9 @@ export default function MembersPage() {
         <RechargeForm
           member={recharging}
           onClose={() => setRecharging(null)}
-          onSaved={() => {
+          onSaved={(gift) => {
             setRecharging(null);
-            toast('充值成功');
+            toast(gift > 0 ? `充值成功，赠送 ${fmtMoney(gift)} 已到账` : '充值成功');
             void load(search.trim());
           }}
         />
@@ -440,8 +447,19 @@ function MemberForm(props: {
   const [name, setName] = useState(props.initial?.name || '');
   const [phone, setPhone] = useState(props.initial?.phone || '');
   const [tier, setTier] = useState(props.initial?.tier || MEMBER_TIERS[0]);
+  const [tierNames, setTierNames] = useState<string[]>([...MEMBER_TIERS]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api
+      .memberTiers()
+      .then((rows) => {
+        const names = rows.filter((t) => t.active).map((t) => t.name);
+        if (names.length) setTierNames(names);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -477,7 +495,7 @@ function MemberForm(props: {
         <div className="field">
           <label htmlFor="mf-tier">等级</label>
           <select id="mf-tier" className="select" value={tier} onChange={(e) => setTier(e.target.value)}>
-            {MEMBER_TIERS.map((t) => (
+            {tierNames.map((t) => (
               <option key={t} value={t}>{t}</option>
             ))}
           </select>
@@ -493,10 +511,19 @@ function MemberForm(props: {
   );
 }
 
-function RechargeForm(props: { member: Member; onClose: () => void; onSaved: () => void }) {
+function RechargeForm(props: { member: Member; onClose: () => void; onSaved: (gift: number) => void }) {
   const [amount, setAmount] = useState('');
+  const [rules, setRules] = useState<MemberRechargeRule[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.memberRechargeRules().then((rows) => setRules(rows.filter((r) => r.active))).catch(() => undefined);
+  }, []);
+
+  const amt = Number(amount) || 0;
+  let giftPreview = 0;
+  for (const r of rules) if (r.thresholdAmount <= amt && r.giftAmount > giftPreview) giftPreview = r.giftAmount;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -508,8 +535,8 @@ function RechargeForm(props: { member: Member; onClose: () => void; onSaved: () 
     setBusy(true);
     setError('');
     try {
-      await api.rechargeMember(props.member.id, n);
-      props.onSaved();
+      const r = await api.rechargeMember(props.member.id, n);
+      props.onSaved(r.gift_amount || 0);
     } catch (err) {
       setError(err instanceof Error ? err.message : '充值失败');
     } finally {
@@ -537,6 +564,12 @@ function RechargeForm(props: { member: Member; onClose: () => void; onSaved: () 
             placeholder="如：100"
           />
         </div>
+        {rules.length > 0 && (
+          <p className="muted small" style={{ marginTop: 0 }}>
+            充赠活动：{rules.map((r) => `充 ${fmtMoney(r.thresholdAmount)} 送 ${fmtMoney(r.giftAmount)}`).join(' · ')}
+            {giftPreview > 0 && <span className="bold">　本次赠送 {fmtMoney(giftPreview)}</span>}
+          </p>
+        )}
         <div className="form-actions">
           <button className="btn" type="button" onClick={props.onClose}>取消</button>
           <button className="btn btn-red" type="submit" disabled={busy}>
@@ -545,5 +578,224 @@ function RechargeForm(props: { member: Member; onClose: () => void; onSaved: () 
         </div>
       </form>
     </Modal>
+  );
+}
+
+/* ---------------- 等级与积分配置（第六批） ---------------- */
+
+function MemberConfigSection(props: { toast: (m: string) => void }) {
+  const [tiers, setTiers] = useState<MemberTier[]>([]);
+  const [rules, setRules] = useState<MemberRechargeRule[]>([]);
+  const [rate, setRate] = useState('100');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [newTier, setNewTier] = useState({ name: '', threshold: '', multiplier: '1' });
+  const [newRule, setNewRule] = useState({ thresholdAmount: '', giftAmount: '' });
+  const [edits, setEdits] = useState<Record<string, { threshold: string; multiplier: string }>>({});
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const [t, r, s] = await Promise.all([api.memberTiers(), api.memberRechargeRules(), api.memberSettings()]);
+      setTiers(t);
+      setRules(r);
+      setRate(String(s.points_per_yuan_off || 100));
+      const e: Record<string, { threshold: string; multiplier: string }> = {};
+      for (const x of t) e[x.id] = { threshold: String(x.threshold), multiplier: String(x.pointsMultiplier) };
+      setEdits(e);
+    } catch (e2) {
+      setError(errMsg(e2));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const saveTier = async (t: MemberTier) => {
+    const ed = edits[t.id];
+    if (!ed) return;
+    try {
+      await api.updateMemberTier(t.id, { threshold: Number(ed.threshold), pointsMultiplier: Number(ed.multiplier) });
+      props.toast('等级已保存');
+      await load();
+    } catch (e) {
+      props.toast(errMsg(e));
+    }
+  };
+
+  const addTier = async () => {
+    if (!newTier.name.trim()) {
+      props.toast('请填写等级名称');
+      return;
+    }
+    try {
+      await api.createMemberTier({
+        name: newTier.name.trim(),
+        threshold: Number(newTier.threshold) || 0,
+        pointsMultiplier: Number(newTier.multiplier) || 1,
+      });
+      setNewTier({ name: '', threshold: '', multiplier: '1' });
+      props.toast('等级已新增');
+      await load();
+    } catch (e) {
+      props.toast(errMsg(e));
+    }
+  };
+
+  const saveRate = async () => {
+    try {
+      const r = await api.saveMemberSettings(Number(rate));
+      setRate(String(r.points_per_yuan_off));
+      props.toast('积分抵扣比例已保存');
+    } catch (e) {
+      props.toast(errMsg(e));
+    }
+  };
+
+  const addRule = async () => {
+    try {
+      await api.createMemberRechargeRule({ thresholdAmount: Number(newRule.thresholdAmount), giftAmount: Number(newRule.giftAmount) });
+      setNewRule({ thresholdAmount: '', giftAmount: '' });
+      props.toast('充赠阶梯已新增');
+      await load();
+    } catch (e) {
+      props.toast(errMsg(e));
+    }
+  };
+
+  if (loading) return <div className="empty">正在加载配置…</div>;
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <h2 className="section-title">会员等级（成长值 = 累计消费，自动升、只升不降）</h2>
+      <div className="table-wrap">
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th>等级名称</th>
+              <th className="num">成长值门槛（累计消费 ¥）</th>
+              <th className="num">积分倍率（消费 1 元得多少分）</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tiers.map((t) => (
+              <tr key={t.id}>
+                <td className="bold">{t.name}</td>
+                <td className="num">
+                  <input
+                    className="input"
+                    style={{ width: 120, display: 'inline-block' }}
+                    type="number"
+                    min={0}
+                    value={edits[t.id]?.threshold ?? ''}
+                    onChange={(e) => setEdits({ ...edits, [t.id]: { ...(edits[t.id] || { multiplier: '1' }), threshold: e.target.value } })}
+                  />
+                </td>
+                <td className="num">
+                  <input
+                    className="input"
+                    style={{ width: 90, display: 'inline-block' }}
+                    type="number"
+                    min={0}
+                    step="0.1"
+                    value={edits[t.id]?.multiplier ?? ''}
+                    onChange={(e) => setEdits({ ...edits, [t.id]: { ...(edits[t.id] || { threshold: '0' }), multiplier: e.target.value } })}
+                  />
+                </td>
+                <td>{t.active ? <Tag text="启用" tone="green" /> : <Tag text="停用" />}</td>
+                <td>
+                  <button className="btn btn-sm" type="button" onClick={() => void saveTier(t)}>保存</button>{' '}
+                  {t.active ? (
+                    <button
+                      className="btn btn-sm"
+                      type="button"
+                      onClick={() => void api.deleteMemberTier(t.id).then(() => load()).catch((e) => props.toast(errMsg(e)))}
+                    >
+                      停用
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-sm"
+                      type="button"
+                      onClick={() => void api.updateMemberTier(t.id, { active: true }).then(() => load()).catch((e) => props.toast(errMsg(e)))}
+                    >
+                      启用
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="inline-row" style={{ gap: 8, margin: '10px 0 20px' }}>
+        <input className="input" style={{ maxWidth: 160 }} placeholder="新等级名称" value={newTier.name} onChange={(e) => setNewTier({ ...newTier, name: e.target.value })} />
+        <input className="input" style={{ maxWidth: 150 }} type="number" min={0} placeholder="成长值门槛" value={newTier.threshold} onChange={(e) => setNewTier({ ...newTier, threshold: e.target.value })} />
+        <input className="input" style={{ maxWidth: 110 }} type="number" min={0} step="0.1" placeholder="积分倍率" value={newTier.multiplier} onChange={(e) => setNewTier({ ...newTier, multiplier: e.target.value })} />
+        <button className="btn btn-red btn-sm" type="button" onClick={() => void addTier()}>新增等级</button>
+      </div>
+
+      <h2 className="section-title">积分抵扣</h2>
+      <div className="inline-row" style={{ gap: 8, marginBottom: 20 }}>
+        <input className="input" style={{ maxWidth: 120 }} type="number" min={1} value={rate} onChange={(e) => setRate(e.target.value)} />
+        <span>积分抵 1 元</span>
+        <button className="btn btn-sm" type="button" onClick={() => void saveRate()}>保存</button>
+        <span className="muted small">新比例只影响之后的订单，已结账订单按当时比例入账。</span>
+      </div>
+
+      <h2 className="section-title">储值充赠阶梯（命中多档取赠送最高一档）</h2>
+      {rules.length === 0 ? (
+        <Empty text="暂无充赠阶梯。" />
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th className="num">充值满（¥）</th>
+                <th className="num">赠送（¥）</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rules.map((r) => (
+                <tr key={r.id}>
+                  <td className="num">{fmtMoney(r.thresholdAmount)}</td>
+                  <td className="num">{fmtMoney(r.giftAmount)}</td>
+                  <td>{r.active ? <Tag text="启用" tone="green" /> : <Tag text="停用" />}</td>
+                  <td>
+                    <button
+                      className="btn btn-sm"
+                      type="button"
+                      onClick={() => void api.updateMemberRechargeRule(r.id, { active: !r.active }).then(() => load()).catch((e) => props.toast(errMsg(e)))}
+                    >
+                      {r.active ? '停用' : '启用'}
+                    </button>{' '}
+                    <button
+                      className="btn btn-sm"
+                      type="button"
+                      onClick={() => void api.deleteMemberRechargeRule(r.id).then(() => load()).catch((e) => props.toast(errMsg(e)))}
+                    >
+                      删除
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="inline-row" style={{ gap: 8, marginTop: 10 }}>
+        <input className="input" style={{ maxWidth: 150 }} type="number" min={0} placeholder="充值满（元）" value={newRule.thresholdAmount} onChange={(e) => setNewRule({ ...newRule, thresholdAmount: e.target.value })} />
+        <input className="input" style={{ maxWidth: 150 }} type="number" min={0} placeholder="赠送（元）" value={newRule.giftAmount} onChange={(e) => setNewRule({ ...newRule, giftAmount: e.target.value })} />
+        <button className="btn btn-red btn-sm" type="button" onClick={() => void addRule()}>新增阶梯</button>
+      </div>
+    </div>
   );
 }

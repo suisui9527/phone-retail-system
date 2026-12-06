@@ -1,0 +1,1 @@
+ALTER TABLE "orders" ADD COLUMN "points_rate_off" integer;
