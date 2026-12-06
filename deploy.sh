@@ -151,6 +151,11 @@ drizzle/0007_batch7_roles_regions_accounts.sql
 drizzle/0008_batch8_docs_inventory.sql
 drizzle/0009_batch10_carrier_recon_prepaid.sql
 drizzle/0010_batch11_doc_edit_void.sql
+drizzle/0011_carrier_store_scope.sql
+drizzle/0012_batch12_carrier_payroll.sql
+drizzle/0013_batch13_target_operator.sql
+drizzle/0014_batch14_warehouse_returns.sql
+drizzle/0015_rent_rule_threshold_metric.sql
 drizzle/meta/0002_snapshot.json
 drizzle/meta/0003_snapshot.json
 drizzle/meta/0004_snapshot.json
@@ -160,6 +165,11 @@ drizzle/meta/0007_snapshot.json
 drizzle/meta/0008_snapshot.json
 drizzle/meta/0009_snapshot.json
 drizzle/meta/0010_snapshot.json
+drizzle/meta/0011_snapshot.json
+drizzle/meta/0012_snapshot.json
+drizzle/meta/0013_snapshot.json
+drizzle/meta/0014_snapshot.json
+drizzle/meta/0015_snapshot.json
 drizzle/meta/_journal.json
 package-lock.json
 package.json

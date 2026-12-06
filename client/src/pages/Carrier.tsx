@@ -10,6 +10,55 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : '操作失败';
 }
 
+/* 使用范围：门店多选（第十二批）。不选 = 全部门店通用。 */
+function StoreScopePicker(props: { stores: R[]; value: string[]; onChange: (v: string[]) => void }) {
+  const toggle = (id: string) => {
+    props.onChange(props.value.includes(id) ? props.value.filter((x) => x !== id) : [...props.value, id]);
+  };
+  return (
+    <div style={{ border: '1px solid var(--border, #ddd)', borderRadius: 6, padding: '6px 10px', maxHeight: 130, overflowY: 'auto' }}>
+      {props.stores.length === 0 && <span className="muted small">门店加载中…</span>}
+      {props.stores.map((st) => (
+        <label key={str(st, 'id')} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 14, cursor: 'pointer' }}>
+          <input type="checkbox" checked={props.value.includes(str(st, 'id'))} onChange={() => toggle(str(st, 'id'))} />
+          {str(st, 'name')}
+        </label>
+      ))}
+      <div className="muted small" style={{ marginTop: 4 }}>
+        {props.value.length === 0 ? '未选择 = 全部门店通用' : `已选 ${props.value.length} 家门店`}
+      </div>
+    </div>
+  );
+}
+
+function useStores(): R[] {
+  const [stores, setStores] = useState<R[]>([]);
+  useEffect(() => {
+    void apiRaw.get<R>('/api/stores').then((r) => setStores(arrOf(r, 'stores'))).catch(() => setStores([]));
+  }, []);
+  return stores;
+}
+
+/** 业务类型（carrier_configs kind=biztype 配置驱动，与设置界面同一数据源）。 */
+function useBizTypes(): R[] {
+  const [list, setList] = useState<R[]>([]);
+  useEffect(() => {
+    void apiRaw.get<R>('/api/carrier/list-carrier-biztypes').then((r) => setList(arrOf(r, 'biztypes'))).catch(() => setList([]));
+  }, []);
+  return list;
+}
+
+const OPERATOR_OPTIONS = ['移动', '联通', '电信', '广电'];
+
+/** 规则/方案的使用范围文案：门店名列表或「全部门店」。 */
+function scopeText(r: R): string {
+  const names = (r.scope_store_names as unknown[] | undefined) ?? [];
+  if (Array.isArray(names) && names.length) return names.map((x) => String(x)).join('、');
+  const ids = (r.scope_store_ids as unknown[] | undefined) ?? [];
+  if (Array.isArray(ids) && ids.length) return `${ids.length} 家门店`;
+  return '全部门店';
+}
+
 export default function CarrierPage(props: { storeId: string; toast: (m: string) => void }) {
   const [tab, setTab] = useState('orders');
   return (
@@ -23,6 +72,8 @@ export default function CarrierPage(props: { storeId: string; toast: (m: string)
           { key: 'orders', label: '业务单' },
           { key: 'plans', label: '套餐与渠道' },
           { key: 'commission', label: '佣金与达量' },
+          { key: 'board', label: '任务跟进' },
+          { key: 'payroll', label: '工资明细' },
           { key: 'recon', label: '逐单对账' },
           { key: 'prepaid', label: '预存款台账' },
           { key: 'settlements', label: '月度结算' },
@@ -33,6 +84,8 @@ export default function CarrierPage(props: { storeId: string; toast: (m: string)
       {tab === 'orders' && <OrdersSection storeId={props.storeId} toast={props.toast} />}
       {tab === 'plans' && <PlansSection toast={props.toast} />}
       {tab === 'commission' && <CommissionSection toast={props.toast} />}
+      {tab === 'board' && <TaskBoardSection toast={props.toast} />}
+      {tab === 'payroll' && <PayrollSection toast={props.toast} />}
       {tab === 'recon' && <ReconSection toast={props.toast} />}
       {tab === 'prepaid' && <PrepaidSection toast={props.toast} />}
       {tab === 'settlements' && <SettlementsSection toast={props.toast} />}
@@ -247,32 +300,77 @@ function CarrierOrderEditForm(props: { order: R; onClose: () => void; onSaved: (
 }
 
 function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () => void }) {
-  const [storeId] = useState(props.storeId !== 'all' ? props.storeId : '');
+  const stores = useStores();
+  const bizTypes = useBizTypes();
+  const bizOptions = bizTypes.filter((c) => c.active !== false).map((c) => str(c, 'name')).filter(Boolean);
+  const [storeId, setStoreId] = useState(props.storeId !== 'all' ? props.storeId : '');
   const [operatorName, setOperatorName] = useState('移动');
-  const [bizType, setBizType] = useState('新办卡');
+  const [bizType, setBizType] = useState('');
+  const effBizType = bizType || bizOptions[0] || '';
   const [planName, setPlanName] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [idCard, setIdCard] = useState('');
-  const [workerNo, setWorkerNo] = useState('');
+  const [workerId, setWorkerId] = useState('');
+  const [schemeId, setSchemeId] = useState('');
+  const [workers, setWorkers] = useState<R[]>([]);
+  const [schemes, setSchemes] = useState<R[]>([]);
   const [amount, setAmount] = useState('');
   const [commission, setCommission] = useState('');
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void apiRaw.get<R>('/api/carrier/list-carrier-worker-nos')
+      .then((r) => setWorkers(arrOf(r, 'workers', 'worker_nos', 'workerNos').filter((w) => w.active !== false)))
+      .catch(() => setWorkers([]));
+    void apiRaw.get<R>('/api/carrier/list-carrier-schemes')
+      .then((r) => setSchemes(arrOf(r, 'schemes').filter((sc) => sc.active !== false)))
+      .catch(() => setSchemes([]));
+  }, []);
+  const workerOptions = workers.filter((w) => !str(w, 'operator_name', 'operatorName') || str(w, 'operator_name', 'operatorName') === operatorName);
+  const selectedWorker = workers.find((w) => str(w, 'id') === workerId);
+  const pickWorker = (id: string) => {
+    setWorkerId(id);
+    const w = workers.find((x) => str(x, 'id') === id);
+    const ws = w ? str(w, 'store_id', 'storeId') : '';
+    if (ws) setStoreId(ws); // 选工号自动带出归属门店
+    setSchemeId('');
+  };
+  const schemeOptions = schemes.filter((sc) => {
+    if (!storeId) return true;
+    const ids = (sc.scope_store_ids as unknown[] | undefined) ?? [];
+    if (Array.isArray(ids) && ids.length) return ids.map((x) => String(x)).includes(storeId);
+    const scope = str(sc, 'scope') || 'all';
+    if (scope === 'store') return str(sc, 'store_id', 'storeId') === storeId;
+    if (scope === 'worker') return !!selectedWorker && str(sc, 'worker_no', 'workerNo') === str(selectedWorker, 'worker_no', 'workerNo');
+    return true;
+  });
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const n = Number(amount);
+    if (!workerId || !selectedWorker) {
+      setError('请选择办理工号（工号需先在「套餐与渠道 → 工号登记」中登记）');
+      return;
+    }
+    if (!str(selectedWorker, 'store_id', 'storeId')) {
+      setError('该工号尚未登记归属门店，请先在「工号登记」中补齐归属后再办单');
+      return;
+    }
     if (!storeId) {
-      setError('请先选择一家门店');
+      setError('请选择门店');
+      return;
+    }
+    if (!effBizType) {
+      setError('暂无可用业务类型，请先在「套餐与渠道 → 业务类型」中添加');
       return;
     }
     if (!customerName.trim() || !customerPhone.trim()) {
       setError('请填写客户姓名与电话');
       return;
     }
-    if (!idCard.trim() || !workerNo.trim()) {
-      setError('请填写身份证号与办理工号');
+    if (!idCard.trim()) {
+      setError('请填写身份证号');
       return;
     }
     if (!Number.isFinite(n) || n <= 0) {
@@ -283,9 +381,10 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
     setError('');
     try {
       await apiRaw.post('/api/carrier/create-carrier-order', {
-        storeId, operatorName, bizType, planName: planName.trim() || undefined,
+        storeId, operatorName, bizType: effBizType, planName: planName.trim() || undefined,
         customerName: customerName.trim(), customerPhone: customerPhone.trim(), idCard: idCard.trim(),
-        workerNo: workerNo.trim(), amountYuan: n,
+        workerId, ...(schemeId ? { schemeId } : {}),
+        amountYuan: n,
         ...(commission ? { commissionYuan: Number(commission) } : {}),
         note: note.trim() || undefined,
       });
@@ -303,7 +402,7 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
         <div className="form-grid">
           <div className="field">
             <label>运营商 *</label>
-            <select className="select" value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+            <select className="select" value={operatorName} onChange={(e) => { setOperatorName(e.target.value); setWorkerId(''); setSchemeId(''); }}>
               {['移动', '联通', '电信', '广电'].map((o) => (
                 <option key={o} value={o}>{o}</option>
               ))}
@@ -311,9 +410,35 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
           </div>
           <div className="field">
             <label>业务类型 *</label>
-            <select className="select" value={bizType} onChange={(e) => setBizType(e.target.value)}>
-              {['新办卡', '合约机', '套餐变更', '话费充值', '宽带'].map((b) => (
+            <select className="select" value={effBizType} onChange={(e) => setBizType(e.target.value)}>
+              {bizOptions.length === 0 && <option value="">暂无可用业务类型</option>}
+              {bizOptions.map((b) => (
                 <option key={b} value={b}>{b}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>办理工号 *（选工号自动带出归属门店）</label>
+            <select className="select" value={workerId} onChange={(e) => pickWorker(e.target.value)}>
+              <option value="">请选择工号</option>
+              {workerOptions.map((w) => {
+                const ws = str(w, 'store_id', 'storeId');
+                return (
+                  <option key={str(w, 'id')} value={str(w, 'id')} disabled={!ws}>
+                    {str(w, 'worker_no', 'workerNo')} · {str(w, 'staff_name', 'staffName') || '未填姓名'} · {str(w, 'store_name', 'storeName') || (ws ? '' : '待补归属，不能办单')}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+          <div className="field">
+            <label>门店 *（默认工号归属店，可改选）</label>
+            <select className="select" value={storeId} onChange={(e) => { setStoreId(e.target.value); setSchemeId(''); }}>
+              <option value="">请选择门店</option>
+              {stores.map((st) => (
+                <option key={str(st, 'id')} value={str(st, 'id')}>{str(st, 'name')}</option>
               ))}
             </select>
           </div>
@@ -334,8 +459,13 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
             <input className="input" value={idCard} onChange={(e) => setIdCard(e.target.value)} />
           </div>
           <div className="field">
-            <label>办理工号 *</label>
-            <input className="input" value={workerNo} onChange={(e) => setWorkerNo(e.target.value)} />
+            <label>佣金方案（只列本店可用）</label>
+            <select className="select" value={schemeId} onChange={(e) => setSchemeId(e.target.value)}>
+              <option value="">不选方案（按通用规则）</option>
+              {schemeOptions.map((sc) => (
+                <option key={str(sc, 'id')} value={str(sc, 'id')}>{str(sc, 'name')}</option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="form-grid">
@@ -349,7 +479,7 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
           </div>
         </div>
         <div className="field">
-          <label>佣金（元，不填按规则自动算）</label>
+          <label>佣金（元，不填按本店规则自动算）</label>
           <input className="input" type="number" min={0} step="0.01" value={commission} onChange={(e) => setCommission(e.target.value)} />
         </div>
         <div className="field">
@@ -372,26 +502,32 @@ function PlansSection(_props: { toast: (m: string) => void }) {
   const [channels, setChannels] = useState<R[]>([]);
   const [workerNos, setWorkerNos] = useState<R[]>([]);
   const [configs, setConfigs] = useState<R[]>([]);
+  const [bizTypes, setBizTypes] = useState<R[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showPlan, setShowPlan] = useState(false);
   const [showChannel, setShowChannel] = useState(false);
   const [showWorker, setShowWorker] = useState(false);
+  const [editWorker, setEditWorker] = useState<R | null>(null);
+  const [showBizType, setShowBizType] = useState(false);
+  const [editBizType, setEditBizType] = useState<R | null>(null);
   const { toast, node: toastNode } = useToast();
   const load = async () => {
     setLoading(true);
     setError('');
     try {
-      const [p, c, w, g] = await Promise.all([
+      const [p, c, w, g, bt] = await Promise.all([
         apiRaw.get<R>('/api/carrier/list-carrier-plans'),
         apiRaw.get<R>('/api/carrier/list-carrier-channels'),
         apiRaw.get<R>('/api/carrier/list-carrier-worker-nos'),
         apiRaw.get<R>('/api/carrier/list-carrier-configs'),
+        apiRaw.get<R>('/api/carrier/list-carrier-biztypes'),
       ]);
       setPlans(arrOf(p, 'plans'));
       setChannels(arrOf(c, 'channels'));
-      setWorkerNos(arrOf(w, 'worker_nos', 'workerNos'));
+      setWorkerNos(arrOf(w, 'workers', 'worker_nos', 'workerNos'));
       setConfigs(arrOf(g, 'configs'));
+      setBizTypes(arrOf(bt, 'biztypes'));
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -402,6 +538,18 @@ function PlansSection(_props: { toast: (m: string) => void }) {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  const toggleBizType = async (r: R) => {
+    const next = r.active === false;
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-config', {
+        id: str(r, 'id'), kind: 'biztype', name: str(r, 'name'), active: next,
+      });
+      toast(next ? '业务类型已启用' : '业务类型已停用，办单将不再可选');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
   return (
     <div>
       {error && <div className="error-box">{error}</div>}
@@ -452,11 +600,50 @@ function PlansSection(_props: { toast: (m: string) => void }) {
           { label: '工号', render: (r) => <span className="bold">{str(r, 'worker_no', 'workerNo')}</span> },
           { label: '员工', render: (r) => str(r, 'staff_name', 'staffName') || '—' },
           { label: '运营商', render: (r) => str(r, 'operator_name', 'operatorName') || '—' },
+          {
+            label: '归属门店',
+            render: (r) =>
+              str(r, 'store_id', 'storeId') ? (
+                str(r, 'store_name', 'storeName') || '—'
+              ) : (
+                <Tag text="待补归属" tone="red" />
+              ),
+          },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
+          {
+            label: '操作',
+            render: (r) => (
+              <button className="btn btn-sm" type="button" onClick={() => setEditWorker(r)}>编辑 / 改挂门店</button>
+            ),
+          },
         ]}
         rows={workerNos}
       />
-      <p className="muted small">业务配置（运营商 / 业务类型）：{configs.map((c) => str(c, 'name')).join('、') || '暂无'}</p>
+      <p className="muted small">工号必须归属门店：办业务时选工号会自动带出归属门店；员工调店在这里改挂门店即可，历史业务单不受影响。标「待补归属」的工号暂时不能办单。</p>
+      <div className="toolbar" style={{ marginTop: 8 }}>
+        <h2 className="section-title" style={{ margin: 0 }}>业务类型（自定义）</h2>
+        <div className="spacer" />
+        <button className="btn btn-sm" type="button" onClick={() => setShowBizType(true)}>新增业务类型</button>
+      </div>
+      <Tbl
+        loading={loading}
+        emptyText="暂无业务类型。"
+        cols={[
+          { label: '业务类型', render: (r) => <span className="bold">{str(r, 'name')}</span> },
+          { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
+          {
+            label: '操作',
+            render: (r) => (
+              <span style={{ display: 'inline-flex', gap: 6 }}>
+                <button className="btn btn-sm" type="button" onClick={() => setEditBizType(r)}>编辑</button>
+                <button className="btn btn-sm" type="button" onClick={() => void toggleBizType(r)}>{r.active === false ? '启用' : '停用'}</button>
+              </span>
+            ),
+          },
+        ]}
+        rows={bizTypes}
+      />
+      <p className="muted small">业务类型自己添加、自己维护：办单、套餐、佣金规则、提成标准都从这份列表选；停用后办单不再可选，历史业务单不受影响。运营商配置：{configs.filter((c) => str(c, 'kind') === 'operator').map((c) => str(c, 'name')).join('、') || '暂无'}</p>
       {showPlan && (
         <PlanForm
           onClose={() => setShowPlan(false)}
@@ -487,14 +674,49 @@ function PlansSection(_props: { toast: (m: string) => void }) {
           }}
         />
       )}
+      {editWorker && (
+        <WorkerNoForm
+          initial={editWorker}
+          onClose={() => setEditWorker(null)}
+          onSaved={async () => {
+            setEditWorker(null);
+            toast('工号已保存');
+            await load();
+          }}
+        />
+      )}
+      {showBizType && (
+        <BizTypeForm
+          onClose={() => setShowBizType(false)}
+          onSaved={async () => {
+            setShowBizType(false);
+            toast('业务类型已保存');
+            await load();
+          }}
+        />
+      )}
+      {editBizType && (
+        <BizTypeForm
+          initial={editBizType}
+          onClose={() => setEditBizType(null)}
+          onSaved={async () => {
+            setEditBizType(null);
+            toast('业务类型已保存');
+            await load();
+          }}
+        />
+      )}
       {toastNode}
     </div>
   );
 }
 
 function PlanForm(props: { onClose: () => void; onSaved: () => void }) {
+  const bizTypes = useBizTypes();
+  const bizOptions = bizTypes.filter((c) => c.active !== false).map((c) => str(c, 'name')).filter(Boolean);
   const [operatorName, setOperatorName] = useState('移动');
-  const [bizType, setBizType] = useState('新办卡');
+  const [bizType, setBizType] = useState('');
+  const effBizType = bizType || bizOptions[0] || '';
   const [name, setName] = useState('');
   const [price, setPrice] = useState('');
   const [note, setNote] = useState('');
@@ -510,7 +732,7 @@ function PlanForm(props: { onClose: () => void; onSaved: () => void }) {
     setError('');
     try {
       await apiRaw.post('/api/carrier/save-carrier-plan', {
-        operatorName, bizType, name: name.trim(),
+        operatorName, bizType: effBizType, name: name.trim(),
         priceYuan: Number(price) || 0, note: note.trim() || undefined, active: true,
       });
       props.onSaved();
@@ -535,7 +757,12 @@ function PlanForm(props: { onClose: () => void; onSaved: () => void }) {
           </div>
           <div className="field">
             <label>业务类型</label>
-            <input className="input" value={bizType} onChange={(e) => setBizType(e.target.value)} />
+            <select className="select" value={effBizType} onChange={(e) => setBizType(e.target.value)}>
+              {bizOptions.length === 0 && <option value="">暂无可用业务类型</option>}
+              {bizOptions.map((b) => (
+                <option key={b} value={b}>{b}</option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="field">
@@ -636,10 +863,13 @@ function ChannelForm(props: { onClose: () => void; onSaved: () => void }) {
   );
 }
 
-function WorkerNoForm(props: { onClose: () => void; onSaved: () => void }) {
-  const [workerNo, setWorkerNo] = useState('');
-  const [staffName, setStaffName] = useState('');
-  const [operatorName, setOperatorName] = useState('移动');
+function WorkerNoForm(props: { initial?: R; onClose: () => void; onSaved: () => void }) {
+  const init = props.initial;
+  const stores = useStores();
+  const [workerNo, setWorkerNo] = useState(init ? str(init, 'worker_no', 'workerNo') : '');
+  const [staffName, setStaffName] = useState(init ? str(init, 'staff_name', 'staffName') : '');
+  const [operatorName, setOperatorName] = useState(init ? str(init, 'operator_name', 'operatorName') || '移动' : '移动');
+  const [storeId, setStoreId] = useState(init ? str(init, 'store_id', 'storeId') : '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
@@ -648,11 +878,17 @@ function WorkerNoForm(props: { onClose: () => void; onSaved: () => void }) {
       setError('请填写工号与员工姓名');
       return;
     }
+    if (!storeId) {
+      setError('请选择归属门店：工号必须挂在一家门店下');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
       await apiRaw.post('/api/carrier/save-carrier-worker-no', {
-        workerNo: workerNo.trim(), staffName: staffName.trim(), operatorName, active: true,
+        ...(init ? { id: str(init, 'id') } : {}),
+        workerNo: workerNo.trim(), staffName: staffName.trim(), operatorName, storeId,
+        active: init ? init.active !== false : true,
       });
       props.onSaved();
     } catch (err) {
@@ -662,7 +898,7 @@ function WorkerNoForm(props: { onClose: () => void; onSaved: () => void }) {
     }
   };
   return (
-    <Modal title="登记工号" onClose={props.onClose}>
+    <Modal title={init ? '编辑工号（改挂门店 = 员工调店）' : '登记工号'} onClose={props.onClose}>
       <form onSubmit={submit}>
         {error && <div className="error-box">{error}</div>}
         <div className="form-grid">
@@ -675,14 +911,69 @@ function WorkerNoForm(props: { onClose: () => void; onSaved: () => void }) {
             <input className="input" value={staffName} onChange={(e) => setStaffName(e.target.value)} />
           </div>
         </div>
-        <div className="field">
-          <label>运营商</label>
-          <select className="select" value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
-            {['移动', '联通', '电信', '广电'].map((o) => (
-              <option key={o} value={o}>{o}</option>
-            ))}
-          </select>
+        <div className="form-grid">
+          <div className="field">
+            <label>运营商</label>
+            <select className="select" value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+              {['移动', '联通', '电信', '广电'].map((o) => (
+                <option key={o} value={o}>{o}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label>归属门店 *</label>
+            <select className="select" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+              <option value="">请选择门店</option>
+              {stores.map((st) => (
+                <option key={str(st, 'id')} value={str(st, 'id')}>{str(st, 'name')}</option>
+              ))}
+            </select>
+          </div>
         </div>
+        <p className="muted small">同一运营商下工号不能重复登记。员工调店时把归属门店改到新店即可，历史业务单仍按原门店核算。</p>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function BizTypeForm(props: { initial?: R; onClose: () => void; onSaved: () => void }) {
+  const init = props.initial;
+  const [name, setName] = useState(init ? str(init, 'name') : '');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError('请填写业务类型名称');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-config', {
+        ...(init ? { id: str(init, 'id') } : {}),
+        kind: 'biztype', name: name.trim(), active: init ? init.active !== false : true,
+      });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={init ? '编辑业务类型' : '新增业务类型'} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="field">
+          <label>业务类型名称 *</label>
+          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：新办卡 / 合约机 / 携号转网" />
+        </div>
+        <p className="muted small">改名时系统会同步更新佣金规则、提成标准与套餐里的业务类型引用，不会静默失效；历史业务单保留原名称。不再使用的类型建议停用。</p>
         <div className="form-actions">
           <button className="btn" type="button" onClick={props.onClose}>取消</button>
           <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
@@ -711,23 +1002,33 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
   const [rentRules, setRentRules] = useState<R[]>([]);
   const [showRentRule, setShowRentRule] = useState(false);
   const [editRentRule, setEditRentRule] = useState<R | null>(null);
+  const [standards, setStandards] = useState<R[]>([]);
+  const [showStandard, setShowStandard] = useState(false);
+  const [editStandard, setEditStandard] = useState<R | null>(null);
+  const [commDetails, setCommDetails] = useState<R[]>([]);
+  const [commTotal, setCommTotal] = useState(0);
   const { toast, node: toastNode } = useToast();
   const load = async () => {
     setLoading(true);
     setError('');
     try {
-      const [s, r, t, w, rr] = await Promise.all([
+      const [s, r, t, w, rr, sd, cd] = await Promise.all([
         apiRaw.get<R>('/api/carrier/list-carrier-schemes'),
         apiRaw.get<R>('/api/carrier/list-carrier-rules'),
         apiRaw.get<R>(`/api/carrier/list-carrier-targets${qs({ month })}`),
         apiRaw.get<R>('/api/carrier/list-carrier-rewards'),
         apiRaw.get<R>('/api/carrier/list-carrier-rent-rules'),
+        apiRaw.get<R>('/api/carrier/list-carrier-commission-standards'),
+        apiRaw.get<R>(`/api/carrier/list-carrier-commissions${qs({ month })}`),
       ]);
       setSchemes(arrOf(s, 'schemes'));
       setRules(arrOf(r, 'rules'));
       setTargets(arrOf(t, 'targets'));
       setRewards(arrOf(w, 'rewards'));
       setRentRules(arrOf(rr, 'rules'));
+      setStandards(arrOf(sd, 'standards'));
+      setCommDetails(arrOf(cd, 'details'));
+      setCommTotal(num(cd, 'total_payable_cents'));
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -765,6 +1066,7 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         name: str(r, 'name'),
         scope: str(r, 'scope') || 'all',
         ...(str(r, 'store_id', 'storeId') ? { storeId: str(r, 'store_id', 'storeId') } : {}),
+        scopeStoreIds: Array.isArray(r.scope_store_ids) ? (r.scope_store_ids as unknown[]).map((x) => String(x)) : [],
         workerNo: str(r, 'worker_no', 'workerNo') || undefined,
         note: str(r, 'note') || undefined,
         active: next,
@@ -788,9 +1090,43 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         mode: str(r, 'mode') || 'percent',
         ratePct: num(r, 'rate_pct', 'ratePct'),
         fixedYuan: num(r, 'fixed_cents', 'fixedYuan'),
+        scopeStoreIds: Array.isArray(r.scope_store_ids) ? (r.scope_store_ids as unknown[]).map((x) => String(x)) : [],
         active: next,
       });
       toast(next ? '规则已启用' : '规则已停用');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const toggleStandard = async (r: R) => {
+    const next = r.active === false;
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-commission-standard', {
+        id: str(r, 'id'),
+        name: str(r, 'name'),
+        storeIds: Array.isArray(r.store_ids) ? (r.store_ids as unknown[]).map((x) => String(x)) : [],
+        operatorName: str(r, 'operator_name', 'operatorName') || undefined,
+        bizType: str(r, 'biz_type', 'bizType') || undefined,
+        mode: str(r, 'mode') || 'percent',
+        ratePct: num(r, 'rate_pct', 'ratePct'),
+        fixedYuan: num(r, 'fixed_cents', 'fixedYuan'),
+        tiers: Array.isArray(r.tiers) ? r.tiers : [],
+        effectiveFrom: str(r, 'effective_from', 'effectiveFrom') || undefined,
+        effectiveTo: str(r, 'effective_to', 'effectiveTo') || undefined,
+        note: str(r, 'note') || undefined,
+        active: next,
+      });
+      toast(next ? '提成标准已启用' : '提成标准已停用');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const generateCommissions = async () => {
+    try {
+      const res = await apiRaw.post<R>('/api/carrier/generate-carrier-commissions', { month });
+      toast(`已生成 ${num(res, 'created')} 条提成明细（覆盖 ${num(res, 'orders')} 单），提成合计 ${fmtMoney(num(res, 'total_payable_cents'))}`);
       await load();
     } catch (e) {
       toast(errMsg(e));
@@ -804,7 +1140,12 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         operatorName: str(r, 'operator_name', 'operatorName'),
         ...(str(r, 'store_id', 'storeId') ? { storeId: str(r, 'store_id', 'storeId') } : {}),
         monthlyAmountYuan: num(r, 'monthly_amount_cents'),
-        thresholdCount: r.threshold_count === null || r.threshold_count === undefined ? undefined : Number(r.threshold_count),
+        thresholdMetric: str(r, 'threshold_metric', 'thresholdMetric') || 'count',
+        thresholdValue: (() => {
+          const m = str(r, 'threshold_metric', 'thresholdMetric') || 'count';
+          if (m === 'count') return r.threshold_count === null || r.threshold_count === undefined ? undefined : Number(r.threshold_count);
+          return r.threshold_amount_cents === null || r.threshold_amount_cents === undefined ? undefined : Number(r.threshold_amount_cents);
+        })(),
         effectiveFrom: str(r, 'effective_from', 'effectiveFrom'),
         effectiveTo: str(r, 'effective_to', 'effectiveTo') || undefined,
         note: str(r, 'note') || undefined,
@@ -830,7 +1171,8 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         emptyText="暂无佣金方案。"
         cols={[
           { label: '方案', render: (r) => <span className="bold">{str(r, 'name')}</span> },
-          { label: '适用范围', render: (r) => str(r, 'scope') || '—' },
+          { label: '使用门店', render: (r) => scopeText(r) },
+          { label: '限定工号', render: (r) => str(r, 'worker_no', 'workerNo') || '不限' },
           { label: '备注', render: (r) => str(r, 'note') || '—' },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
           {
@@ -856,6 +1198,7 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           { label: '方式', render: (r) => (str(r, 'mode') === 'fixed' ? '固定金额' : '比例') },
           { label: '比例', render: (r) => (str(r, 'mode') === 'fixed' ? '—' : `${num(r, 'rate_pct', 'ratePct')}%`) },
           { label: '固定金额', num: true, render: (r) => (str(r, 'mode') === 'fixed' ? yuanOf(r, 'fixed_cents', 'fixedYuan') : '—') },
+          { label: '使用门店', render: (r) => scopeText(r) },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
           {
             label: '操作',
@@ -881,6 +1224,8 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         emptyText="本月暂无达量任务。"
         cols={[
           { label: '月份', render: (r) => str(r, 'month') || '—' },
+          { label: '门店', render: (r) => str(r, 'store_name', 'storeName') || '全部门店' },
+          { label: '运营商', render: (r) => str(r, 'operator_name', 'operatorName') || '全部' },
           { label: '工号', render: (r) => str(r, 'worker_no', 'workerNo') || '全部' },
           { label: '目标单量', render: (r) => String(num(r, 'target_count', 'targetCount')) },
           { label: '目标金额', num: true, render: (r) => yuanOf(r, 'target_amount_cents', 'targetAmountYuan') },
@@ -930,7 +1275,19 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           { label: '运营商', render: (r) => str(r, 'operator_name', 'operatorName') || '全部' },
           { label: '门店', render: (r) => str(r, 'store_name', 'storeName') || '全部门店' },
           { label: '月额', num: true, render: (r) => yuanOf(r, 'monthly_amount_cents') },
-          { label: '达量门槛', render: (r) => (r.threshold_count === null || r.threshold_count === undefined ? '无门槛' : `月业务量 ≥ ${num(r, 'threshold_count')} 单`) },
+          {
+            label: '达量门槛',
+            render: (r) => {
+              const m = str(r, 'threshold_metric', 'thresholdMetric') || 'count';
+              if (m === 'commission') {
+                return r.threshold_amount_cents === null || r.threshold_amount_cents === undefined ? '无门槛' : `月佣金 ≥ ¥${num(r, 'threshold_amount_cents')}`;
+              }
+              if (m === 'prepaid_deduct') {
+                return r.threshold_amount_cents === null || r.threshold_amount_cents === undefined ? '无门槛' : `月预存款扣减额 ≥ ¥${num(r, 'threshold_amount_cents')}`;
+              }
+              return r.threshold_count === null || r.threshold_count === undefined ? '无门槛' : `月业务单量 ≥ ${num(r, 'threshold_count')} 单`;
+            },
+          },
           { label: '生效期', render: (r) => `${str(r, 'effective_from', 'effectiveFrom') || '—'} 起${str(r, 'effective_to', 'effectiveTo') ? ` 至 ${str(r, 'effective_to', 'effectiveTo')}` : '（长期）'}` },
           { label: '备注', render: (r) => str(r, 'note') || '—' },
           { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
@@ -945,6 +1302,63 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           },
         ]}
         rows={rentRules}
+      />
+      <div className="toolbar" style={{ marginTop: 8 }}>
+        <h2 className="section-title" style={{ margin: 0 }}>提成标准（员工提成）</h2>
+        <div className="spacer" />
+        <button className="btn btn-sm" type="button" onClick={() => void generateCommissions()}>生成 {month} 提成</button>
+        <button className="btn btn-red btn-sm" type="button" onClick={() => setShowStandard(true)}>新增提成标准</button>
+      </div>
+      <Tbl
+        loading={loading}
+        emptyText="暂无提成标准。提成标准决定员工每单拿多少提成，与给运营商的佣金规则是两回事。"
+        cols={[
+          { label: '标准', render: (r) => <span className="bold">{str(r, 'name')}</span> },
+          { label: '使用门店', render: (r) => scopeText({ scope_store_ids: r.store_ids, scope_store_names: r.store_names } as R) },
+          { label: '运营商', render: (r) => str(r, 'operator_name', 'operatorName') || '全部' },
+          { label: '业务类型', render: (r) => str(r, 'biz_type', 'bizType') || '全部' },
+          {
+            label: '方式',
+            render: (r) => {
+              const m = str(r, 'mode');
+              if (m === 'fixed_per_order') return `按单固定 ${fmtMoney(num(r, 'fixed_cents'))}/单`;
+              if (m === 'tiered') {
+                const tiers = Array.isArray(r.tiers) ? (r.tiers as { minCount: number; perOrder: number }[]) : [];
+                return tiers.length ? `阶梯：${tiers.map((t) => `≥${t.minCount}单 ${fmtMoney(Number(t.perOrder))}/单`).join('；')}` : '阶梯（未设档位）';
+              }
+              return `按佣金 ${num(r, 'rate_pct', 'ratePct')}%`;
+            },
+          },
+          { label: '生效期', render: (r) => `${str(r, 'effective_from', 'effectiveFrom') || '—'} 起${str(r, 'effective_to', 'effectiveTo') ? ` 至 ${str(r, 'effective_to', 'effectiveTo')}` : '（长期）'}` },
+          { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
+          {
+            label: '操作',
+            render: (r) => (
+              <span style={{ display: 'inline-flex', gap: 6 }}>
+                <button className="btn btn-sm" type="button" onClick={() => setEditStandard(r)}>编辑</button>
+                <button className="btn btn-sm" type="button" onClick={() => void toggleStandard(r)}>{r.active === false ? '启用' : '停用'}</button>
+              </span>
+            ),
+          },
+        ]}
+        rows={standards}
+      />
+      <h2 className="section-title">{month} 提成明细（合计 {fmtMoney(commTotal)}）</h2>
+      <Tbl
+        loading={loading}
+        emptyText="本月暂无提成明细，点上方「生成提成」按当月业务单生成。已有结算单且实际核发已录入的门店按「下账口径」折算，否则为「预估」。"
+        cols={[
+          { label: '门店', render: (r) => str(r, 'store_name', 'storeName') || '—' },
+          { label: '员工', render: (r) => str(r, 'staff_name', 'staffName') || '—' },
+          { label: '工号', render: (r) => str(r, 'worker_no', 'workerNo') || '—' },
+          { label: '运营商', render: (r) => str(r, 'operator_name', 'operatorName') || '—' },
+          { label: '命中标准', render: (r) => str(r, 'standard_name', 'standardName') || '—' },
+          { label: '单量', render: (r) => String(num(r, 'order_count', 'orderCount')) },
+          { label: '佣金合计', num: true, render: (r) => yuanOf(r, 'commission_total_cents') },
+          { label: '口径', render: (r) => (str(r, 'basis') === 'actual' ? <Tag text={`下账 ×${num(r, 'ratio')}`} tone="green" /> : <Tag text="预估" tone="amber" />) },
+          { label: '提成额', num: true, render: (r) => <span className="bold">{yuanOf(r, 'payable_cents')}</span> },
+        ]}
+        rows={commDetails}
       />
       {showScheme && (
         <SchemeForm
@@ -1034,6 +1448,27 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           }}
         />
       )}
+      {showStandard && (
+        <StandardForm
+          onClose={() => setShowStandard(false)}
+          onSaved={async () => {
+            setShowStandard(false);
+            toast('提成标准已保存');
+            await load();
+          }}
+        />
+      )}
+      {editStandard && (
+        <StandardForm
+          initial={editStandard}
+          onClose={() => setEditStandard(null)}
+          onSaved={async () => {
+            setEditStandard(null);
+            toast('提成标准已保存');
+            await load();
+          }}
+        />
+      )}
       {toastNode}
     </div>
   );
@@ -1041,9 +1476,15 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
 
 function SchemeForm(props: { initial?: R; onClose: () => void; onSaved: () => void }) {
   const init = props.initial;
-  const initStoreId = init ? str(init, 'store_id', 'storeId') : '';
+  const stores = useStores();
   const [name, setName] = useState(init ? str(init, 'name') : '');
-  const [scope, setScope] = useState(init ? str(init, 'scope') || 'all' : 'all');
+  const [scopeIds, setScopeIds] = useState<string[]>(() => {
+    if (!init) return [];
+    const arr = (init.scope_store_ids as unknown[] | undefined) ?? [];
+    if (Array.isArray(arr) && arr.length) return arr.map((x) => String(x));
+    const legacy = str(init, 'store_id', 'storeId');
+    return legacy ? [legacy] : [];
+  });
   const [workerNo, setWorkerNo] = useState(init ? str(init, 'worker_no', 'workerNo') : '');
   const [note, setNote] = useState(init ? str(init, 'note') : '');
   const [error, setError] = useState('');
@@ -1059,8 +1500,11 @@ function SchemeForm(props: { initial?: R; onClose: () => void; onSaved: () => vo
     try {
       await apiRaw.post('/api/carrier/save-carrier-scheme', {
         ...(init ? { id: str(init, 'id') } : {}),
-        name: name.trim(), scope, workerNo: workerNo.trim() || undefined,
-        ...(initStoreId ? { storeId: initStoreId } : {}),
+        name: name.trim(),
+        scope: scopeIds.length ? 'store' : workerNo.trim() ? 'worker' : 'all',
+        ...(scopeIds.length ? { storeId: scopeIds[0] } : {}),
+        scopeStoreIds: scopeIds,
+        workerNo: workerNo.trim() || undefined,
         note: note.trim() || undefined, active: init ? init.active !== false : true,
       });
       props.onSaved();
@@ -1078,19 +1522,13 @@ function SchemeForm(props: { initial?: R; onClose: () => void; onSaved: () => vo
           <label>方案名称 *</label>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
         </div>
-        <div className="form-grid">
-          <div className="field">
-            <label>适用范围</label>
-            <select className="select" value={scope} onChange={(e) => setScope(e.target.value)}>
-              <option value="all">全部</option>
-              <option value="store">指定门店</option>
-              <option value="worker">指定工号</option>
-            </select>
-          </div>
-          <div className="field">
-            <label>工号（范围为工号时）</label>
-            <input className="input" value={workerNo} onChange={(e) => setWorkerNo(e.target.value)} />
-          </div>
+        <div className="field">
+          <label>使用门店（下拉多选，不选 = 全部门店通用）</label>
+          <StoreScopePicker stores={stores} value={scopeIds} onChange={setScopeIds} />
+        </div>
+        <div className="field">
+          <label>限定工号（可空）</label>
+          <input className="input" value={workerNo} onChange={(e) => setWorkerNo(e.target.value)} placeholder="空 = 不限工号" />
         </div>
         <div className="field">
           <label>备注</label>
@@ -1108,6 +1546,14 @@ function SchemeForm(props: { initial?: R; onClose: () => void; onSaved: () => vo
 function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSaved: () => void }) {
   const init = props.initial;
   const initCategoryId = init ? str(init, 'category_id', 'categoryId') : '';
+  const stores = useStores();
+  const bizTypes = useBizTypes();
+  const bizOptions = bizTypes.filter((c) => c.active !== false).map((c) => str(c, 'name')).filter(Boolean);
+  const [scopeIds, setScopeIds] = useState<string[]>(() => {
+    if (!init) return [];
+    const arr = (init.scope_store_ids as unknown[] | undefined) ?? [];
+    return Array.isArray(arr) ? arr.map((x) => String(x)) : [];
+  });
   const [schemeId, setSchemeId] = useState(init ? str(init, 'scheme_id', 'schemeId') : '');
   const [operatorName, setOperatorName] = useState(init ? str(init, 'operator_name', 'operatorName') : '');
   const [bizType, setBizType] = useState(init ? str(init, 'biz_type', 'bizType') : '');
@@ -1132,6 +1578,7 @@ function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSav
         mode,
         ratePct: Number(ratePct) || 0,
         fixedYuan: Number(fixedYuan) || 0,
+        scopeStoreIds: scopeIds,
         active: init ? init.active !== false : true,
       });
       props.onSaved();
@@ -1161,12 +1608,22 @@ function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSav
           </div>
           <div className="field">
             <label>业务类型（空=全部）</label>
-            <input className="input" value={bizType} onChange={(e) => setBizType(e.target.value)} placeholder="如：新办卡" />
+            <select className="select" value={bizType} onChange={(e) => setBizType(e.target.value)}>
+              <option value="">全部业务类型</option>
+              {bizType && !bizOptions.includes(bizType) && <option value={bizType}>{bizType}（已停用/历史）</option>}
+              {bizOptions.map((b) => (
+                <option key={b} value={b}>{b}</option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="field">
           <label>套餐名称（空=全部）</label>
           <input className="input" value={planName} onChange={(e) => setPlanName(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>使用门店（下拉多选，不选 = 全部门店通用；选了门店的规则优先于通用规则）</label>
+          <StoreScopePicker stores={stores} value={scopeIds} onChange={setScopeIds} />
         </div>
         <div className="form-grid">
           <div className="field">
@@ -1197,9 +1654,162 @@ function RuleForm(props: { schemes: R[]; initial?: R; onClose: () => void; onSav
   );
 }
 
+function StandardForm(props: { initial?: R; onClose: () => void; onSaved: () => void }) {
+  const init = props.initial;
+  const stores = useStores();
+  const bizTypes = useBizTypes();
+  const bizOptions = bizTypes.filter((c) => c.active !== false).map((c) => str(c, 'name')).filter(Boolean);
+  const [name, setName] = useState(init ? str(init, 'name') : '');
+  const [scopeIds, setScopeIds] = useState<string[]>(() => {
+    if (!init) return [];
+    const arr = (init.store_ids as unknown[] | undefined) ?? [];
+    return Array.isArray(arr) ? arr.map((x) => String(x)) : [];
+  });
+  const [operatorName, setOperatorName] = useState(init ? str(init, 'operator_name', 'operatorName') : '');
+  const [bizType, setBizType] = useState(init ? str(init, 'biz_type', 'bizType') : '');
+  const [mode, setMode] = useState(init ? str(init, 'mode') || 'percent' : 'percent');
+  const [ratePct, setRatePct] = useState(init ? String(num(init, 'rate_pct', 'ratePct')) : '20');
+  const [fixedYuan, setFixedYuan] = useState(init ? String(num(init, 'fixed_cents', 'fixedYuan') || '') : '');
+  const [tiers, setTiers] = useState<{ minCount: string; perOrder: string }[]>(() => {
+    if (!init || !Array.isArray(init.tiers)) return [{ minCount: '10', perOrder: '' }, { minCount: '30', perOrder: '' }];
+    const t = (init.tiers as { minCount: number; perOrder: number }[]).map((x) => ({ minCount: String(x.minCount), perOrder: String(x.perOrder) }));
+    return t.length ? t : [{ minCount: '', perOrder: '' }];
+  });
+  const [from, setFrom] = useState(init ? str(init, 'effective_from', 'effectiveFrom') : '');
+  const [to, setTo] = useState(init ? str(init, 'effective_to', 'effectiveTo') : '');
+  const [note, setNote] = useState(init ? str(init, 'note') : '');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError('请填写提成标准名称');
+      return;
+    }
+    if (from && to && to < from) {
+      setError('生效止月不能早于起月');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-commission-standard', {
+        ...(init ? { id: str(init, 'id') } : {}),
+        name: name.trim(),
+        storeIds: scopeIds,
+        operatorName: operatorName || undefined,
+        bizType: bizType || undefined,
+        mode,
+        ratePct: Number(ratePct) || 0,
+        fixedYuan: Number(fixedYuan) || 0,
+        tiers: tiers.map((t) => ({ minCount: Number(t.minCount) || 0, perOrder: Number(t.perOrder) || 0 })).filter((t) => t.minCount > 0),
+        effectiveFrom: from || undefined,
+        effectiveTo: to || undefined,
+        note: note.trim() || undefined,
+        active: init ? init.active !== false : true,
+      });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={init ? '编辑提成标准' : '新增提成标准'} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="field">
+          <label>标准名称 *</label>
+          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：A 店新办卡提成" />
+        </div>
+        <div className="field">
+          <label>使用门店（下拉多选，不选 = 全部门店）</label>
+          <StoreScopePicker stores={stores} value={scopeIds} onChange={setScopeIds} />
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>运营商（空=全部）</label>
+            <select className="select" value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+              <option value="">全部运营商</option>
+              {OPERATOR_OPTIONS.map((o) => (
+                <option key={o} value={o}>{o}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label>业务类型（空=全部）</label>
+            <select className="select" value={bizType} onChange={(e) => setBizType(e.target.value)}>
+              <option value="">全部业务类型</option>
+              {bizType && !bizOptions.includes(bizType) && <option value={bizType}>{bizType}（已停用/历史）</option>}
+              {bizOptions.map((b) => (
+                <option key={b} value={b}>{b}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>提成方式</label>
+            <select className="select" value={mode} onChange={(e) => setMode(e.target.value)}>
+              <option value="percent">按佣金比例</option>
+              <option value="fixed_per_order">按单固定额</option>
+              <option value="tiered">按单量阶梯</option>
+            </select>
+          </div>
+          {mode === 'percent' && (
+            <div className="field">
+              <label>提成比例（%，基数 = 订单佣金）</label>
+              <input className="input" type="number" min={0} max={100} step="0.01" value={ratePct} onChange={(e) => setRatePct(e.target.value)} />
+            </div>
+          )}
+          {mode === 'fixed_per_order' && (
+            <div className="field">
+              <label>每单提成（元）</label>
+              <input className="input" type="number" min={0} step="0.01" value={fixedYuan} onChange={(e) => setFixedYuan(e.target.value)} />
+            </div>
+          )}
+        </div>
+        {mode === 'tiered' && (
+          <div className="field">
+            <label>阶梯档位（当月该标准下单量达到门槛，按对应每单提成计算，取最高档）</label>
+            {tiers.map((t, i) => (
+              <div key={i} className="form-grid" style={{ marginBottom: 6 }}>
+                <input className="input" type="number" min={1} step={1} placeholder="达标单量" value={t.minCount} onChange={(e) => setTiers(tiers.map((x, j) => (j === i ? { ...x, minCount: e.target.value } : x)))} />
+                <input className="input" type="number" min={0} step="0.01" placeholder="每单提成（元）" value={t.perOrder} onChange={(e) => setTiers(tiers.map((x, j) => (j === i ? { ...x, perOrder: e.target.value } : x)))} />
+              </div>
+            ))}
+            <button className="btn btn-sm" type="button" onClick={() => setTiers([...tiers, { minCount: '', perOrder: '' }])}>加一档</button>
+          </div>
+        )}
+        <div className="form-grid">
+          <div className="field">
+            <label>生效起月（可空）</label>
+            <input className="input" type="month" value={from} onChange={(e) => setFrom(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>生效止月（可空）</label>
+            <input className="input" type="month" value={to} onChange={(e) => setTo(e.target.value)} />
+          </div>
+        </div>
+        <div className="field">
+          <label>备注</label>
+          <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 function TargetForm(props: { month: string; initial?: R; onClose: () => void; onSaved: () => void }) {
   const init = props.initial;
-  const initStoreId = init ? str(init, 'store_id', 'storeId') : '';
+  const stores = useStores();
+  const [storeId, setStoreId] = useState(init ? str(init, 'store_id', 'storeId') : '');
+  const [operatorName, setOperatorName] = useState(init ? str(init, 'operator_name', 'operatorName') : '');
   const [month, setMonth] = useState(init ? str(init, 'month') || props.month : props.month);
   const [workerNo, setWorkerNo] = useState(init ? str(init, 'worker_no', 'workerNo') : '');
   const [targetCount, setTargetCount] = useState(init ? String(num(init, 'target_count', 'targetCount') || '') : '');
@@ -1226,7 +1836,8 @@ function TargetForm(props: { month: string; initial?: R; onClose: () => void; on
       await apiRaw.post('/api/carrier/save-carrier-target', {
         ...(init ? { id: str(init, 'id') } : {}),
         month, workerNo: workerNo.trim() || undefined, metric,
-        ...(initStoreId ? { storeId: initStoreId } : {}),
+        ...(storeId ? { storeId } : {}),
+        ...(operatorName ? { operatorName } : {}),
         targetCount: Number(targetCount) || 0, targetAmountYuan: Number(targetAmount) || 0,
         rewardYuan: Number(reward) || 0, note: note.trim() || undefined,
       });
@@ -1247,8 +1858,13 @@ function TargetForm(props: { month: string; initial?: R; onClose: () => void; on
             <input className="input" type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
           </div>
           <div className="field">
-            <label>工号（空=全部）</label>
-            <input className="input" value={workerNo} onChange={(e) => setWorkerNo(e.target.value)} />
+            <label>门店（空=全店通用）</label>
+            <select className="select" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+              <option value="">全部门店</option>
+              {stores.map((st) => (
+                <option key={str(st, 'id')} value={str(st, 'id')}>{str(st, 'name')}</option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="form-grid">
@@ -1260,8 +1876,13 @@ function TargetForm(props: { month: string; initial?: R; onClose: () => void; on
             </select>
           </div>
           <div className="field">
-            <label>工号（空=全部）</label>
-            <input className="input" value={workerNo} onChange={(e) => setWorkerNo(e.target.value)} />
+            <label>运营商（空=全部，可叠加）</label>
+            <select className="select" value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+              <option value="">全部运营商</option>
+              {OPERATOR_OPTIONS.map((o) => (
+                <option key={o} value={o}>{o}</option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="form-grid">
@@ -1274,9 +1895,15 @@ function TargetForm(props: { month: string; initial?: R; onClose: () => void; on
             <input className="input" type="number" min={0} step="0.01" value={targetAmount} onChange={(e) => setTargetAmount(e.target.value)} />
           </div>
         </div>
-        <div className="field">
-          <label>达标奖励（元）</label>
-          <input className="input" type="number" min={0} step="0.01" value={reward} onChange={(e) => setReward(e.target.value)} />
+        <div className="form-grid">
+          <div className="field">
+            <label>达标奖励（元）</label>
+            <input className="input" type="number" min={0} step="0.01" value={reward} onChange={(e) => setReward(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>工号（空=全部，可叠加）</label>
+            <input className="input" value={workerNo} onChange={(e) => setWorkerNo(e.target.value)} />
+          </div>
         </div>
         <div className="field">
           <label>备注</label>
@@ -1416,6 +2043,78 @@ function ImportUsersForm(props: { onClose: () => void; onSaved: () => void }) {
 
 /* ---------------- 统计 ---------------- */
 
+/* 门店统计细分（第十三批）：逐店笔数/预估/实际/折损 + 环比同比 + 排行 */
+function DeltaCell(props: { d: unknown; money?: boolean }) {
+  const d = props.d as { delta: number; pct: number | null } | null;
+  if (!d) return <>—</>;
+  const sign = d.delta > 0 ? '+' : '';
+  const val = props.money ? fmtMoney(d.delta) : `${sign}${d.delta}`;
+  const tone = d.delta > 0 ? 'green' : d.delta < 0 ? 'red' : undefined;
+  return (
+    <span>
+      <Tag text={val} tone={tone as 'green' | 'red' | undefined} />
+      {d.pct != null && <span className="muted small"> {d.pct > 0 ? '+' : ''}{d.pct}%</span>}
+    </span>
+  );
+}
+
+function StoreStatsBlock() {
+  const [month, setMonth] = useState(todayStr().slice(0, 7));
+  const [sort, setSort] = useState('commission');
+  const [rows, setRows] = useState<R[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const r = await apiRaw.get<R>(`/api/carrier/get-carrier-store-stats${qs({ month, sort })}`);
+      setRows(arrOf(r, 'stores'));
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [month, sort]);
+  return (
+    <div>
+      <div className="toolbar">
+        <h2 className="section-title" style={{ margin: 0 }}>门店统计细分（逐店对比）</h2>
+        <div className="spacer" />
+        <input className="input" style={{ maxWidth: 150 }} type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+        <select className="select" style={{ maxWidth: 140 }} value={sort} onChange={(e) => setSort(e.target.value)}>
+          <option value="commission">按预估佣金排行</option>
+          <option value="count">按业务笔数排行</option>
+        </select>
+      </div>
+      {error && <div className="error-box">{error}</div>}
+      <Tbl
+        loading={loading}
+        emptyText="暂无门店统计。"
+        cols={[
+          { label: '门店', render: (r) => <span className="bold">{str(r, 'store_name', 'storeName')}</span> },
+          { label: '笔数', render: (r) => String(num(r, 'count')) },
+          { label: '笔数环比', render: (r) => <DeltaCell d={(r.mom as R | null)?.count ?? null} /> },
+          { label: '笔数同比', render: (r) => <DeltaCell d={(r.yoy as R | null)?.count ?? null} /> },
+          { label: '预估佣金', num: true, render: (r) => yuanOf(r, 'est_cents') },
+          { label: '预估环比', render: (r) => <DeltaCell d={(r.mom as R | null)?.est ?? null} money /> },
+          { label: '预估同比', render: (r) => <DeltaCell d={(r.yoy as R | null)?.est ?? null} money /> },
+          { label: '实际佣金', num: true, render: (r) => (r.actual_cents == null ? '—' : yuanOf(r, 'actual_cents')) },
+          { label: '实际环比', render: (r) => <DeltaCell d={(r.mom as R | null)?.actual ?? null} money /> },
+          { label: '折损', num: true, render: (r) => (r.deduction_cents == null ? '—' : yuanOf(r, 'deduction_cents')) },
+          { label: '折损率', render: (r) => (r.deduction_rate == null ? '—' : `${num(r, 'deduction_rate')}%`) },
+        ]}
+        rows={rows}
+      />
+      <p className="muted small">实际佣金为下账数据：优先月度结算单的实际核发，其次逐单对账写回的实际佣金；没有下账数据时显示「—」。环比 = 对比上月，同比 = 对比去年同月，对比期无数据显示「—」。</p>
+    </div>
+  );
+}
+
 function StatsSection(props: { storeId: string }) {
   const [stats, setStats] = useState<R | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1436,6 +2135,8 @@ function StatsSection(props: { storeId: string }) {
   const byStore = arrOf(stats, 'by_store', 'byStore');
   return (
     <div>
+      <StoreStatsBlock />
+      <h2 className="section-title">本月总览</h2>
       <p className="muted small">默认统计本月；已退款单不计入。</p>
       <Stats
         items={[
@@ -1499,7 +2200,13 @@ function RentRuleForm(props: { initial?: R; onClose: () => void; onSaved: () => 
   const [operatorName, setOperatorName] = useState(init ? str(init, 'operator_name', 'operatorName') : '');
   const [storeId, setStoreId] = useState(init ? str(init, 'store_id', 'storeId') : '');
   const [amount, setAmount] = useState(init ? String(num(init, 'monthly_amount_cents')) : '');
-  const [threshold, setThreshold] = useState(init && init.threshold_count !== null && init.threshold_count !== undefined ? String(num(init, 'threshold_count')) : '');
+  const [thresholdMetric, setThresholdMetric] = useState(init ? str(init, 'threshold_metric', 'thresholdMetric') || 'count' : 'count');
+  const [threshold, setThreshold] = useState(() => {
+    if (!init) return '';
+    const m = str(init, 'threshold_metric', 'thresholdMetric') || 'count';
+    if (m === 'count') return init.threshold_count === null || init.threshold_count === undefined ? '' : String(num(init, 'threshold_count'));
+    return init.threshold_amount_cents === null || init.threshold_amount_cents === undefined ? '' : String(num(init, 'threshold_amount_cents'));
+  });
   const [from, setFrom] = useState(init ? str(init, 'effective_from', 'effectiveFrom') : todayStr().slice(0, 7));
   const [to, setTo] = useState(init ? str(init, 'effective_to', 'effectiveTo') : '');
   const [note, setNote] = useState(init ? str(init, 'note') : '');
@@ -1522,9 +2229,15 @@ function RentRuleForm(props: { initial?: R; onClose: () => void; onSaved: () => 
       setError('生效止月不能早于起月');
       return;
     }
-    if (threshold !== '' && (!Number.isInteger(Number(threshold)) || Number(threshold) < 0)) {
-      setError('达量门槛应为不小于 0 的整数');
-      return;
+    if (threshold !== '') {
+      if (thresholdMetric === 'count' && (!Number.isInteger(Number(threshold)) || Number(threshold) < 0)) {
+        setError('达量门槛（单量）应为不小于 0 的整数');
+        return;
+      }
+      if (thresholdMetric !== 'count' && (!(Number(threshold) >= 0) || !Number.isFinite(Number(threshold)))) {
+        setError('达量门槛（金额）不正确');
+        return;
+      }
     }
     setBusy(true);
     setError('');
@@ -1534,7 +2247,8 @@ function RentRuleForm(props: { initial?: R; onClose: () => void; onSaved: () => 
         operatorName,
         storeId: storeId || undefined,
         monthlyAmountYuan: Number(amount),
-        thresholdCount: threshold === '' ? undefined : Number(threshold),
+        thresholdMetric,
+        thresholdValue: threshold === '' ? undefined : Number(threshold),
         effectiveFrom: from,
         effectiveTo: to || undefined,
         note: note.trim() || undefined,
@@ -1572,8 +2286,15 @@ function RentRuleForm(props: { initial?: R; onClose: () => void; onSaved: () => 
           <label>房补月额（元）
             <input className="input" type="number" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
           </label>
-          <label>达量门槛（单/月，可空）
-            <input className="input" type="number" min={0} step={1} value={threshold} onChange={(e) => setThreshold(e.target.value)} placeholder="空 = 无门槛" />
+          <label>达量指标
+            <select className="input" value={thresholdMetric} onChange={(e) => setThresholdMetric(e.target.value)}>
+              <option value="count">月业务单量</option>
+              <option value="commission">月佣金金额</option>
+              <option value="prepaid_deduct">月预存款扣减额</option>
+            </select>
+          </label>
+          <label>{thresholdMetric === 'count' ? '门槛值（单/月，可空）' : '门槛值（元/月，可空）'}
+            <input className="input" type="number" min={0} step={thresholdMetric === 'count' ? 1 : '0.01'} value={threshold} onChange={(e) => setThreshold(e.target.value)} placeholder="空 = 无门槛" />
           </label>
           <label>生效起月
             <input className="input" type="month" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -2148,5 +2869,256 @@ function PrepaidSection(props: { toast: (m: string) => void }) {
         rows={flows}
       />
     </div>
+  );
+}
+
+/* ---------------- 月度任务跟进看板（第十三批） ---------------- */
+
+function TaskBoardSection(_props: { toast: (m: string) => void }) {
+  const [month, setMonth] = useState(todayStr().slice(0, 7));
+  const [groups, setGroups] = useState<R[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const r = await apiRaw.get<R>(`/api/carrier/get-carrier-task-board${qs({ month })}`);
+      setGroups(arrOf(r, 'groups'));
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [month]);
+  const metricLabel = (t: R): string => {
+    if (str(t, 'metric') === 'prepaid_deduct') return '预存款扣减额';
+    return '业务单量/金额';
+  };
+  const progressText = (t: R): string => {
+    if (str(t, 'metric') === 'prepaid_deduct') return `${yuanOf(t, 'achieved_amount_cents')} / ${yuanOf(t, 'target_amount_cents')}`;
+    const parts: string[] = [];
+    if (num(t, 'target_count', 'targetCount') > 0) parts.push(`${num(t, 'achieved_count', 'achievedCount')} / ${num(t, 'target_count', 'targetCount')} 单`);
+    if (num(t, 'target_amount_cents') > 0) parts.push(`${yuanOf(t, 'achieved_amount_cents')} / ${yuanOf(t, 'target_amount_cents')}`);
+    return parts.join(' · ') || '—';
+  };
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="toolbar">
+        <h2 className="section-title" style={{ margin: 0 }}>任务跟进（按门店）</h2>
+        <div className="spacer" />
+        <input className="input" style={{ maxWidth: 150 }} type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+        <button className="btn btn-sm" type="button" onClick={() => void load()}>刷新进度</button>
+      </div>
+      <p className="muted small">任务在「佣金与达量」里设置（门店维度，可叠加运营商/工号）；这里按当月业务单与预存款流水自动累计，完成率 = 实际 ÷ 目标，与达量奖励同一套口径。</p>
+      {!loading && groups.length === 0 && <div className="empty">本月暂无任务，去「佣金与达量 → 达量任务」添加。</div>}
+      {groups.map((g) => (
+        <div key={str(g, 'store_id') || 'all'}>
+          <h2 className="section-title">{str(g, 'store_name', 'storeName') || '全店通用'}</h2>
+          <Tbl
+            loading={loading}
+            emptyText="该门店本月暂无任务。"
+            cols={[
+              { label: '运营商', render: (t) => str(t, 'operator_name', 'operatorName') || '全部' },
+              { label: '工号', render: (t) => str(t, 'worker_no', 'workerNo') || '全部' },
+              { label: '指标', render: (t) => metricLabel(t) },
+              { label: '实际 / 目标', render: (t) => progressText(t) },
+              {
+                label: '完成率',
+                render: (t) => {
+                  const rate = t.rate_pct == null ? null : num(t, 'rate_pct');
+                  if (rate == null) return '—';
+                  return (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 170 }}>
+                      <span style={{ display: 'inline-block', width: 100, height: 8, borderRadius: 4, background: 'var(--border, #e5e5e5)', overflow: 'hidden' }}>
+                        <span style={{ display: 'block', height: '100%', width: `${Math.min(100, rate)}%`, background: rate >= 100 ? '#16a34a' : '#d97706', borderRadius: 4 }} />
+                      </span>
+                      <span className="bold">{rate}%</span>
+                    </span>
+                  );
+                },
+              },
+              { label: '达标', render: (t) => (t.reached ? <Tag text="已达标" tone="green" /> : <Tag text="未达标" tone="amber" />) },
+              { label: '达标奖励', num: true, render: (t) => yuanOf(t, 'reward_cents') },
+              { label: '备注', render: (t) => str(t, 'note') || '—' },
+            ]}
+            rows={arrOf(g, 'tasks')}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ---------------- 工资明细（第十二批） ---------------- */
+
+function PayrollSection(_props: { toast: (m: string) => void }) {
+  const stores = useStores();
+  const [month, setMonth] = useState(todayStr().slice(0, 7));
+  const [storeId, setStoreId] = useState('');
+  const [payrolls, setPayrolls] = useState<R[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const { toast, node: toastNode } = useToast();
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const r = await apiRaw.get<R>(`/api/carrier/list-carrier-payrolls${qs({ month })}`);
+      setPayrolls(arrOf(r, 'payrolls'));
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [month]);
+  const generate = async () => {
+    if (!storeId) {
+      toast('请先选择门店');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiRaw.post<R>('/api/carrier/generate-carrier-payroll', { month, storeId });
+      toast(`工资单已生成，共 ${num(res, 'lines')} 人（提成/奖励已刷新，手工项保留）`);
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const confirm = async (p: R) => {
+    if (!window.confirm('确认这张工资单吗？确认后不能再修改金额。')) return;
+    try {
+      await apiRaw.post('/api/carrier/confirm-carrier-payroll', { id: str(p, 'id') });
+      toast('工资单已确认');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const exportCsv = (p: R) => {
+    const lines = arrOf(p, 'lines');
+    const head = '员工,工号,运营商提成,达量奖励,基本工资,补贴,扣款,实发合计';
+    const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+    const body = lines.map((l) => [
+      str(l, 'staff_name', 'staffName'),
+      str(l, 'worker_no', 'workerNo'),
+      String(num(l, 'commission_cents')),
+      String(num(l, 'reward_cents')),
+      String(num(l, 'base_salary_cents')),
+      String(num(l, 'allowance_cents')),
+      String(num(l, 'deduction_cents')),
+      String(num(l, 'total_cents')),
+    ].map(esc).join(','));
+    const blob = new Blob([`﻿${head}\n${body.join('\n')}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `工资明细-${str(p, 'store_name', 'storeName')}-${str(p, 'month')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="toolbar">
+        <input className="input" style={{ maxWidth: 150 }} type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+        <select className="select" style={{ maxWidth: 180 }} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+          <option value="">选择门店生成工资单</option>
+          {stores.map((st) => (
+            <option key={str(st, 'id')} value={str(st, 'id')}>{str(st, 'name')}</option>
+          ))}
+        </select>
+        <button className="btn btn-red btn-sm" type="button" disabled={busy} onClick={() => void generate()}>{busy ? '生成中…' : '生成 / 刷新工资单'}</button>
+        <span className="muted small">先在「佣金与达量」生成当月提成，再来这里出工资单：提成 + 达量奖励自动汇总，基本工资/补贴/扣款手工填，实发自动算。</span>
+      </div>
+      {!loading && payrolls.length === 0 && <div className="empty">本月暂无工资单。</div>}
+      {payrolls.map((p) => (
+        <div key={str(p, 'id')}>
+          <div className="toolbar" style={{ marginTop: 10 }}>
+            <h2 className="section-title" style={{ margin: 0 }}>
+              {str(p, 'store_name', 'storeName')} · {str(p, 'month')} 工资单
+            </h2>
+            <Tag text={str(p, 'status') === 'confirmed' ? '已确认' : '草稿'} tone={str(p, 'status') === 'confirmed' ? 'green' : 'amber'} />
+            <span className="muted">实发合计 {fmtMoney(num(p, 'total_cents'))}</span>
+            <div className="spacer" />
+            <button className="btn btn-sm" type="button" onClick={() => exportCsv(p)}>导出 CSV</button>
+            {str(p, 'status') !== 'confirmed' && (
+              <button className="btn btn-sm" type="button" onClick={() => void confirm(p)}>确认工资单</button>
+            )}
+          </div>
+          <Tbl
+            loading={loading}
+            emptyText="暂无工资行。"
+            cols={[
+              { label: '员工', render: (l) => <span className="bold">{str(l, 'staff_name', 'staffName') || '—'}</span> },
+              { label: '工号', render: (l) => str(l, 'worker_no', 'workerNo') || '—' },
+              { label: '运营商提成', num: true, render: (l) => yuanOf(l, 'commission_cents') },
+              { label: '达量奖励', num: true, render: (l) => yuanOf(l, 'reward_cents') },
+              { label: '基本工资', num: true, render: (l) => yuanOf(l, 'base_salary_cents') },
+              { label: '补贴', num: true, render: (l) => yuanOf(l, 'allowance_cents') },
+              { label: '扣款', num: true, render: (l) => yuanOf(l, 'deduction_cents') },
+              { label: '实发', num: true, render: (l) => <span className="bold">{yuanOf(l, 'total_cents')}</span> },
+              ...(str(p, 'status') !== 'confirmed'
+                ? [{
+                    label: '手工项',
+                    render: (l: R) => <PayrollLineEditor line={l} onSaved={load} toast={toast} />,
+                  }]
+                : []),
+            ]}
+            rows={arrOf(p, 'lines')}
+          />
+        </div>
+      ))}
+      {toastNode}
+    </div>
+  );
+}
+
+function PayrollLineEditor(props: { line: R; onSaved: () => Promise<void>; toast: (m: string) => void }) {
+  const l = props.line;
+  const [base, setBase] = useState(String(num(l, 'base_salary_cents') || ''));
+  const [allow, setAllow] = useState(String(num(l, 'allowance_cents') || ''));
+  const [ded, setDed] = useState(String(num(l, 'deduction_cents') || ''));
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-payroll-line', {
+        id: str(l, 'id'),
+        baseSalaryYuan: Number(base) || 0,
+        allowanceYuan: Number(allow) || 0,
+        deductionYuan: Number(ded) || 0,
+      });
+      props.toast('已保存');
+      await props.onSaved();
+    } catch (e) {
+      props.toast(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const inp = (v: string, set: (x: string) => void, ph: string) => (
+    <input className="input" style={{ width: 76 }} type="number" min={0} step="0.01" placeholder={ph} value={v} onChange={(e) => set(e.target.value)} />
+  );
+  return (
+    <span style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+      {inp(base, setBase, '基本工资')}
+      {inp(allow, setAllow, '补贴')}
+      {inp(ded, setDed, '扣款')}
+      <button className="btn btn-sm" type="button" disabled={busy} onClick={() => void save()}>保存</button>
+    </span>
   );
 }

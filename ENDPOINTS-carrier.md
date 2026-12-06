@@ -160,3 +160,16 @@ curl -s -X POST localhost:3001/api/carrier/refund-carrier-orders \
 - 未改 `routes.ts`（挂载由统筹做：`carrierRouter` 挂到 `/api/carrier` 前缀下；平台接口在同一 router 内，已自带 `requireAuth` 与超管校验）。
 - 未建 0002 迁移，未跑 drizzle-kit generate，未推送、未上 Render。
 - 佣金规则/方案/目标等保存接口返回 `{ok:true, id}`（artifact 的 okOut 只含 ok；多给 id 供前端回填）。
+
+## 第十二批 + 第十三批 + 业务类型自定义（2026-12-06 追加）
+
+- 同步修复：`save-carrier-rule` / `save-carrier-scheme` 新增 `scopeStoreIds`（门店 id 数组，空=全店通用）；`list-*` 返回 `scope_store_ids/names`。`matchCommission` 先按订单门店过滤范围（门店专属优先）再打分。`save-carrier-worker-no` 门店必填 + (运营商,工号) 唯一校验。`create-carrier-order` 接受 `workerId`（或按工号解析档案），自动带出归属门店，工号未登记/无归属中文拦截；方案做门店范围校验。
+- 提成标准：`list-carrier-commission-standards`、`save-carrier-commission-standard`（门店范围多选 + 运营商/业务类型细分；方式 fixed_per_order/percent/tiered；生效起止月；带 id 可编辑）。
+- 提成生成：`generate-carrier-commissions {month}`（当月 active 订单按门店匹配标准、按工号归人；有结算单 actual 时按 actual÷calc 折算标 basis=actual，否则 estimate；重复生成先清后建）、`list-carrier-commissions?month=`。
+- 工资明细：`generate-carrier-payroll {month, storeId}`（提成+达量奖励汇总，草稿重生成保留手工项；已确认拦截）、`list-carrier-payrolls?month=`（行含 total_cents 实发）、`save-carrier-payroll-line`（基本工资/补贴/扣款）、`confirm-carrier-payroll`。
+- 业务类型：`list-carrier-biztypes`（首次读取把旧写死 5 类播种为 carrier_configs kind=biztype）；增改停走已有 `save-carrier-config`（kind=biztype），改名同步规则/提成标准/套餐的 bizType 引用。
+- 统计细分：`get-carrier-store-stats?month=&sort=commission|count`（逐店笔数/预估/实际/折损 + 环比 mom/同比 yoy 的 {delta,pct}，无对比数据为 null）。
+- 任务看板：`get-carrier-task-board?month=`（按门店分组，实际值与达量奖励共用 targetProgress/prepaidProgress；完成率 rate_pct 不截断）。达量任务新增 operatorName 维度（迁移 0013），累计逻辑同步过滤。
+- 房补门槛指标化（迁移 0015）：`save-carrier-rent-rule` 新增 `thresholdMetric`（count 月业务单量 | commission 月佣金金额 | prepaid_deduct 月预存款扣减额）+ `thresholdValue`（count 为整数单量、金额类为元）；兼容旧入参 thresholdCount。`list-carrier-rent-rules` 返回 threshold_metric / threshold_amount_cents。结算生成带出房补时按所选指标判定（commission 用当月佣金汇总 g.sum；prepaid_deduct 复用 prepaidProgress；count 为存量默认、行为不变）。存量规则 threshold_metric 默认 'count'。
+- 退库/采购退货（第十四批，routes.ts）：`POST/GET /return-orders`、`/return-orders/:id/confirm|reject|cancel`（门店账号可发起/撤销本店单，确认/驳回仅管理员）；`POST/GET /purchase-returns`、`/purchase-returns/:id/confirm|cancel`（仅管理员）。stores.is_warehouse 总仓（迁移 0014），GET /stores 自动补建。
+- 库存预警（第十五批，inventory-ext）：`GET /inventory/alerts?storeId=`（滞销=与库龄积压同一 computeStaleRows 计算 + 安全库存缺口；含 thresholds 与 totals）、`POST /inventory/stale-threshold {kind: global|store|product, targetId, days}`（days 空/0=清除覆盖；仅管理员）。

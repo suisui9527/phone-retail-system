@@ -75,6 +75,8 @@ export interface Store {
   tenantId?: string;
   status?: string;
   active?: boolean;
+  /** 总仓标记（第十四批）：总仓不对外营业、不出现在 POS/门店账号绑定选项，仅参与库存流转 */
+  isWarehouse?: boolean;
   /** 门店大区（报表维度文本，保存实体时由服务端同步） */
   region?: string;
   /** 门店小区（同上） */
@@ -279,6 +281,60 @@ export interface TransferOrder {
   note?: string;
   can_confirm?: boolean;
   can_reject?: boolean;
+  can_cancel?: boolean;
+  [key: string]: unknown;
+}
+
+/** 退库单（第十四批）：门店 → 总仓，管理员确认收货才过户 */
+export interface ReturnOrder {
+  id: string;
+  return_no: string;
+  from_store_id: string;
+  from_store_name: string;
+  to_store_id: string;
+  to_store_name: string;
+  product_id: string;
+  product_name: string;
+  qty: number;
+  serials: string[];
+  status: 'pending' | 'confirmed' | 'rejected' | 'cancelled';
+  created_by_name?: string;
+  confirmed_by_name?: string;
+  confirmed_at?: string | null;
+  created_at?: string;
+  note?: string;
+  can_confirm?: boolean;
+  can_reject?: boolean;
+  can_cancel?: boolean;
+  [key: string]: unknown;
+}
+
+/** 采购退货单（第十四批） */
+export interface PurchaseReturnItem {
+  product_id: string;
+  product_name: string;
+  qty: number;
+  serials: string[];
+  return_price: number;
+  cost_price: number;
+  amount: number;
+}
+export interface PurchaseReturnOrder {
+  id: string;
+  return_no: string;
+  supplier: string;
+  store_id: string;
+  store_name: string;
+  total_amount: number;
+  account_id?: string | null;
+  account_name?: string;
+  status: 'pending' | 'done' | 'cancelled';
+  created_by_name?: string;
+  confirmed_at?: string | null;
+  created_at?: string;
+  note?: string;
+  items: PurchaseReturnItem[];
+  can_confirm?: boolean;
   can_cancel?: boolean;
   [key: string]: unknown;
 }
@@ -574,6 +630,26 @@ export const api = {
     get<{ rows: Record<string, unknown>[]; total_orders: number }>('/api/inventory/transfer-in-transit'),
   staleStock: (days?: number) =>
     get<{ days: number; rows: Record<string, unknown>[] }>(`/api/inventory/stale-stock${days ? `?days=${days}` : ''}`),
+  returnOrders: () => get<ReturnOrder[]>('/api/return-orders'),
+  createReturnOrder: (body: { fromStoreId: string; productId: string; qty?: number; serials?: string[]; note?: string }) =>
+    post<{ ok: boolean; return_order: ReturnOrder }>('/api/return-orders', body),
+  confirmReturnOrder: (id: string) => post<{ ok: boolean }>(`/api/return-orders/${id}/confirm`, {}),
+  rejectReturnOrder: (id: string) => post<{ ok: boolean }>(`/api/return-orders/${id}/reject`, {}),
+  cancelReturnOrder: (id: string) => post<{ ok: boolean }>(`/api/return-orders/${id}/cancel`, {}),
+  purchaseReturns: () => get<PurchaseReturnOrder[]>('/api/purchase-returns'),
+  createPurchaseReturn: (body: { supplier: string; storeId: string; accountId?: string | null; note?: string; items: { productId: string; qty?: number; serials?: string[]; returnPrice?: number }[] }) =>
+    post<{ ok: boolean; purchase_return: PurchaseReturnOrder }>('/api/purchase-returns', body),
+  confirmPurchaseReturn: (id: string) => post<{ ok: boolean }>(`/api/purchase-returns/${id}/confirm`, {}),
+  cancelPurchaseReturn: (id: string) => post<{ ok: boolean }>(`/api/purchase-returns/${id}/cancel`, {}),
+  inventoryAlerts: (storeId = 'all') =>
+    get<{
+      stale: Record<string, unknown>[];
+      safety: Record<string, unknown>[];
+      thresholds: { global_days: number; store_overrides: { store_id: string; store_name: string; days: number }[]; product_overrides: { product_id: string; product_name: string; days: number }[] };
+      totals: { stale_units: number; safety_items: number; total_alerts: number };
+    }>(`/api/inventory/alerts?storeId=${encodeURIComponent(storeId)}`),
+  saveStaleThreshold: (body: { kind: 'global' | 'store' | 'product'; targetId?: string; days?: number | null }) =>
+    post<{ ok: boolean; days?: number; cleared?: boolean }>('/api/inventory/stale-threshold', body),
   staleSetting: () => get<{ stale_days: number }>('/api/inventory/stale-setting'),
   saveStaleSetting: (staleDays: number) => put<{ stale_days: number }>('/api/inventory/stale-setting', { staleDays }),
   movements: (storeId = 'all', productId = '') =>

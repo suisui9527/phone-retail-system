@@ -1,0 +1,2 @@
+ALTER TABLE "carrier_rent_rules" ADD COLUMN "threshold_metric" varchar(32) DEFAULT 'count' NOT NULL;--> statement-breakpoint
+ALTER TABLE "carrier_rent_rules" ADD COLUMN "threshold_amount" numeric(12, 2);

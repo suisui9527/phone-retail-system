@@ -10,7 +10,7 @@
  */
 import { and, asc, desc, eq, inArray, like, lte, or, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
-import { assertStoreInTenant, num, requireAuth, round2 } from '../auth';
+import { assertStoreInTenant, num, requireAuth, round2, scopeStoreIds } from '../auth';
 import { db } from '../db';
 import {
   asOrders,
@@ -997,34 +997,52 @@ inventoryExtRouter.get(
   }),
 );
 
-/* 库龄积压清单：串码机逐台（按建档时间）；数量机按入库批次近似（标注 approx）。
- * 阈值天数：query days 优先，否则商户配置 stale_days（默认 90）。 */
-inventoryExtRouter.get(
-  '/inventory/stale-stock',
-  wrap(async (req, res) => {
-    const tid = tenant(req, res);
-    if (!tid) return;
-    let days = Math.floor(Number(req.query.days ?? NaN));
-    if (!Number.isFinite(days) || days <= 0) {
-      const cfg = await db
-        .select()
-        .from(tenantSettings)
-        .where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, 'stale_days')))
-        .limit(1);
-      days = cfg.length ? Math.floor(Number(cfg[0].value)) || 90 : 90;
-    }
-    const storeId = s(req.query.storeId);
-    const cutoff = new Date(Date.now() - days * 24 * 3600 * 1000);
-    const names = await storeNames(tid);
-    const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
-    const prodById = new Map(prodRows.map((p) => [p.id, p]));
-    const dayAge = (d: Date) => Math.floor((Date.now() - d.getTime()) / (24 * 3600 * 1000));
+/* 库龄积压计算（第八批口径，第十五批抽成共用）：串码机逐台（按建档时间）；数量机按入库批次近似（标注 approx）。
+ * 阈值（第十五批扩展）：商户级 stale_days（默认 90），可被单店 stale_days_store:<storeId>、
+ * 单品 stale_days_product:<productId> 覆盖，优先级 单品 > 单店 > 全局。fixedDays 传入时全量用该天数（旧清单接口的 days 参数）。 */
+type StaleThresholds = { global: number; byStore: Map<string, number>; byProduct: Map<string, number> };
+async function loadStaleThresholds(tid: string): Promise<StaleThresholds> {
+  const rows = await db.select().from(tenantSettings).where(eq(tenantSettings.tenantId, tid));
+  const out: StaleThresholds = { global: 90, byStore: new Map(), byProduct: new Map() };
+  for (const r of rows) {
+    const v = Math.floor(Number(r.value));
+    if (!Number.isFinite(v) || v <= 0) continue;
+    if (r.key === 'stale_days') out.global = v;
+    else if (r.key.startsWith('stale_days_store:')) out.byStore.set(r.key.slice('stale_days_store:'.length), v);
+    else if (r.key.startsWith('stale_days_product:')) out.byProduct.set(r.key.slice('stale_days_product:'.length), v);
+  }
+  return out;
+}
+function effStaleDays(th: StaleThresholds, storeId: string, productId: string): number {
+  return th.byProduct.get(productId) ?? th.byStore.get(storeId) ?? th.global;
+}
 
-    // 串码机逐台
-    const serialConds = [eq(serials.tenantId, tid), eq(serials.status, 'in_stock'), lte(serials.createdAt, cutoff)];
-    if (storeId && storeId !== 'all') serialConds.push(eq(serials.storeId, storeId));
-    const staleSerials = await db.select().from(serials).where(and(...serialConds)).orderBy(asc(serials.createdAt)).limit(1000);
-    const serialRows = staleSerials.map((r) => ({
+async function computeStaleRows(tid: string, fixedDays: number | null, storeFilter: string[] | null) {
+  const th = await loadStaleThresholds(tid);
+  const names = await storeNames(tid);
+  const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+  const prodById = new Map(prodRows.map((p) => [p.id, p]));
+  const dayAge = (d: Date) => Math.floor((Date.now() - d.getTime()) / (24 * 3600 * 1000));
+  const daysFor = (storeId: string, productId: string) => fixedDays ?? effStaleDays(th, storeId, productId);
+
+  // 串码机逐台
+  const serialConds = [eq(serials.tenantId, tid), eq(serials.status, 'in_stock')];
+  if (storeFilter) serialConds.push(inArray(serials.storeId, storeFilter));
+  const inStockSerials = await db.select().from(serials).where(and(...serialConds)).orderBy(asc(serials.createdAt)).limit(5000);
+  // 串码入库成本：其入库批次的 purchase_items.costPrice（按 purchaseId+productId 查），缺失时回退商品成本价
+  const purchaseIds = [...new Set(inStockSerials.map((r) => r.purchaseId).filter(Boolean))] as string[];
+  const costByPurchaseProduct = new Map<string, number>();
+  if (purchaseIds.length) {
+    const items = await db.select().from(purchaseItems).where(inArray(purchaseItems.purchaseId, purchaseIds));
+    for (const it of items) costByPurchaseProduct.set(`${it.purchaseId}|${it.productId}`, yuan(it.costPrice));
+  }
+  const serialRows: any[] = [];
+  for (const r of inStockSerials) {
+    if (!r.createdAt) continue;
+    const age = dayAge(new Date(r.createdAt));
+    if (age < daysFor(r.storeId, r.productId)) continue;
+    const cost = (r.purchaseId ? costByPurchaseProduct.get(`${r.purchaseId}|${r.productId}`) : undefined) ?? yuan(prodById.get(r.productId)?.costPrice ?? 0);
+    serialRows.push({
       kind: 'serial',
       serial: r.serial,
       product_id: r.productId,
@@ -1032,51 +1050,164 @@ inventoryExtRouter.get(
       store_id: r.storeId,
       store_name: names.get(r.storeId) ?? '',
       qty: 1,
-      age_days: r.createdAt ? dayAge(new Date(r.createdAt)) : 0,
+      age_days: age,
       since: iso(r.createdAt),
+      cost_price: cost,
       approx: false,
-    }));
+    });
+  }
 
-    // 数量机按批次近似：老批次累计量（截断到当前库存量）
-    const stockConds = [eq(stock.tenantId, tid), sql`${stock.qty} > 0`];
-    if (storeId && storeId !== 'all') stockConds.push(eq(stock.storeId, storeId));
-    const stockRows = await db.select().from(stock).where(and(...stockConds));
-    const batchRows = await db
-      .select({ productId: purchaseItems.productId, qty: purchaseItems.qty, storeId: purchases.storeId, createdAt: purchases.createdAt })
-      .from(purchaseItems)
-      .innerJoin(purchases, eq(purchaseItems.purchaseId, purchases.id))
-      .where(eq(purchases.tenantId, tid))
-      .orderBy(asc(purchases.createdAt));
-    const oldByKey = new Map<string, { qty: number; oldest: Date }>();
-    for (const b of batchRows) {
-      if (!b.createdAt || new Date(b.createdAt) > cutoff) continue;
-      const key = `${b.storeId}|${b.productId}`;
-      const cur = oldByKey.get(key) || { qty: 0, oldest: new Date(b.createdAt) };
-      cur.qty += b.qty;
-      if (new Date(b.createdAt) < cur.oldest) cur.oldest = new Date(b.createdAt);
-      oldByKey.set(key, cur);
-    }
-    const batchOut: any[] = [];
-    for (const st of stockRows) {
-      const p = prodById.get(st.productId);
-      if (!p || p.serialManaged) continue;
-      const old = oldByKey.get(`${st.storeId}|${st.productId}`);
-      if (!old) continue;
-      const approxQty = Math.min(st.qty, old.qty);
-      if (approxQty <= 0) continue;
-      batchOut.push({
-        kind: 'batch',
-        serial: '',
-        product_id: st.productId,
-        product_name: p.name,
-        store_id: st.storeId,
-        store_name: names.get(st.storeId) ?? '',
-        qty: approxQty,
-        age_days: dayAge(old.oldest),
-        since: iso(old.oldest),
-        approx: true,
+  // 数量机按批次近似：超过该店该品阈值的老批次累计量（截断到当前库存量），成本取最老批次单价
+  const stockConds = [eq(stock.tenantId, tid), sql`${stock.qty} > 0`];
+  if (storeFilter) stockConds.push(inArray(stock.storeId, storeFilter));
+  const stockRows = await db.select().from(stock).where(and(...stockConds));
+  const batchRows = await db
+    .select({ productId: purchaseItems.productId, qty: purchaseItems.qty, costPrice: purchaseItems.costPrice, storeId: purchases.storeId, createdAt: purchases.createdAt })
+    .from(purchaseItems)
+    .innerJoin(purchases, eq(purchaseItems.purchaseId, purchases.id))
+    .where(eq(purchases.tenantId, tid))
+    .orderBy(asc(purchases.createdAt));
+  const batchesByKey = new Map<string, { qty: number; createdAt: Date; costPrice: number }[]>();
+  for (const b of batchRows) {
+    if (!b.createdAt) continue;
+    const key = `${b.storeId}|${b.productId}`;
+    const arr = batchesByKey.get(key) ?? [];
+    arr.push({ qty: b.qty, createdAt: new Date(b.createdAt), costPrice: yuan(b.costPrice) });
+    batchesByKey.set(key, arr);
+  }
+  const batchOut: any[] = [];
+  for (const st of stockRows) {
+    const p = prodById.get(st.productId);
+    if (!p || p.serialManaged) continue;
+    const days = daysFor(st.storeId, st.productId);
+    const cutoff = new Date(Date.now() - days * 24 * 3600 * 1000);
+    const old = (batchesByKey.get(`${st.storeId}|${st.productId}`) ?? []).filter((b) => b.createdAt <= cutoff);
+    if (!old.length) continue;
+    const approxQty = Math.min(st.qty, old.reduce((a, b) => a + b.qty, 0));
+    if (approxQty <= 0) continue;
+    batchOut.push({
+      kind: 'batch',
+      serial: '',
+      product_id: st.productId,
+      product_name: p.name,
+      store_id: st.storeId,
+      store_name: names.get(st.storeId) ?? '',
+      qty: approxQty,
+      age_days: dayAge(old[0].createdAt),
+      since: iso(old[0].createdAt),
+      cost_price: old[0].costPrice,
+      approx: true,
+    });
+  }
+  return { thresholds: th, rows: [...serialRows, ...batchOut] };
+}
+
+/* 库龄积压清单：阈值天数 query days 优先（全量覆盖），否则按商户阈值（含单店/单品覆盖）。 */
+inventoryExtRouter.get(
+  '/inventory/stale-stock',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    let fixedDays: number | null = Math.floor(Number(req.query.days ?? NaN));
+    if (!Number.isFinite(fixedDays) || fixedDays <= 0) fixedDays = null;
+    const storeId = s(req.query.storeId);
+    const scope = scopeStoreIds(req);
+    let filter: string[] | null = scope;
+    if (storeId && storeId !== 'all') filter = filter ? filter.filter((x) => x === storeId) : [storeId];
+    const { thresholds, rows } = await computeStaleRows(tid, fixedDays, filter);
+    return res.json({ days: fixedDays ?? thresholds.global, rows });
+  }),
+);
+
+/* ---------------- 库存预警中心（第十五批） ----------------
+ * 汇总滞销预警（与库龄积压同一套计算）+ 安全库存预警（复用 safetyStockConfigs 与现库存口径）。
+ * 门店账号按作用域收口（本店+授权店）。 */
+inventoryExtRouter.get(
+  '/inventory/alerts',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const storeId = s(req.query.storeId);
+    const scope = scopeStoreIds(req);
+    let filter: string[] | null = scope;
+    if (storeId && storeId !== 'all') filter = filter ? filter.filter((x) => x === storeId) : [storeId];
+    const { thresholds, rows: staleRows } = await computeStaleRows(tid, null, filter);
+    const names = await storeNames(tid);
+    const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+    const prodNames = new Map(prodRows.map((p) => [p.id, p.name]));
+
+    const cfgConds = [eq(safetyStockConfigs.tenantId, tid)];
+    if (filter) cfgConds.push(inArray(safetyStockConfigs.storeId, filter));
+    const cfgs = await db.select().from(safetyStockConfigs).where(and(...cfgConds));
+    const safety: any[] = [];
+    for (const c of cfgs) {
+      const now = await stockOf(tid, c.storeId, c.productId);
+      if (now >= c.safetyQty) continue;
+      safety.push({
+        product_id: c.productId,
+        product_name: c.productName || (prodNames.get(c.productId) ?? ''),
+        spec: c.spec,
+        store_id: c.storeId,
+        store_name: names.get(c.storeId) ?? '',
+        stock_now: now,
+        safety_qty: c.safetyQty,
+        gap: c.safetyQty - now,
       });
     }
-    return res.json({ days, rows: [...serialRows, ...batchOut] });
+    safety.sort((a, z) => z.gap - a.gap);
+    const staleUnits = staleRows.reduce((a, r) => a + (r.qty || 0), 0);
+    return res.json({
+      stale: staleRows,
+      safety,
+      thresholds: {
+        global_days: thresholds.global,
+        store_overrides: [...thresholds.byStore.entries()].map(([id, days]) => ({ store_id: id, store_name: names.get(id) ?? '', days })),
+        product_overrides: [...thresholds.byProduct.entries()].map(([id, days]) => ({ product_id: id, product_name: prodNames.get(id) ?? '', days })),
+      },
+      totals: { stale_units: staleUnits, safety_items: safety.length, total_alerts: staleUnits + safety.length },
+    });
+  }),
+);
+
+/* 滞销阈值设置（第十五批）：kind=global|store|product；days 传空/0 = 清除覆盖（全局清除后回默认 90）。仅商户管理员。 */
+inventoryExtRouter.post(
+  '/inventory/stale-threshold',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (req.user && req.user.role === 'store_admin') fail('门店账号不能修改预警阈值', 403);
+    const b = req.body || {};
+    const kind = s(b.kind);
+    if (kind !== 'global' && kind !== 'store' && kind !== 'product') fail('阈值类型不正确');
+    const targetId = s(b.targetId);
+    let key = 'stale_days';
+    if (kind === 'store') {
+      if (!targetId) fail('请选择门店');
+      await needStore(tid, targetId);
+      key = `stale_days_store:${targetId}`;
+    } else if (kind === 'product') {
+      if (!targetId) fail('请选择商品');
+      await needProduct(tid, targetId);
+      key = `stale_days_product:${targetId}`;
+    }
+    const raw = b.days;
+    const clear = raw === undefined || raw === null || raw === '' || Number(raw) === 0;
+    if (clear) {
+      await db.delete(tenantSettings).where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, key)));
+      return res.json({ ok: true, cleared: true });
+    }
+    const days = Math.floor(Number(raw));
+    if (!Number.isFinite(days) || days < 1 || days > 3650) fail('阈值天数不正确（1–3650）');
+    const existing = await db
+      .select()
+      .from(tenantSettings)
+      .where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, key)))
+      .limit(1);
+    if (existing.length) {
+      await db.update(tenantSettings).set({ value: String(days) }).where(eq(tenantSettings.id, existing[0].id));
+    } else {
+      await db.insert(tenantSettings).values({ tenantId: tid, key, value: String(days) });
+    }
+    return res.json({ ok: true, days });
   }),
 );

@@ -44,11 +44,14 @@ import {
   orders,
   products,
   purchaseItems,
+  purchaseReturnItems,
+  purchaseReturns,
   purchases,
   recycleCancelFeedbacks,
   recycleOrders,
   recycleStock,
   regions,
+  returnOrders,
   roles,
   serials,
   stocktakeItems,
@@ -133,6 +136,34 @@ function returnNo(): string {
   const d = new Date();
   const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
   return `TH${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
+}
+function stockReturnNo(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  return `TK${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
+}
+function purchaseReturnNo(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  return `TG${ymd}-${String(Math.floor(100000 + Math.random() * 900000))}`;
+}
+
+/** 总仓（第十四批）：每商户一个，系统自动建（懒建）；总仓不对外营业，只参与库存与单据流转。 */
+async function ensureWarehouse(tid: string): Promise<any> {
+  const rows = await db.select().from(stores).where(and(eq(stores.tenantId, tid), eq(stores.isWarehouse, true))).limit(1);
+  if (rows.length) return rows[0];
+  const [w] = await db.insert(stores).values({ tenantId: tid, name: '总仓', isWarehouse: true, active: true }).returning();
+  return w;
+}
+
+/** 被待确认调拨单/退库单占用的串码集合（防同一台货重复发起单据）。 */
+async function lockedSerialSet(tid: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const t = await db.select().from(transferOrders).where(and(eq(transferOrders.tenantId, tid), eq(transferOrders.status, 'pending')));
+  for (const o of t) for (const s of parseSerialList(o.serials)) out.add(s);
+  const r = await db.select().from(returnOrders).where(and(eq(returnOrders.tenantId, tid), eq(returnOrders.status, 'pending')));
+  for (const o of r) for (const s of parseSerialList(o.serials)) out.add(s);
+  return out;
 }
 async function storeNameOf(storeId: string | null): Promise<string | null> {
   if (!storeId) return null;
@@ -324,6 +355,10 @@ const STORE_ADMIN_ALLOW: [string, RegExp][] = [
   ['GET', /^\/inventory\/list-serials$/],
   ['POST', /^\/inventory\/check-serials$/],
   ['GET', /^\/inventory\/serial-trace$/],
+  ['GET', /^\/inventory\/alerts$/], // 库存预警只读（第十五批，handler 内按门店作用域收口）
+  ['POST', /^\/return-orders$/], // 退库单：发起与查看、撤销（第十四批；确认/驳回仅管理员，不放行）
+  ['GET', /^\/return-orders$/],
+  ['POST', /^\/return-orders\/[^/]+\/cancel$/],
   ['GET', /^\/member-tiers$/], // 收银台显示等级倍率（第六批）
   ['GET', /^\/member-settings$/], // 收银台显示积分抵扣比例（第六批）
 ];
@@ -391,6 +426,8 @@ const MODULE_ROUTES: [RegExp, string[]][] = [
   [/^\/purchases/, ['inventory']],
   [/^\/transfers/, ['inventory']],
   [/^\/transfer-orders/, ['inventory']],
+  [/^\/return-orders/, ['inventory']],
+  [/^\/purchase-returns/, ['inventory']],
   [/^\/stocktake/, ['inventory']],
   [/^\/inventory\//, ['inventory', 'pos']],
   [/^\/members/, ['members', 'pos']],
@@ -823,6 +860,8 @@ async function validateAccountExtras(tid: string, body: any, boundStoreId: strin
       const sid = String(id);
       if (sid === boundStoreId) continue; // 本店无需重复授权
       if (!(await assertStoreInTenant(sid, tid))) throw Object.assign(new Error('额外授权门店不属于当前商户'), { status: 400 });
+      const es = await db.select().from(stores).where(eq(stores.id, sid)).limit(1);
+      if (es.length && es[0].isWarehouse) throw Object.assign(new Error('总仓不能作为门店账号的授权门店'), { status: 400 });
       if (!extraStoreIds.includes(sid)) extraStoreIds.push(sid);
     }
   }
@@ -846,6 +885,8 @@ router.post(
     if (!username || !password) return err(res, 400, '请填写登录账号和密码');
     if (!storeId) return err(res, 400, '请选择绑定门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
+    const bindStore = await db.select().from(stores).where(eq(stores.id, storeId)).limit(1);
+    if (bindStore.length && bindStore[0].isWarehouse) return err(res, 400, '总仓不能绑定门店账号');
     const exists = await db.select().from(accounts).where(eq(accounts.username, username)).limit(1);
     if (exists.length) return err(res, 400, '该登录账号已存在');
     let extras: Awaited<ReturnType<typeof validateAccountExtras>>;
@@ -892,6 +933,8 @@ router.patch(
     if (req.body?.storeId !== undefined) {
       if (!req.body.storeId) return err(res, 400, '请选择绑定门店');
       if (!(await assertStoreInTenant(String(req.body.storeId), tid))) return err(res, 403, '门店不属于当前商户');
+      const bs = await db.select().from(stores).where(eq(stores.id, String(req.body.storeId))).limit(1);
+      if (bs.length && bs[0].isWarehouse) return err(res, 400, '总仓不能绑定门店账号');
       boundStoreId = String(req.body.storeId);
       patch.storeId = boundStoreId;
     }
@@ -1011,6 +1054,7 @@ router.get(
   wrap(async (req, res) => {
     const tid = tenant(req, res);
     if (!tid) return;
+    await ensureWarehouse(tid); // 总仓懒建（第十四批）：每个商户自动有一个总仓
     return res.json(await db.select().from(stores).where(eq(stores.tenantId, tid)).orderBy(stores.createdAt));
   }),
 );
@@ -2023,6 +2067,448 @@ router.post(
   }),
 );
 
+/* ---------------- 退库单（第十四批）：门店退货回总仓，确认流同调拨 ---------------- */
+
+async function returnOrderOutList(tid: string, rows: any[], req: Request) {
+  const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+  const storeNames = new Map(storeRows.map((s) => [s.id, s.name]));
+  const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+  const prodNames = new Map(prodRows.map((p) => [p.id, p.name]));
+  const accRows = await db.select().from(accounts).where(eq(accounts.tenantId, tid));
+  const accNames = new Map(accRows.map((a) => [a.id, a.username]));
+  const isAdmin = req.user!.role !== 'store_admin';
+  return rows.map((r) => ({
+    id: r.id,
+    return_no: r.returnNo,
+    from_store_id: r.fromStoreId,
+    from_store_name: storeNames.get(r.fromStoreId) ?? '',
+    to_store_id: r.toStoreId,
+    to_store_name: storeNames.get(r.toStoreId) ?? '总仓',
+    product_id: r.productId,
+    product_name: prodNames.get(r.productId) ?? '',
+    qty: r.qty,
+    serials: parseSerialList(r.serials),
+    status: r.status,
+    created_by_name: r.createdBy ? (accNames.get(r.createdBy) ?? '') : '',
+    confirmed_by_name: r.confirmedBy ? (accNames.get(r.confirmedBy) ?? '') : '',
+    confirmed_at: r.confirmedAt,
+    created_at: r.createdAt,
+    note: r.note,
+    can_confirm: r.status === 'pending' && isAdmin,
+    can_reject: r.status === 'pending' && isAdmin,
+    can_cancel: r.status === 'pending' && (isAdmin || r.createdBy === req.user!.accountId),
+  }));
+}
+
+/* 发起退库：只建单（pending），不挪库存；目标固定为总仓 */
+router.post(
+  '/return-orders',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const { fromStoreId, productId, qty, serial, serials: serialsIn, remark } = req.body || {};
+    if (!fromStoreId || !productId) return err(res, 400, '请填写退库门店和商品');
+    if (!storeInScope(req, fromStoreId)) return err(res, 403, '门店账号只能从本店或授权门店发起退库');
+    if (!(await assertStoreInTenant(fromStoreId, tid))) return err(res, 403, '门店不属于当前商户');
+    const fromStore = await db.select().from(stores).where(eq(stores.id, fromStoreId)).limit(1);
+    if (fromStore.length && fromStore[0].isWarehouse) return err(res, 400, '总仓是退库目标，不能从总仓发起退库');
+    const warehouse = await ensureWarehouse(tid);
+    const pr = await db.select().from(products).where(and(eq(products.id, productId), eq(products.tenantId, tid))).limit(1);
+    if (!pr.length) return err(res, 403, '商品不属于当前商户');
+    const ss: string[] = (Array.isArray(serialsIn) ? serialsIn : serial ? [serial] : [])
+      .map((x: any) => normalizeSerial(x))
+      .filter(Boolean);
+    const q = pr[0].serialManaged ? ss.length : Number(qty);
+    if (!q || q <= 0) return err(res, 400, '退库数量不正确');
+    const locked = await lockedSerialSet(tid);
+    if (pr[0].serialManaged) {
+      if (!ss.length) return err(res, 400, '串号商品请指定串号');
+      assertSerialNoDupInBatch(ss);
+      for (const s of ss) {
+        const row = await db
+          .select()
+          .from(serials)
+          .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, fromStoreId), eq(serials.productId, productId)))
+          .limit(1);
+        if (!row.length) return err(res, 400, `串号 ${s} 不在退库门店库存中`);
+        if (locked.has(s)) return err(res, 400, `串号 ${s} 已在待确认的调拨/退库单中，不能重复发起`);
+      }
+    } else {
+      const st = await db.select().from(stock).where(and(eq(stock.storeId, fromStoreId), eq(stock.productId, productId))).limit(1);
+      if (!st.length || st[0].qty < q) return err(res, 400, '退库门店库存不足');
+    }
+    let no = stockReturnNo();
+    for (let i = 0; i < 5; i++) {
+      const ex = await db.select().from(returnOrders).where(eq(returnOrders.returnNo, no)).limit(1);
+      if (!ex.length) break;
+      no = stockReturnNo();
+    }
+    const [row] = await db
+      .insert(returnOrders)
+      .values({
+        tenantId: tid,
+        returnNo: no,
+        fromStoreId,
+        toStoreId: warehouse.id,
+        productId,
+        qty: pr[0].serialManaged ? ss.length : q,
+        serials: pr[0].serialManaged ? JSON.stringify(ss) : '',
+        status: 'pending',
+        createdBy: req.user!.accountId,
+        note: remark || '',
+      })
+      .returning();
+    const [out] = await returnOrderOutList(tid, [row], req);
+    return res.status(201).json({ ok: true, return_order: out });
+  }),
+);
+
+/* 退库单列表：门店账号只看本店（及授权店）发起的 */
+router.get(
+  '/return-orders',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const conds = [eq(returnOrders.tenantId, tid)];
+    const scopeSet = scopeStoreIds(req);
+    if (scopeSet) conds.push(inArray(returnOrders.fromStoreId, scopeSet));
+    if (req.query.status) conds.push(eq(returnOrders.status, String(req.query.status)));
+    const rows = await db.select().from(returnOrders).where(and(...conds)).orderBy(desc(returnOrders.createdAt)).limit(200);
+    return res.json(await returnOrderOutList(tid, rows, req));
+  }),
+);
+
+async function loadPendingReturn(req: Request, res: Response, tid: string) {
+  const rows = await db
+    .select()
+    .from(returnOrders)
+    .where(and(eq(returnOrders.id, req.params.id), eq(returnOrders.tenantId, tid)))
+    .limit(1);
+  if (!rows.length) {
+    err(res, 404, '退库单不存在');
+    return null;
+  }
+  if (rows[0].status !== 'pending') {
+    err(res, 400, '该退库单已处理，不能重复操作');
+    return null;
+  }
+  return rows[0];
+}
+
+/* 确认退库（代总仓收货）：仅商户管理员；确认时复验串码并复用调拨过户执行 */
+router.post(
+  '/return-orders/:id/confirm',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const o = await loadPendingReturn(req, res, tid);
+    if (!o) return;
+    const pr = await db.select().from(products).where(eq(products.id, o.productId)).limit(1);
+    const serialList = parseSerialList(o.serials);
+    await db.transaction(async (tx) => {
+      await executeTransfer(tx, tid, {
+        fromStoreId: o.fromStoreId,
+        toStoreId: o.toStoreId,
+        productId: o.productId,
+        serialManaged: pr.length ? pr[0].serialManaged : serialList.length > 0,
+        serialList,
+        qty: o.qty,
+        refId: o.id,
+      });
+      await tx
+        .update(returnOrders)
+        .set({ status: 'confirmed', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(eq(returnOrders.id, o.id));
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+/* 驳回退库：仅商户管理员；不动库存 */
+router.post(
+  '/return-orders/:id/reject',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const o = await loadPendingReturn(req, res, tid);
+    if (!o) return;
+    await db
+      .update(returnOrders)
+      .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+      .where(eq(returnOrders.id, o.id));
+    return res.json({ ok: true });
+  }),
+);
+
+/* 撤销退库：发起人本人或商户管理员；不动库存 */
+router.post(
+  '/return-orders/:id/cancel',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const o = await loadPendingReturn(req, res, tid);
+    if (!o) return;
+    if (req.user!.role === 'store_admin' && o.createdBy !== req.user!.accountId) return err(res, 403, '只能撤销自己发起的退库单');
+    await db
+      .update(returnOrders)
+      .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+      .where(eq(returnOrders.id, o.id));
+    return res.json({ ok: true });
+  }),
+);
+
+/* ---------------- 采购退货 / 退供应商（第十四批）：仅商户管理员 ---------------- */
+
+/** 串码的入库成本：优先它自己的入库批次，其次该商品最近一次入库批次，再退商品成本价。 */
+async function serialInboundCost(tid: string, serialRow: any, productId: string): Promise<number> {
+  if (serialRow.purchaseId) {
+    const it = await db
+      .select()
+      .from(purchaseItems)
+      .where(and(eq(purchaseItems.purchaseId, serialRow.purchaseId), eq(purchaseItems.productId, productId)))
+      .limit(1);
+    if (it.length) return num(it[0].costPrice);
+  }
+  return latestInboundCost(tid, productId);
+}
+async function latestInboundCost(tid: string, productId: string): Promise<number> {
+  const rows = await db
+    .select({ costPrice: purchaseItems.costPrice })
+    .from(purchaseItems)
+    .innerJoin(purchases, eq(purchaseItems.purchaseId, purchases.id))
+    .where(and(eq(purchases.tenantId, tid), eq(purchaseItems.productId, productId), eq(purchases.status, 'done')))
+    .orderBy(desc(purchases.createdAt))
+    .limit(1);
+  if (rows.length) return num(rows[0].costPrice);
+  const p = await db.select().from(products).where(eq(products.id, productId)).limit(1);
+  return p.length ? num(p[0].costPrice) : 0;
+}
+
+async function purchaseReturnOut(tid: string, rows: any[]) {
+  const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
+  const storeNames = new Map(storeRows.map((s) => [s.id, s.name]));
+  const prodRows = await db.select().from(products).where(eq(products.tenantId, tid));
+  const prodNames = new Map(prodRows.map((p) => [p.id, p.name]));
+  const out: any[] = [];
+  for (const r of rows) {
+    const items = await db.select().from(purchaseReturnItems).where(eq(purchaseReturnItems.returnId, r.id));
+    out.push({
+      id: r.id,
+      return_no: r.returnNo,
+      supplier: r.supplier,
+      store_id: r.storeId,
+      store_name: storeNames.get(r.storeId) ?? '',
+      total_amount: num(r.totalAmount),
+      account_id: r.accountId,
+      status: r.status,
+      note: r.note,
+      created_at: r.createdAt,
+      confirmed_at: r.confirmedAt,
+      items: items.map((i) => ({
+        id: i.id,
+        product_id: i.productId,
+        product_name: prodNames.get(i.productId) ?? '',
+        qty: i.qty,
+        return_price: num(i.returnPrice),
+        cost_price: num(i.costPrice),
+        serials: parseSerialList(i.serials),
+      })),
+    });
+  }
+  return out;
+}
+
+/* 新建采购退货单：只建单（pending），确认执行才出库 */
+router.post(
+  '/purchase-returns',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const { supplier, storeId, accountId, note, items } = req.body || {};
+    if (!storeId) return err(res, 400, '请选择出库门店（可为总仓）');
+    if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
+    if (!Array.isArray(items) || !items.length) return err(res, 400, '退货明细不能为空');
+    if (accountId) {
+      const acc = await db.select().from(finAccounts).where(and(eq(finAccounts.id, String(accountId)), eq(finAccounts.tenantId, tid))).limit(1);
+      if (!acc.length) return err(res, 400, '退款入账账户不存在');
+    }
+    const locked = await lockedSerialSet(tid);
+    const normItems: any[] = [];
+    let total = 0;
+    for (const it of items) {
+      const productId = String(it.productId || '');
+      const pr = await db.select().from(products).where(and(eq(products.id, productId), eq(products.tenantId, tid))).limit(1);
+      if (!pr.length) return err(res, 400, '退货明细里有不属于当前商户的商品');
+      const ss: string[] = (Array.isArray(it.serials) ? it.serials : [])
+        .map((x: any) => normalizeSerial(x))
+        .filter(Boolean);
+      if (pr[0].serialManaged) {
+        if (!ss.length) return err(res, 400, `串号商品「${pr[0].name}」请逐台选择要退的串码`);
+        assertSerialNoDupInBatch(ss);
+        let costSum = 0;
+        for (const s of ss) {
+          const row = await db
+            .select()
+            .from(serials)
+            .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, storeId), eq(serials.productId, productId)))
+            .limit(1);
+          if (!row.length) return err(res, 400, `串号 ${s} 不在出库门店库存中`);
+          if (locked.has(s)) return err(res, 400, `串号 ${s} 已在待确认的调拨/退库单中，不能重复发起`);
+          costSum += await serialInboundCost(tid, row[0], productId);
+        }
+        const cost = ss.length ? round2(costSum / ss.length) : 0;
+        const price = it.returnPrice != null && it.returnPrice !== '' ? round2(num(it.returnPrice)) : cost;
+        if (!(price >= 0)) return err(res, 400, '退货价不正确');
+        total = round2(total + price * ss.length);
+        normItems.push({ productId, qty: ss.length, returnPrice: price, costPrice: cost, serials: ss });
+      } else {
+        const q = Math.floor(num(it.qty));
+        if (!q || q <= 0) return err(res, 400, `商品「${pr[0].name}」退货数量不正确`);
+        const st = await db.select().from(stock).where(and(eq(stock.storeId, storeId), eq(stock.productId, productId))).limit(1);
+        if (!st.length || st[0].qty < q) return err(res, 400, `商品「${pr[0].name}」库存不足`);
+        const cost = await latestInboundCost(tid, productId);
+        const price = it.returnPrice != null && it.returnPrice !== '' ? round2(num(it.returnPrice)) : cost;
+        if (!(price >= 0)) return err(res, 400, '退货价不正确');
+        total = round2(total + price * q);
+        normItems.push({ productId, qty: q, returnPrice: price, costPrice: cost, serials: [] });
+      }
+    }
+    let no = purchaseReturnNo();
+    for (let i = 0; i < 5; i++) {
+      const ex = await db.select().from(purchaseReturns).where(eq(purchaseReturns.returnNo, no)).limit(1);
+      if (!ex.length) break;
+      no = purchaseReturnNo();
+    }
+    const doc = await db.transaction(async (tx) => {
+      const [r] = await tx
+        .insert(purchaseReturns)
+        .values({
+          tenantId: tid,
+          returnNo: no,
+          supplier: supplier || null,
+          storeId,
+          totalAmount: String(total),
+          accountId: accountId ? String(accountId) : null,
+          status: 'pending',
+          createdBy: req.user!.accountId,
+          note: note || '',
+        })
+        .returning();
+      for (const it of normItems) {
+        await tx.insert(purchaseReturnItems).values({
+          returnId: r.id,
+          productId: it.productId,
+          qty: it.qty,
+          returnPrice: String(it.returnPrice),
+          costPrice: String(it.costPrice),
+          serials: JSON.stringify(it.serials),
+        });
+      }
+      return r;
+    });
+    const [out] = await purchaseReturnOut(tid, [doc]);
+    return res.status(201).json({ ok: true, purchase_return: out });
+  }),
+);
+
+router.get(
+  '/purchase-returns',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const conds = [eq(purchaseReturns.tenantId, tid)];
+    if (req.query.status) conds.push(eq(purchaseReturns.status, String(req.query.status)));
+    const rows = await db.select().from(purchaseReturns).where(and(...conds)).orderBy(desc(purchaseReturns.createdAt)).limit(200);
+    return res.json(await purchaseReturnOut(tid, rows));
+  }),
+);
+
+/* 确认执行采购退货：出库 + 串码置 returned + 轨迹流水；指定了退款账户才记资金流水 */
+router.post(
+  '/purchase-returns/:id/confirm',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db.select().from(purchaseReturns).where(and(eq(purchaseReturns.id, req.params.id), eq(purchaseReturns.tenantId, tid))).limit(1);
+    if (!rows.length) return err(res, 404, '采购退货单不存在');
+    const doc = rows[0];
+    if (doc.status !== 'pending') return err(res, 400, '该采购退货单已处理，不能重复操作');
+    const items = await db.select().from(purchaseReturnItems).where(eq(purchaseReturnItems.returnId, doc.id));
+    if (!items.length) return err(res, 400, '退货明细为空');
+    await db.transaction(async (tx) => {
+      for (const it of items) {
+        const ss = parseSerialList(it.serials);
+        if (ss.length) {
+          for (const s of ss) {
+            const row = await tx
+              .select()
+              .from(serials)
+              .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, doc.storeId)))
+              .limit(1);
+            if (!row.length) throw Object.assign(new Error(`串号 ${s} 已不在出库门店库存中，无法执行退货`), { status: 400 });
+            await tx.update(serials).set({ status: 'returned' }).where(eq(serials.id, row[0].id));
+            await tx.insert(stockMovements).values({ tenantId: tid, storeId: doc.storeId, productId: it.productId, type: 'purchase_return', qtyChange: -1, serial: s, refId: doc.id, remark: `退供应商${doc.supplier ? `：${doc.supplier}` : ''}` });
+          }
+          await adjustStock(tx, tid, doc.storeId, it.productId, -ss.length);
+        } else {
+          const st = await tx.select().from(stock).where(and(eq(stock.storeId, doc.storeId), eq(stock.productId, it.productId))).limit(1);
+          if (!st.length || st[0].qty < it.qty) throw Object.assign(new Error('库存不足，无法执行退货'), { status: 400 });
+          await adjustStock(tx, tid, doc.storeId, it.productId, -it.qty);
+          await tx.insert(stockMovements).values({ tenantId: tid, storeId: doc.storeId, productId: it.productId, type: 'purchase_return', qtyChange: -it.qty, serial: null, refId: doc.id, remark: `退供应商${doc.supplier ? `：${doc.supplier}` : ''}` });
+        }
+      }
+      if (doc.accountId && num(doc.totalAmount) > 0) {
+        await postFlow(tx, {
+          tenantId: tid,
+          storeId: doc.storeId,
+          accountId: doc.accountId,
+          direction: 'in',
+          amount: num(doc.totalAmount),
+          category: '采购退货退款',
+          sourceType: 'purchase_return',
+          sourceId: doc.id,
+          refLabel: doc.returnNo,
+          remark: `退供应商${doc.supplier ? `：${doc.supplier}` : ''}`,
+        });
+      }
+      await tx
+        .update(purchaseReturns)
+        .set({ status: 'done', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
+        .where(eq(purchaseReturns.id, doc.id));
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+/* 撤销采购退货单：仅 pending 可撤销，不动库存 */
+router.post(
+  '/purchase-returns/:id/cancel',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db.select().from(purchaseReturns).where(and(eq(purchaseReturns.id, req.params.id), eq(purchaseReturns.tenantId, tid))).limit(1);
+    if (!rows.length) return err(res, 404, '采购退货单不存在');
+    if (rows[0].status !== 'pending') return err(res, 400, '只有待确认的采购退货单可以撤销');
+    await db.update(purchaseReturns).set({ status: 'cancelled' }).where(eq(purchaseReturns.id, rows[0].id));
+    return res.json({ ok: true });
+  }),
+);
+
 /* 盘点 */
 router.post(
   '/stocktake',
@@ -2446,6 +2932,8 @@ router.post(
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     if (!storeInScope(req, storeId)) return err(res, 403, '门店账号只能在本店或授权门店开单');
+    const checkoutStore = await db.select().from(stores).where(eq(stores.id, storeId)).limit(1);
+    if (checkoutStore.length && checkoutStore[0].isWarehouse) return err(res, 400, '总仓不对外营业，不能开单销售');
     if (!Array.isArray(items) || !items.length) return err(res, 400, '订单明细不能为空');
     const disc = round2(num(discount));
     const ptsUsed = Number(pointsUsed) || 0;

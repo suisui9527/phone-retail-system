@@ -6,6 +6,15 @@ export default function DashboardPage(props: { storeId: string; toast: (m: strin
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // 库存预警小卡（第十五批）：滞销 + 安全库存预警汇总
+  const [alerts, setAlerts] = useState<{ stale_units: number; safety_items: number; total_alerts: number } | null>(null);
+
+  useEffect(() => {
+    api
+      .inventoryAlerts(props.storeId)
+      .then((r) => setAlerts(r.totals))
+      .catch(() => setAlerts(null));
+  }, [props.storeId]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -42,6 +51,16 @@ export default function DashboardPage(props: { storeId: string; toast: (m: strin
         <Kpi label="在售商品" value={fmtInt(data.onSaleProducts)} />
         <Kpi label="会员总数" value={fmtInt(data.memberCount)} />
       </div>
+
+      {alerts && alerts.total_alerts > 0 && (
+        <div className="card">
+          <h3 style={{ marginBottom: 12 }}>库存预警</h3>
+          <p style={{ margin: 0 }}>
+            当前共有 <span className="red bold">{alerts.total_alerts}</span> 项预警：滞销库存 {alerts.stale_units} 台/件、安全库存不足 {alerts.safety_items} 项。
+            <span className="muted">详情见「库存 → 库存预警」。</span>
+          </p>
+        </div>
+      )}
 
       <div className="card">
         <h3 style={{ marginBottom: 12 }}>低库存提醒（≤ 2 件）</h3>

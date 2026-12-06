@@ -1,0 +1,1 @@
+ALTER TABLE "carrier_targets" ADD COLUMN "operator_name" varchar(255) DEFAULT '' NOT NULL;

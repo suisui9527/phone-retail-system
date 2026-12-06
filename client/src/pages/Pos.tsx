@@ -393,7 +393,7 @@ export default function PosPage(props: {
               <option value="" disabled>
                 请选择门店
               </option>
-              {stores.map((s) => (
+              {stores.filter((s) => !s.isWarehouse).map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
                 </option>

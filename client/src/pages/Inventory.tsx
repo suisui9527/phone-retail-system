@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import api, {
+  apiRaw,
   asArray,
   fmtMoney,
   type AuthUser,
   type Movement,
   type Product,
   type Purchase,
+  type PurchaseReturnOrder,
+  type ReturnOrder,
   type SerialTraceResult,
   type StockRow,
   type StocktakeDetail,
@@ -15,7 +18,7 @@ import api, {
 } from '../api';
 import { Empty, Modal } from '../components/ui';
 
-type SubTab = 'stock' | 'purchase' | 'transfer' | 'movements' | 'purchases' | 'trace' | 'stale';
+type SubTab = 'stock' | 'purchase' | 'transfer' | 'returns' | 'movements' | 'purchases' | 'trace' | 'stale' | 'alerts';
 
 function isSerialManaged(p: Product): boolean {
   return p.serialManaged === true || p.hasSerial === true;
@@ -34,6 +37,14 @@ export default function InventoryPage(props: {
 }) {
   const { stores, storeId, toast } = props;
   const [tab, setTab] = useState<SubTab>('stock');
+  // 库存预警角标（第十五批）：按当前门店筛选口径的预警总数
+  const [alertTotal, setAlertTotal] = useState(0);
+  useEffect(() => {
+    api
+      .inventoryAlerts(storeId)
+      .then((r) => setAlertTotal(r.totals?.total_alerts ?? 0))
+      .catch(() => setAlertTotal(0));
+  }, [storeId, tab]);
   // 采购/调拨/盘点需要一家具体门店；顶部选了「全部」时默认用第一家门店
   const concreteStoreId = storeId === 'all' ? (stores[0]?.id ?? '') : storeId;
   const concreteStore = stores.find((s) => s.id === concreteStoreId);
@@ -48,10 +59,14 @@ export default function InventoryPage(props: {
         <button type="button" className={tab === 'stock' ? 'active' : ''} onClick={() => setTab('stock')}>库存</button>
         <button type="button" className={tab === 'purchase' ? 'active' : ''} onClick={() => setTab('purchase')}>采购入库</button>
         <button type="button" className={tab === 'transfer' ? 'active' : ''} onClick={() => setTab('transfer')}>门店调拨</button>
+        <button type="button" className={tab === 'returns' ? 'active' : ''} onClick={() => setTab('returns')}>退库单</button>
         <button type="button" className={tab === 'movements' ? 'active' : ''} onClick={() => setTab('movements')}>流水台账</button>
         <button type="button" className={tab === 'purchases' ? 'active' : ''} onClick={() => setTab('purchases')}>入库单</button>
         <button type="button" className={tab === 'trace' ? 'active' : ''} onClick={() => setTab('trace')}>串码轨迹</button>
         <button type="button" className={tab === 'stale' ? 'active' : ''} onClick={() => setTab('stale')}>库龄积压</button>
+        <button type="button" className={tab === 'alerts' ? 'active' : ''} onClick={() => setTab('alerts')}>
+          库存预警{alertTotal > 0 ? <span className="tag tag-red" style={{ marginLeft: 6 }}>{alertTotal}</span> : null}
+        </button>
       </div>
 
       {tab === 'stock' && <StockTab storeId={storeId} concreteStoreId={concreteStoreId} toast={toast} />}
@@ -61,10 +76,19 @@ export default function InventoryPage(props: {
       {tab === 'transfer' && (
         <TransferTab stores={stores} fromStoreId={concreteStoreId} toast={toast} />
       )}
+      {tab === 'returns' && (
+        <ReturnsTab stores={stores} fromStoreId={concreteStoreId} toast={toast} />
+      )}
       {tab === 'movements' && <MovementsTab storeId={storeId} />}
-      {tab === 'purchases' && <PurchasesTab storeId={storeId} toast={toast} />}
+      {tab === 'purchases' && (
+        <div>
+          <PurchasesTab storeId={storeId} toast={toast} />
+          <PurchaseReturnsSection stores={stores} toast={toast} />
+        </div>
+      )}
       {tab === 'trace' && <SerialTraceTab />}
       {tab === 'stale' && <StaleTab toast={toast} />}
+      {tab === 'alerts' && <AlertsTab stores={stores} storeId={storeId} toast={toast} />}
     </div>
   );
 }
@@ -2429,6 +2453,767 @@ function StaleTab(props: { toast: (m: string) => void }) {
           </table>
         </div>
       )}
+    </div>
+  );
+}
+
+/* ---------------- 退库单（第十四批）：门店 → 总仓，管理员确认收货才过户 ---------------- */
+
+function ReturnsTab(props: { stores: Store[]; fromStoreId: string; toast: (m: string) => void }) {
+  const [products, setProducts] = useState<Product[]>([]);
+  const [stockRows, setStockRows] = useState<StockRow[]>([]);
+  const [productId, setProductId] = useState('');
+  const [qty, setQty] = useState('1');
+  const [serialsText, setSerialsText] = useState('');
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [listKey, setListKey] = useState(0);
+
+  useEffect(() => {
+    api.products('').then((l) => setProducts(asArray<Product>(l))).catch(() => setProducts([]));
+  }, []);
+  useEffect(() => {
+    if (!props.fromStoreId) return;
+    api.stock(props.fromStoreId).then((l) => setStockRows(asArray<StockRow>(l))).catch(() => setStockRows([]));
+  }, [props.fromStoreId, listKey]);
+
+  const inStock = useMemo(() => stockRows.filter((r) => r.qty > 0 || (r.serials?.length ?? 0) > 0), [stockRows]);
+  const selected = products.find((p) => p.id === productId);
+  const selectedStock = stockRows.find((r) => r.productId === productId);
+  const isSerialProduct = selected ? isSerialManaged(selected) : false;
+  const availableQty = isSerialProduct ? selectedStock?.serials?.length ?? 0 : selectedStock?.qty ?? 0;
+  const fromStore = props.stores.find((s) => s.id === props.fromStoreId);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!props.fromStoreId || !selected) {
+      setError('请选择要退库的商品');
+      return;
+    }
+    const serials = splitSerialText(serialsText);
+    if (isSerialProduct && serials.length === 0) {
+      setError('串号商品请填写要退库的串号（可多个，换行或逗号分隔）');
+      return;
+    }
+    if (isSerialProduct && serials.some((x) => !serialFormatOk(x))) {
+      setError('串号须为 15 位纯数字，请检查');
+      return;
+    }
+    const q = isSerialProduct ? serials.length : Math.floor(Number(qty) || 0);
+    if (q <= 0) {
+      setError('请输入退库数量');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.createReturnOrder({
+        fromStoreId: props.fromStoreId,
+        productId: selected.id,
+        ...(isSerialProduct ? { serials } : { qty: q }),
+        ...(note.trim() ? { note: note.trim() } : {}),
+      });
+      props.toast('退库单已提交，等待总仓（管理员）确认收货');
+      setListKey((k) => k + 1);
+      setProductId('');
+      setQty('1');
+      setSerialsText('');
+      setNote('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '退库提交失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      <form onSubmit={submit} style={{ maxWidth: 560 }}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="field">
+          <label htmlFor="rt-product">本店在库商品（退往总仓）</label>
+          <select
+            id="rt-product"
+            className="select"
+            value={productId}
+            onChange={(e) => {
+              setProductId(e.target.value);
+              setSerialsText('');
+            }}
+          >
+            <option value="">请选择商品</option>
+            {inStock.map((r) => {
+              const p = products.find((x) => x.id === r.productId);
+              return (
+                <option key={r.productId} value={r.productId}>
+                  {(p?.name || r.productName || r.productId)}
+                  {p?.spec ? ` · ${p.spec}` : ''}
+                  {' — 在库 '}
+                  {(r.serials?.length ?? 0) > 0 ? `${r.serials!.length} 台` : `${r.qty} 件`}
+                </option>
+              );
+            })}
+          </select>
+          {selected && <span className="small muted">{fromStore?.name ?? ''}在库：{isSerialProduct ? `${availableQty} 台` : `${availableQty} 件`}</span>}
+        </div>
+        {isSerialProduct ? (
+          <div className="field">
+            <label htmlFor="rt-serials">退库串号（可多个，换行/逗号/空格分隔）</label>
+            <textarea
+              id="rt-serials"
+              className="input"
+              rows={3}
+              value={serialsText}
+              onChange={(e) => setSerialsText(e.target.value)}
+              placeholder="逐个填写要退库的串号"
+            />
+            {(selectedStock?.serials?.length ?? 0) > 0 && (
+              <span className="small muted">本店在库串号：{selectedStock!.serials!.join('、')}</span>
+            )}
+          </div>
+        ) : (
+          <div className="field">
+            <label htmlFor="rt-qty">退库数量</label>
+            <input id="rt-qty" className="input" type="number" min={1} value={qty} onChange={(e) => setQty(e.target.value)} />
+          </div>
+        )}
+        <div className="field">
+          <label htmlFor="rt-note">备注（可选）</label>
+          <input id="rt-note" className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="如：滞销退仓" />
+        </div>
+        <div className="form-actions">
+          <button className="btn btn-red" type="submit" disabled={busy}>
+            {busy ? '提交中…' : '提交退库单'}
+          </button>
+          <span className="small muted" style={{ marginLeft: 8 }}>提交后只生成退库单，管理员确认收货后库存才过户到总仓。</span>
+        </div>
+      </form>
+      <ReturnOrdersList toast={props.toast} refreshKey={listKey} onChanged={() => setListKey((k) => k + 1)} />
+    </div>
+  );
+}
+
+function ReturnOrdersList(props: { toast: (m: string) => void; refreshKey: number; onChanged: () => void }) {
+  const [rows, setRows] = useState<ReturnOrder[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [acting, setActing] = useState('');
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRows(asArray<ReturnOrder>(await api.returnOrders()));
+    } catch {
+      setRows([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load, props.refreshKey]);
+
+  const act = async (id: string, kind: 'confirm' | 'reject' | 'cancel') => {
+    const label = kind === 'confirm' ? '确认收货' : kind === 'reject' ? '驳回' : '撤销';
+    if (!window.confirm(`确定要${label}这张退库单吗？`)) return;
+    setActing(id);
+    try {
+      if (kind === 'confirm') await api.confirmReturnOrder(id);
+      else if (kind === 'reject') await api.rejectReturnOrder(id);
+      else await api.cancelReturnOrder(id);
+      props.toast(`退库单已${label}`);
+      await load();
+      props.onChanged();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : `${label}失败`);
+    } finally {
+      setActing('');
+    }
+  };
+
+  const statusText: Record<string, string> = { pending: '待确认', confirmed: '已退库', rejected: '已驳回', cancelled: '已撤销' };
+  return (
+    <div style={{ marginTop: 20 }}>
+      <h3 className="section-title">退库单列表</h3>
+      {loading ? (
+        <div className="empty">正在加载退库单…</div>
+      ) : rows.length === 0 ? (
+        <Empty text="暂无退库单。" />
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>单号</th>
+                <th>退库门店</th>
+                <th>商品</th>
+                <th className="num">数量</th>
+                <th>串号</th>
+                <th>状态</th>
+                <th>发起人</th>
+                <th>时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.return_no}</td>
+                  <td>{r.from_store_name}</td>
+                  <td>{r.product_name}</td>
+                  <td className="num">{r.qty}</td>
+                  <td className="small">{(r.serials || []).join('、') || '—'}</td>
+                  <td>{statusText[r.status] ?? r.status}</td>
+                  <td>{r.created_by_name || '—'}</td>
+                  <td className="small">{String(r.created_at || '').slice(0, 16).replace('T', ' ')}</td>
+                  <td>
+                    {r.status === 'pending' && (
+                      <span style={{ display: 'inline-flex', gap: 6 }}>
+                        {r.can_confirm && (
+                          <button className="btn btn-sm" type="button" disabled={acting === r.id} onClick={() => void act(r.id, 'confirm')}>确认收货</button>
+                        )}
+                        {r.can_reject && (
+                          <button className="btn btn-sm" type="button" disabled={acting === r.id} onClick={() => void act(r.id, 'reject')}>驳回</button>
+                        )}
+                        {r.can_cancel && (
+                          <button className="btn btn-sm" type="button" disabled={acting === r.id} onClick={() => void act(r.id, 'cancel')}>撤销</button>
+                        )}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- 采购退货（第十四批，仅商户管理员） ---------------- */
+
+function PurchaseReturnsSection(props: { stores: Store[]; toast: (m: string) => void }) {
+  const [visible, setVisible] = useState(false);
+  const [rows, setRows] = useState<PurchaseReturnOrder[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [acting, setActing] = useState('');
+  // 建单表单
+  const [supplier, setSupplier] = useState('');
+  const [storeId, setStoreId] = useState('');
+  const [accountId, setAccountId] = useState('');
+  const [accounts, setAccounts] = useState<{ id: string; name: string }[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [stockRows, setStockRows] = useState<StockRow[]>([]);
+  const [productId, setProductId] = useState('');
+  const [qty, setQty] = useState('1');
+  const [serialsText, setSerialsText] = useState('');
+  const [returnPrice, setReturnPrice] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRows(asArray<PurchaseReturnOrder>(await api.purchaseReturns()));
+      setVisible(true);
+    } catch {
+      setVisible(false); // 门店账号无权限时整块不显示
+      setRows([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!visible) return;
+    api.products('').then((l) => setProducts(asArray<Product>(l))).catch(() => setProducts([]));
+    apiRaw
+      .get<{ accounts?: { id: string; name: string }[] }>('/api/finance/list-fin-accounts')
+      .then((r) => setAccounts((r?.accounts || []).map((a) => ({ id: a.id, name: a.name }))))
+      .catch(() => setAccounts([]));
+  }, [visible]);
+
+  useEffect(() => {
+    if (!storeId) {
+      setStockRows([]);
+      return;
+    }
+    api.stock(storeId).then((l) => setStockRows(asArray<StockRow>(l))).catch(() => setStockRows([]));
+  }, [storeId]);
+
+  const inStock = useMemo(() => stockRows.filter((r) => r.qty > 0 || (r.serials?.length ?? 0) > 0), [stockRows]);
+  const selected = products.find((p) => p.id === productId);
+  const selectedStock = stockRows.find((r) => r.productId === productId);
+  const isSerialProduct = selected ? isSerialManaged(selected) : false;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!supplier.trim()) {
+      setError('请填写供应商');
+      return;
+    }
+    if (!storeId || !selected) {
+      setError('请选择出库门店与退货商品');
+      return;
+    }
+    const serials = splitSerialText(serialsText);
+    if (isSerialProduct && serials.length === 0) {
+      setError('串号商品请填写要退货的串号');
+      return;
+    }
+    if (isSerialProduct && serials.some((x) => !serialFormatOk(x))) {
+      setError('串号须为 15 位纯数字，请检查');
+      return;
+    }
+    const q = isSerialProduct ? serials.length : Math.floor(Number(qty) || 0);
+    if (q <= 0) {
+      setError('请输入退货数量');
+      return;
+    }
+    const price = returnPrice.trim() === '' ? undefined : Number(returnPrice);
+    if (price !== undefined && (!Number.isFinite(price) || price < 0)) {
+      setError('退货价不正确');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api.createPurchaseReturn({
+        supplier: supplier.trim(),
+        storeId,
+        accountId: accountId || null,
+        items: [{ productId: selected.id, ...(isSerialProduct ? { serials } : { qty: q }), ...(price !== undefined ? { returnPrice: price } : {}) }],
+      });
+      props.toast('采购退货单已创建，确认执行后库存出库');
+      setProductId('');
+      setQty('1');
+      setSerialsText('');
+      setReturnPrice('');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const act = async (id: string, kind: 'confirm' | 'cancel') => {
+    const label = kind === 'confirm' ? '确认执行退货' : '撤销';
+    if (!window.confirm(`确定要${label}这张采购退货单吗？`)) return;
+    setActing(id);
+    try {
+      if (kind === 'confirm') await api.confirmPurchaseReturn(id);
+      else await api.cancelPurchaseReturn(id);
+      props.toast(`采购退货单已${kind === 'confirm' ? '执行' : '撤销'}`);
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '操作失败');
+    } finally {
+      setActing('');
+    }
+  };
+
+  if (!visible && !loading) return null;
+  const statusText: Record<string, string> = { pending: '待确认', done: '已退货', cancelled: '已撤销' };
+  return (
+    <div style={{ marginTop: 28 }}>
+      <h3 className="section-title">采购退货（退供应商）</h3>
+      <form onSubmit={submit} style={{ maxWidth: 560 }}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="field">
+          <label htmlFor="pr-supplier">供应商</label>
+          <input id="pr-supplier" className="input" value={supplier} onChange={(e) => setSupplier(e.target.value)} placeholder="退货供应商名称" />
+        </div>
+        <div className="field">
+          <label htmlFor="pr-store">出库门店（可总仓）</label>
+          <select id="pr-store" className="select" value={storeId} onChange={(e) => { setStoreId(e.target.value); setProductId(''); }}>
+            <option value="">请选择门店</option>
+            {props.stores.map((s) => (
+              <option key={s.id} value={s.id}>{s.name}{s.isWarehouse ? '（总仓）' : ''}</option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="pr-product">退货商品</label>
+          <select id="pr-product" className="select" value={productId} onChange={(e) => { setProductId(e.target.value); setSerialsText(''); }}>
+            <option value="">请选择商品</option>
+            {inStock.map((r) => {
+              const p = products.find((x) => x.id === r.productId);
+              return (
+                <option key={r.productId} value={r.productId}>
+                  {(p?.name || r.productName || r.productId)}
+                  {p?.spec ? ` · ${p.spec}` : ''}
+                  {' — 在库 '}
+                  {(r.serials?.length ?? 0) > 0 ? `${r.serials!.length} 台` : `${r.qty} 件`}
+                </option>
+              );
+            })}
+          </select>
+        </div>
+        {isSerialProduct ? (
+          <div className="field">
+            <label htmlFor="pr-serials">退货串号（可多个，换行/逗号/空格分隔）</label>
+            <textarea id="pr-serials" className="input" rows={3} value={serialsText} onChange={(e) => setSerialsText(e.target.value)} placeholder="逐个填写要退货的串号" />
+            {(selectedStock?.serials?.length ?? 0) > 0 && (
+              <span className="small muted">在库串号：{selectedStock!.serials!.join('、')}</span>
+            )}
+          </div>
+        ) : (
+          <div className="field">
+            <label htmlFor="pr-qty">退货数量</label>
+            <input id="pr-qty" className="input" type="number" min={1} value={qty} onChange={(e) => setQty(e.target.value)} />
+          </div>
+        )}
+        <div className="field">
+          <label htmlFor="pr-price">退货单价（元，留空=按入库成本）</label>
+          <input id="pr-price" className="input" type="number" min={0} step="0.01" value={returnPrice} onChange={(e) => setReturnPrice(e.target.value)} placeholder="默认取入库成本" />
+        </div>
+        <div className="field">
+          <label htmlFor="pr-account">退款到账账户（可选，选了才记退款流水）</label>
+          <select id="pr-account" className="select" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+            <option value="">不记退款流水</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>{a.name}</option>
+            ))}
+          </select>
+        </div>
+        <div className="form-actions">
+          <button className="btn btn-red" type="submit" disabled={busy}>
+            {busy ? '提交中…' : '新建采购退货单'}
+          </button>
+        </div>
+      </form>
+      {loading ? (
+        <div className="empty">正在加载采购退货单…</div>
+      ) : rows.length === 0 ? (
+        <Empty text="暂无采购退货单。" />
+      ) : (
+        <div className="table-wrap" style={{ marginTop: 12 }}>
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>单号</th>
+                <th>供应商</th>
+                <th>出库门店</th>
+                <th>明细</th>
+                <th className="num">退货金额</th>
+                <th>退款账户</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.return_no}</td>
+                  <td>{r.supplier}</td>
+                  <td>{r.store_name}</td>
+                  <td className="small">
+                    {r.items.map((it, i) => (
+                      <div key={i}>{it.product_name} × {it.qty}（退货价 {fmtMoney(it.return_price)}）{it.serials?.length ? `：${it.serials.join('、')}` : ''}</div>
+                    ))}
+                  </td>
+                  <td className="num">{fmtMoney(r.total_amount)}</td>
+                  <td>{r.account_name || '—'}</td>
+                  <td>{statusText[r.status] ?? r.status}</td>
+                  <td>
+                    {r.status === 'pending' && (
+                      <span style={{ display: 'inline-flex', gap: 6 }}>
+                        {r.can_confirm && (
+                          <button className="btn btn-sm" type="button" disabled={acting === r.id} onClick={() => void act(r.id, 'confirm')}>确认执行</button>
+                        )}
+                        {r.can_cancel && (
+                          <button className="btn btn-sm" type="button" disabled={acting === r.id} onClick={() => void act(r.id, 'cancel')}>撤销</button>
+                        )}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- 库存预警中心（第十五批） ---------------- */
+
+function AlertsTab(props: { stores: Store[]; storeId: string; toast: (m: string) => void }) {
+  const [data, setData] = useState<Awaited<ReturnType<typeof api.inventoryAlerts>> | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [products, setProducts] = useState<Product[]>([]);
+  // 阈值覆盖表单
+  const [ovKind, setOvKind] = useState<'store' | 'product'>('store');
+  const [ovTarget, setOvTarget] = useState('');
+  const [ovDays, setOvDays] = useState('');
+  const [globalDays, setGlobalDays] = useState('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setData(await api.inventoryAlerts(props.storeId));
+    } catch {
+      setData(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [props.storeId]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useEffect(() => {
+    api.authState().then((s) => setIsAdmin(s.user?.role !== 'store_admin')).catch(() => setIsAdmin(false));
+    api.products('').then((l) => setProducts(asArray<Product>(l))).catch(() => setProducts([]));
+  }, []);
+  useEffect(() => {
+    if (data) setGlobalDays(String(data.thresholds.global_days));
+  }, [data]);
+
+  const saveGlobal = async () => {
+    const v = Math.floor(Number(globalDays));
+    if (!Number.isFinite(v) || v < 1) {
+      props.toast('全局阈值天数不正确');
+      return;
+    }
+    try {
+      await api.saveStaleThreshold({ kind: 'global', days: v });
+      props.toast(`滞销预警阈值已设为 ${v} 天`);
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '保存失败');
+    }
+  };
+  const saveOverride = async () => {
+    const v = Math.floor(Number(ovDays));
+    if (!ovTarget) {
+      props.toast(ovKind === 'store' ? '请选择门店' : '请选择商品');
+      return;
+    }
+    if (!Number.isFinite(v) || v < 1) {
+      props.toast('覆盖阈值天数不正确');
+      return;
+    }
+    try {
+      await api.saveStaleThreshold({ kind: ovKind, targetId: ovTarget, days: v });
+      props.toast('覆盖阈值已保存');
+      setOvDays('');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '保存失败');
+    }
+  };
+  const clearOverride = async (kind: 'global' | 'store' | 'product', targetId?: string) => {
+    try {
+      await api.saveStaleThreshold({ kind, targetId, days: null });
+      props.toast('已清除该阈值设置');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '清除失败');
+    }
+  };
+
+  const exportStaleCsv = () => {
+    const rows = data?.stale || [];
+    const header = '类型,串码,商品,门店,数量,入库日期,库龄天数,成本价(元)';
+    const lines = rows.map((r) =>
+      [
+        r.kind === 'serial' ? '串码机' : '数量机（批次近似）',
+        String(r.serial || ''),
+        String(r.product_name || ''),
+        String(r.store_name || ''),
+        String(r.qty ?? 0),
+        String(r.since || '').slice(0, 10),
+        String(r.age_days ?? 0),
+        String(r.cost_price ?? ''),
+      ].join(','),
+    );
+    const blob = new Blob([`﻿${header}\n${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '滞销预警清单.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  const exportSafetyCsv = () => {
+    const rows = data?.safety || [];
+    const header = '商品,规格,门店,现库存,安全库存,缺口';
+    const lines = rows.map((r) =>
+      [String(r.product_name || ''), String(r.spec || ''), String(r.store_name || ''), String(r.stock_now ?? 0), String(r.safety_qty ?? 0), String(r.gap ?? 0)].join(','),
+    );
+    const blob = new Blob([`﻿${header}\n${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '安全库存预警清单.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  if (loading) return <div className="empty">正在加载库存预警…</div>;
+  if (!data) return <Empty text="预警数据加载失败，请稍后重试。" />;
+  const { stale, safety, thresholds, totals } = data;
+  return (
+    <div>
+      <div className="stat-grid">
+        <div className="stat-card">
+          <div className="stat-label">滞销预警（台/件）</div>
+          <div className="stat-value">{totals.stale_units}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">安全库存预警（项）</div>
+          <div className="stat-value">{totals.safety_items}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">预警总数</div>
+          <div className="stat-value">{totals.total_alerts}</div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <h3 className="section-title">滞销阈值设置{isAdmin ? '' : '（仅查看，门店账号不可修改）'}</h3>
+        <p className="page-sub">在库天数超过阈值即预警。优先级：单品覆盖 &gt; 单店覆盖 &gt; 全局阈值（默认 90 天）。</p>
+        {isAdmin && (
+          <div>
+            <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span>全局阈值</span>
+              <input className="input" style={{ maxWidth: 90 }} type="number" min={1} value={globalDays} onChange={(e) => setGlobalDays(e.target.value)} />
+              <span>天</span>
+              <button className="btn btn-sm" type="button" onClick={() => void saveGlobal()}>保存全局阈值</button>
+            </div>
+            <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+              <select className="select" style={{ maxWidth: 110 }} value={ovKind} onChange={(e) => { setOvKind(e.target.value as 'store' | 'product'); setOvTarget(''); }}>
+                <option value="store">按门店</option>
+                <option value="product">按商品</option>
+              </select>
+              {ovKind === 'store' ? (
+                <select className="select" style={{ maxWidth: 200 }} value={ovTarget} onChange={(e) => setOvTarget(e.target.value)}>
+                  <option value="">请选择门店</option>
+                  {props.stores.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                </select>
+              ) : (
+                <select className="select" style={{ maxWidth: 260 }} value={ovTarget} onChange={(e) => setOvTarget(e.target.value)}>
+                  <option value="">请选择商品</option>
+                  {products.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}{p.spec ? ` · ${p.spec}` : ''}</option>
+                  ))}
+                </select>
+              )}
+              <input className="input" style={{ maxWidth: 90 }} type="number" min={1} value={ovDays} onChange={(e) => setOvDays(e.target.value)} placeholder="天数" />
+              <span>天</span>
+              <button className="btn btn-sm" type="button" onClick={() => void saveOverride()}>保存覆盖</button>
+            </div>
+          </div>
+        )}
+        {(thresholds.store_overrides.length > 0 || thresholds.product_overrides.length > 0) && (
+          <div style={{ marginTop: 8 }}>
+            {thresholds.store_overrides.map((o) => (
+              <span key={o.store_id} className="tag" style={{ marginRight: 6 }}>
+                门店「{o.store_name}」{o.days} 天
+                {isAdmin && (
+                  <button className="btn btn-sm btn-ghost" type="button" onClick={() => void clearOverride('store', o.store_id)}>清除</button>
+                )}
+              </span>
+            ))}
+            {thresholds.product_overrides.map((o) => (
+              <span key={o.product_id} className="tag" style={{ marginRight: 6 }}>
+                商品「{o.product_name}」{o.days} 天
+                {isAdmin && (
+                  <button className="btn btn-sm btn-ghost" type="button" onClick={() => void clearOverride('product', o.product_id)}>清除</button>
+                )}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div style={{ marginTop: 20 }}>
+        <div className="toolbar">
+          <h3 className="section-title" style={{ margin: 0 }}>滞销预警</h3>
+          <div className="spacer" />
+          <button className="btn btn-sm" type="button" onClick={exportStaleCsv} disabled={!stale.length}>导出 CSV</button>
+        </div>
+        {stale.length === 0 ? (
+          <Empty text="暂无滞销预警。" />
+        ) : (
+          <div className="table-wrap">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>类型</th>
+                  <th>商品</th>
+                  <th>串码</th>
+                  <th>门店</th>
+                  <th>入库日期</th>
+                  <th className="num">库龄（天）</th>
+                  <th className="num">数量</th>
+                  <th className="num">成本价</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stale.map((r, i) => (
+                  <tr key={i}>
+                    <td>{r.kind === 'serial' ? '串码机' : '数量机（近似）'}</td>
+                    <td>{String(r.product_name || '')}</td>
+                    <td>{String(r.serial || '—')}</td>
+                    <td>{String(r.store_name || '')}</td>
+                    <td>{String(r.since || '').slice(0, 10)}</td>
+                    <td className="num">{String(r.age_days ?? 0)}</td>
+                    <td className="num">{String(r.qty ?? 0)}</td>
+                    <td className="num">{fmtMoney(Number(r.cost_price ?? 0))}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div style={{ marginTop: 20 }}>
+        <div className="toolbar">
+          <h3 className="section-title" style={{ margin: 0 }}>安全库存预警</h3>
+          <div className="spacer" />
+          <button className="btn btn-sm" type="button" onClick={exportSafetyCsv} disabled={!safety.length}>导出 CSV</button>
+        </div>
+        {safety.length === 0 ? (
+          <Empty text="暂无安全库存预警（在「库存」页可设置各商品的安全库存）。" />
+        ) : (
+          <div className="table-wrap">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>商品</th>
+                  <th>规格</th>
+                  <th>门店</th>
+                  <th className="num">现库存</th>
+                  <th className="num">安全库存</th>
+                  <th className="num">缺口</th>
+                </tr>
+              </thead>
+              <tbody>
+                {safety.map((r, i) => (
+                  <tr key={i}>
+                    <td>{String(r.product_name || '')}</td>
+                    <td>{String(r.spec || '—')}</td>
+                    <td>{String(r.store_name || '')}</td>
+                    <td className="num">{String(r.stock_now ?? 0)}</td>
+                    <td className="num">{String(r.safety_qty ?? 0)}</td>
+                    <td className="num">{String(r.gap ?? 0)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -77,6 +77,41 @@
       "when": 1796549679175,
       "tag": "0010_batch11_doc_edit_void",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796551361587,
+      "tag": "0011_carrier_store_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796551559069,
+      "tag": "0012_batch12_carrier_payroll",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1796551693561,
+      "tag": "0013_batch13_target_operator",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1796552058163,
+      "tag": "0014_batch14_warehouse_returns",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1796552513404,
+      "tag": "0015_rent_rule_threshold_metric",
+      "breakpoints": true
     }
   ],
   "version": "7"

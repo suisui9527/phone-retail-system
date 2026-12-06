@@ -687,7 +687,7 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
         <input className="input" style={{ maxWidth: 180 }} placeholder="初始密码" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
         <select className="select" style={{ maxWidth: 200 }} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
           <option value="">选择绑定门店</option>
-          {props.stores.map((s) => (
+          {props.stores.filter((s) => !s.isWarehouse).map((s) => (
             <option key={s.id} value={s.id}>{s.name}</option>
           ))}
         </select>
@@ -821,7 +821,7 @@ function StoreAccountEditForm(props: {
         <div className="field">
           <label>绑定门店（本店）</label>
           <select className="select" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
-            {props.stores.map((s) => (
+            {props.stores.filter((s) => !s.isWarehouse).map((s) => (
               <option key={s.id} value={s.id}>{s.name}</option>
             ))}
           </select>
@@ -838,7 +838,7 @@ function StoreAccountEditForm(props: {
         <div className="field">
           <label>额外授权门店（可达范围 = 本店 + 以下门店）</label>
           <div className="inline-row" style={{ gap: 12, flexWrap: 'wrap' }}>
-            {props.stores.filter((s) => s.id !== storeId).map((s) => (
+            {props.stores.filter((s) => s.id !== storeId && !s.isWarehouse).map((s) => (
               <label key={s.id} className="small">
                 <input
                   type="checkbox"

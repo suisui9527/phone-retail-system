@@ -1,4 +1,4 @@
-import { bigint, boolean, integer, numeric, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
+import { bigint, boolean, integer, jsonb, numeric, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core';
 
 const id = () => uuid('id').defaultRandom().primaryKey();
 const createdAt = () => timestamp('created_at', { withTimezone: true }).defaultNow().notNull();
@@ -73,6 +73,7 @@ export const stores = pgTable('stores', {
   district: varchar('district', { length: 255 }), // 小区（报表维度）
   regionId: uuid('region_id'), // 大区实体（第七批 regions 表）；保存时同步 region 文本，报表维度不变
   districtId: uuid('district_id'), // 小区实体（第七批）
+  isWarehouse: boolean('is_warehouse').default(false).notNull(), // 总仓标记（第十四批）：每商户一个，系统自动建；不出现在 POS 开单与门店账号绑定里
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });
@@ -341,6 +342,55 @@ export const transferOrders = pgTable('transfer_orders', {
   confirmedAt: timestamp('confirmed_at', { withTimezone: true }), // 处理时间
   note: text('note').notNull().default(''),
   createdAt: createdAt(),
+});
+
+/* 退库单（第十四批）：门店把货退回总仓。发起只建单不挪货；商户管理员（代总仓）确认收货后
+ * 复用调拨的 executeTransfer 过户（transfer_out/in 流水，refId = 退库单 id）；驳回/撤销不动库存。
+ * 状态：pending 待确认 | confirmed 已确认 | rejected 已驳回 | cancelled 已撤销。 */
+export const returnOrders = pgTable('return_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  returnNo: varchar('return_no', { length: 32 }).notNull(),
+  fromStoreId: uuid('from_store_id').notNull(), // 退库门店
+  toStoreId: uuid('to_store_id').notNull(), // 总仓
+  productId: uuid('product_id').notNull(),
+  qty: integer('qty').default(0).notNull(),
+  serials: text('serials').notNull().default(''), // JSON 数组字符串
+  status: varchar('status', { length: 32 }).default('pending').notNull(),
+  createdBy: uuid('created_by'),
+  confirmedBy: uuid('confirmed_by'),
+  confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+/* 采购退货单（第十四批，退供应商）：仅商户管理员。建单 pending，确认执行才出库：
+ * 串码置 returned 并写 purchase_return 流水，数量商品扣库存写流水；
+ * 核心采购模型没有逐单应付台账，财务只在建单指定退款账户时记一笔「采购退货退款」入账流水。 */
+export const purchaseReturns = pgTable('purchase_returns', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  returnNo: varchar('return_no', { length: 32 }).notNull(),
+  supplier: varchar('supplier', { length: 255 }),
+  storeId: uuid('store_id').notNull(), // 出库门店（可为总仓）
+  totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 退货总金额（元）
+  accountId: uuid('account_id'), // 退款入账账户（可空；确认时按此记资金流水）
+  status: varchar('status', { length: 32 }).default('pending').notNull(), // pending 待确认 | done 已执行 | cancelled 已撤销
+  createdBy: uuid('created_by'),
+  confirmedBy: uuid('confirmed_by'),
+  confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+export const purchaseReturnItems = pgTable('purchase_return_items', {
+  id: id(),
+  returnId: uuid('return_id').notNull().references(() => purchaseReturns.id),
+  productId: uuid('product_id').notNull().references(() => products.id),
+  qty: integer('qty').notNull(),
+  returnPrice: numeric('return_price', { precision: 12, scale: 2 }).notNull(), // 退货价（元，默认入库成本，可改）
+  costPrice: numeric('cost_price', { precision: 12, scale: 2 }).default('0').notNull(), // 入库成本快照（元）
+  serials: text('serials').notNull().default(''), // JSON 数组字符串
 });
 
 /* ===== v26 同步新增表（各模块按标记行接入，勿改他人标记）===== */
@@ -841,8 +891,9 @@ export const carrierSchemes = pgTable('carrier_schemes', {
   id: id(),
   tenantId: tenantId().references(() => tenants.id),
   name: varchar('name', { length: 255 }).notNull(),
-  scope: varchar('scope', { length: 32 }).default('all').notNull(), // all | store | worker
+  scope: varchar('scope', { length: 32 }).default('all').notNull(), // all | store | worker（旧字段，保留兼容；门店范围以 scope_store_ids 为准）
   storeId: uuid('store_id'),
+  scopeStoreIds: jsonb('scope_store_ids').$type<string[]>(), // 使用范围：门店 id 数组（第十二批）；空/未设 = 全部门店通用
   workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
   note: text('note').notNull().default(''),
   active: boolean('active').default(true).notNull(),
@@ -861,6 +912,7 @@ export const carrierCommissionRules = pgTable('carrier_commission_rules', {
   mode: varchar('mode', { length: 32 }).default('percent').notNull(), // percent | fixed
   rateBp: integer('rate_bp').default(0).notNull(), // 万分比（ratePct × 100）
   fixedAmount: numeric('fixed_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  scopeStoreIds: jsonb('scope_store_ids').$type<string[]>(), // 使用范围：门店 id 数组（第十二批）；空/未设 = 全部门店通用
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });
@@ -870,6 +922,7 @@ export const carrierTargets = pgTable('carrier_targets', {
   tenantId: tenantId().references(() => tenants.id),
   month: varchar('month', { length: 16 }).notNull(), // YYYY-MM
   storeId: uuid('store_id'),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''), // 空 = 全部运营商（第十三批：任务可叠加运营商维度）
   workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
   metric: varchar('metric', { length: 32 }).default('count').notNull(), // count 单量 | amount 金额 | prepaid_deduct 预存款扣减额（第十批）
   targetCount: integer('target_count').default(0).notNull(),
@@ -915,7 +968,9 @@ export const carrierRentRules = pgTable('carrier_rent_rules', {
   operatorName: varchar('operator_name', { length: 255 }).notNull().default(''), // 空 = 全部运营商
   storeId: uuid('store_id'), // 空 = 全部门店
   monthlyAmount: numeric('monthly_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 房补月额（元）
-  thresholdCount: integer('threshold_count'), // 达量门槛：当月该店该运营商业务单量 ≥ N 才发；空 = 无门槛
+  thresholdCount: integer('threshold_count'), // 达量门槛（指标=count 时）：当月该店该运营商业务单量 ≥ N 才发；空 = 无门槛
+  thresholdMetric: varchar('threshold_metric', { length: 32 }).default('count').notNull(), // 门槛指标：count 月业务单量 | commission 月佣金金额 | prepaid_deduct 月预存款扣减额（与达量任务指标对齐）
+  thresholdAmount: numeric('threshold_amount', { precision: 12, scale: 2 }), // 金额类指标门槛（元，commission / prepaid_deduct 时用）；空 = 无门槛
   effectiveFrom: varchar('effective_from', { length: 16 }).notNull().default(''), // 生效起月 YYYY-MM
   effectiveTo: varchar('effective_to', { length: 16 }), // 生效止月 YYYY-MM；空 = 长期有效
   note: text('note').notNull().default(''),
@@ -992,6 +1047,72 @@ export const carrierPrepaidFlows = pgTable('carrier_prepaid_flows', {
   kind: varchar('kind', { length: 16 }).notNull(), // recharge 充值 | deduct 扣减
   amount: numeric('amount', { precision: 12, scale: 2 }).notNull(), // 元（正数）
   note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+/* ---------------- 提成标准 / 提成明细 / 工资明细（第十二批） ---------------- */
+
+export const carrierCommissionStandards = pgTable('carrier_commission_standards', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 255 }).notNull(),
+  storeIds: jsonb('store_ids').$type<string[]>(), // 门店范围（多选）；空/未设 = 全部门店
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''), // 空 = 全部运营商
+  bizType: varchar('biz_type', { length: 255 }).notNull().default(''), // 空 = 全部业务类型
+  mode: varchar('mode', { length: 32 }).default('percent').notNull(), // fixed_per_order 按单固定 | percent 按佣金比例 | tiered 按单量阶梯
+  rateBp: integer('rate_bp').default(0).notNull(), // percent 模式：万分比（ratePct × 100），基数 = 订单佣金
+  fixedAmount: numeric('fixed_amount', { precision: 12, scale: 2 }).default('0').notNull(), // fixed_per_order 模式：每单提成（元）
+  tiers: jsonb('tiers').$type<{ minCount: number; perOrder: number }[]>(), // tiered 模式：[{minCount 达档单量, perOrder 每单提成元}]，取满足的最高档
+  effectiveFrom: varchar('effective_from', { length: 16 }).notNull().default(''), // 生效起月 YYYY-MM
+  effectiveTo: varchar('effective_to', { length: 16 }), // 生效止月 YYYY-MM；空 = 长期有效
+  note: text('note').notNull().default(''),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierCommissionDetails = pgTable('carrier_commission_details', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  month: varchar('month', { length: 16 }).notNull(), // YYYY-MM
+  storeId: uuid('store_id').notNull(),
+  workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
+  staffName: varchar('staff_name', { length: 255 }).notNull().default(''),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  standardId: uuid('standard_id'), // 命中的提成标准；空 = 未匹配到标准（提成 0，单独成行不漏人）
+  standardName: varchar('standard_name', { length: 255 }).notNull().default(''),
+  orderCount: integer('order_count').default(0).notNull(),
+  commissionTotal: numeric('commission_total', { precision: 12, scale: 2 }).default('0').notNull(), // 该组订单佣金合计（元）
+  basis: varchar('basis', { length: 16 }).default('estimate').notNull(), // actual 下账口径（按结算单 actual÷calc 折算） | estimate 预估
+  ratio: numeric('ratio', { precision: 8, scale: 4 }).default('1').notNull(), // 折算比（预估 = 1）
+  payable: numeric('payable', { precision: 12, scale: 2 }).default('0').notNull(), // 提成额（元，已折算）
+  createdAt: createdAt(),
+});
+
+export const carrierPayrolls = pgTable(
+  'carrier_payrolls',
+  {
+    id: id(),
+    tenantId: tenantId().references(() => tenants.id),
+    month: varchar('month', { length: 16 }).notNull(), // YYYY-MM
+    storeId: uuid('store_id').notNull(),
+    status: varchar('status', { length: 32 }).default('draft').notNull(), // draft 草稿 | confirmed 已确认
+    note: text('note').notNull().default(''),
+    createdAt: createdAt(),
+  },
+  (t) => [unique('carrier_payrolls_dim_unique').on(t.tenantId, t.month, t.storeId)],
+);
+
+export const carrierPayrollLines = pgTable('carrier_payroll_lines', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  payrollId: uuid('payroll_id').notNull().references(() => carrierPayrolls.id),
+  workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
+  staffName: varchar('staff_name', { length: 255 }).notNull().default(''),
+  commissionAmount: numeric('commission_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 运营商提成（来自提成明细汇总，元）
+  rewardAmount: numeric('reward_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 当月达量奖励（按工号归属，元）
+  baseSalary: numeric('base_salary', { precision: 12, scale: 2 }).default('0').notNull(), // 基本工资（手工，元）
+  allowance: numeric('allowance', { precision: 12, scale: 2 }).default('0').notNull(), // 补贴（手工，元）
+  deduction: numeric('deduction', { precision: 12, scale: 2 }).default('0').notNull(), // 扣款（手工，元）
   createdAt: createdAt(),
 });
 

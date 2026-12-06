@@ -19,9 +19,13 @@ import { requireAuth } from '../auth';
 import { db } from '../db';
 import {
   carrierChannels,
+  carrierCommissionDetails,
   carrierCommissionRules,
+  carrierCommissionStandards,
   carrierConfigs,
   carrierOrders,
+  carrierPayrolls,
+  carrierPayrollLines,
   carrierPlans,
   carrierPlanUsers,
   carrierPrepaidFlows,
@@ -122,7 +126,19 @@ function carrierOrderRow(
 }
 
 type CarrierRuleRow = typeof carrierCommissionRules.$inferSelect;
-/** 按方案与匹配优先级（套餐 > 业务类型 > 运营商）找一条佣金规则，算出佣金（元）。 */
+/** 使用范围（门店 id 数组）：空/未设 = 全部门店通用（第十二批）。 */
+function scopeIdsOf(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.map((x) => String(x ?? '').trim()).filter(Boolean);
+}
+/** 入参里的门店范围：逐个校验门店存在，去重后返回。 */
+async function parseScopeStoreIds(tid: string, raw: unknown): Promise<string[]> {
+  const ids = [...new Set(scopeIdsOf(raw))];
+  for (const id of ids) await requireStore(tid, id);
+  return ids;
+}
+/** 按方案与匹配优先级（套餐 > 业务类型 > 运营商）找一条佣金规则，算出佣金（元）。
+ *  第十二批：先按订单门店过滤使用范围——范围含该店的规则优先于全店通用规则，再走特异性打分。 */
 function matchCommission(
   rules: CarrierRuleRow[],
   schemeId: string | null,
@@ -130,6 +146,7 @@ function matchCommission(
   bizType: string,
   planName: string,
   amountYuan: number,
+  storeId?: string,
 ): { ruleId: string | null; commission: number } {
   const pool = rules.filter((r) => r.active && (schemeId != null ? r.schemeId === schemeId : r.schemeId == null));
   const score = (r: CarrierRuleRow): number => {
@@ -138,14 +155,25 @@ function matchCommission(
     if (r.operatorName && r.operatorName !== operatorName) return -1;
     return (r.planName ? 4 : 0) + (r.bizType ? 2 : 0) + (r.operatorName ? 1 : 0);
   };
-  let best: CarrierRuleRow | null = null;
-  let bestScore = -1;
-  for (const r of pool) {
-    const sc = score(r);
-    if (sc > bestScore) {
-      best = r;
-      bestScore = sc;
+  const pick = (list: CarrierRuleRow[]): CarrierRuleRow | null => {
+    let best: CarrierRuleRow | null = null;
+    let bestScore = -1;
+    for (const r of list) {
+      const sc = score(r);
+      if (sc > bestScore) {
+        best = r;
+        bestScore = sc;
+      }
     }
+    return bestScore >= 0 ? best : null;
+  };
+  let best: CarrierRuleRow | null = null;
+  if (storeId) {
+    const scoped = pool.filter((r) => scopeIdsOf(r.scopeStoreIds).includes(storeId));
+    best = pick(scoped);
+    if (!best) best = pick(pool.filter((r) => scopeIdsOf(r.scopeStoreIds).length === 0));
+  } else {
+    best = pick(pool);
   }
   if (!best) return { ruleId: null, commission: 0 };
   const commission = best.mode === 'percent' ? round2((amountYuan * best.rateBp) / 10000) : yuan(best.fixedAmount);
@@ -174,7 +202,7 @@ async function prepaidProgress(tid: string, t: CarrierTargetRow) {
       sql`${carrierPrepaidFlows.createdAt} >= ${new Date(from)}`,
       sql`${carrierPrepaidFlows.createdAt} < ${new Date(to)}`,
     ));
-  const rows = flows.filter((f) => t.storeId == null || f.storeId === t.storeId);
+  const rows = flows.filter((f) => (t.storeId == null || f.storeId === t.storeId) && (!t.operatorName || f.operatorName === t.operatorName));
   const deductTotal = round2(rows.reduce((sum, f) => sum + num(f.amount), 0));
   const reached = num(t.targetAmount) > 0 && deductTotal >= num(t.targetAmount);
   return { deductTotal, flowCount: rows.length, reached };
@@ -182,7 +210,7 @@ async function prepaidProgress(tid: string, t: CarrierTargetRow) {
 
 function targetProgress(t: CarrierTargetRow, monthOrders: CarrierOrderRow[]) {
   const rows = monthOrders.filter(
-    (o) => (t.storeId == null || o.storeId === t.storeId) && (t.workerNo === '' || o.workerNo === t.workerNo),
+    (o) => (t.storeId == null || o.storeId === t.storeId) && (t.workerNo === '' || o.workerNo === t.workerNo) && (!t.operatorName || o.operatorName === t.operatorName),
   );
   const achievedCount = rows.length;
   const achievedAmount = round2(rows.reduce((sum, o) => sum + num(o.amount), 0));
@@ -254,6 +282,13 @@ carrierRouter.post(
         .update(carrierConfigs)
         .set({ kind, name, active, ...(estRate !== undefined ? { estDeductionRate: estRate } : {}) })
         .where(eq(carrierConfigs.id, rows[0].id));
+      // 业务类型改名：规则/提成标准/套餐按名称匹配，同步改名避免静默失效（历史业务单不改）
+      if (kind === 'biztype' && rows[0].name !== name) {
+        const old = rows[0].name;
+        await db.update(carrierCommissionRules).set({ bizType: name }).where(and(eq(carrierCommissionRules.tenantId, tid), eq(carrierCommissionRules.bizType, old)));
+        await db.update(carrierCommissionStandards).set({ bizType: name }).where(and(eq(carrierCommissionStandards.tenantId, tid), eq(carrierCommissionStandards.bizType, old)));
+        await db.update(carrierPlans).set({ bizType: name }).where(and(eq(carrierPlans.tenantId, tid), eq(carrierPlans.bizType, old)));
+      }
       return res.json({ ok: true, id: rows[0].id });
     }
     const [row] = await db
@@ -402,13 +437,16 @@ carrierRouter.post(
     const b = req.body || {};
     const workerNo = s(b.workerNo, 30);
     if (!workerNo) fail('请填写工号');
+    // 第十二批：工号必须归属门店（员工调店 = 改挂门店，历史业务单不受影响）
     const storeId = qid(b.storeId);
-    if (storeId) await requireStore(tid, storeId);
+    if (!storeId) fail('请选择归属门店：工号必须挂在一家门店下');
+    await requireStore(tid, storeId);
+    const operatorName = s(b.operatorName, 30);
     const vals = {
       storeId,
       workerNo,
       staffName: s(b.staffName, 30),
-      operatorName: s(b.operatorName, 30),
+      operatorName,
       active: b.active !== false,
     };
     if (b.id) {
@@ -418,9 +456,30 @@ carrierRouter.post(
         .where(sql`${carrierWorkerNos.id} = ${b.id} AND ${carrierWorkerNos.tenantId} = ${tid}`)
         .limit(1);
       if (!rows.length) fail('这个工号不存在');
+      const dup = await db
+        .select()
+        .from(carrierWorkerNos)
+        .where(and(
+          eq(carrierWorkerNos.tenantId, tid),
+          eq(carrierWorkerNos.operatorName, operatorName),
+          eq(carrierWorkerNos.workerNo, workerNo),
+          sql`${carrierWorkerNos.id} <> ${rows[0].id}`,
+        ))
+        .limit(1);
+      if (dup.length) fail(`工号 ${workerNo} 在运营商「${operatorName || '未填'}」下已登记（员工 ${dup[0].staffName || '未填'}），不能重复登记`);
       await db.update(carrierWorkerNos).set(vals).where(eq(carrierWorkerNos.id, rows[0].id));
       return res.json({ ok: true, id: rows[0].id });
     }
+    const dup = await db
+      .select()
+      .from(carrierWorkerNos)
+      .where(and(
+        eq(carrierWorkerNos.tenantId, tid),
+        eq(carrierWorkerNos.operatorName, operatorName),
+        eq(carrierWorkerNos.workerNo, workerNo),
+      ))
+      .limit(1);
+    if (dup.length) fail(`工号 ${workerNo} 在运营商「${operatorName || '未填'}」下已登记（员工 ${dup[0].staffName || '未填'}），不能重复登记`);
     const [row] = await db.insert(carrierWorkerNos).values({ tenantId: tid, ...vals }).returning();
     return res.json({ ok: true, id: row.id });
   }),
@@ -433,13 +492,39 @@ carrierRouter.post(
     const tid = tenant(req, res);
     if (!tid) return;
     const b = req.body || {};
-    const storeId = qid(b.storeId);
-    if (!storeId) fail('请选择门店');
-    await requireStore(tid, storeId);
     const operatorName = s(b.operatorName, 30);
     const bizType = s(b.bizType, 30);
     if (!operatorName) fail('请选择运营商');
     if (!bizType) fail('请选择业务类型');
+    // 第十二批：工号必须来自工号档案——选中工号自动带出归属门店作为订单门店（管理员可改选其他门店）
+    const workerId = qid(b.workerId);
+    const workerNoInput = s(b.workerNo, 30);
+    let workerRow: typeof carrierWorkerNos.$inferSelect | null = null;
+    if (workerId) {
+      const w = await db
+        .select()
+        .from(carrierWorkerNos)
+        .where(sql`${carrierWorkerNos.id} = ${workerId} AND ${carrierWorkerNos.tenantId} = ${tid}`)
+        .limit(1);
+      if (!w.length) fail('所选工号不存在，请重新选择');
+      workerRow = w[0];
+    } else if (workerNoInput) {
+      const w = await db
+        .select()
+        .from(carrierWorkerNos)
+        .where(and(
+          eq(carrierWorkerNos.tenantId, tid),
+          eq(carrierWorkerNos.operatorName, operatorName),
+          eq(carrierWorkerNos.workerNo, workerNoInput),
+        ));
+      if (!w.length) fail(`工号 ${workerNoInput} 尚未登记，请先在「套餐与渠道 → 工号登记」中登记并归属门店后再办单`);
+      workerRow = w.find((x) => x.storeId) ?? w[0];
+    }
+    if (!workerRow) fail('请选择办理工号');
+    if (!workerRow.storeId) fail('该工号尚未登记归属门店，请先在「套餐与渠道 → 工号登记」中补齐归属后再办单');
+    const workerNo = workerRow.workerNo;
+    const storeId: string = qid(b.storeId) ?? (workerRow.storeId as string);
+    await requireStore(tid, storeId);
     const planId = qid(b.planId);
     const memberId = qid(b.memberId);
     const schemeId = qid(b.schemeId);
@@ -482,6 +567,11 @@ carrierRouter.post(
         .where(sql`${carrierSchemes.id} = ${schemeId} AND ${carrierSchemes.tenantId} = ${tid}`)
         .limit(1);
       if (!sc.length) fail('所选佣金方案不存在');
+      // 第十二批：方案使用范围校验——下哪个店的账就按哪个店的规则走，方案不适用于该店直接拦截
+      const scScope = scopeIdsOf(sc[0].scopeStoreIds);
+      if (scScope.length && !scScope.includes(storeId)) fail('所选佣金方案不适用于该门店，请选择该门店可用的方案');
+      if (!scScope.length && sc[0].scope === 'store' && sc[0].storeId && sc[0].storeId !== storeId) fail('所选佣金方案不适用于该门店，请选择该门店可用的方案');
+      if (sc[0].scope === 'worker' && sc[0].workerNo && sc[0].workerNo !== workerNo) fail(`所选佣金方案限定工号 ${sc[0].workerNo}，与办理工号不一致`);
     }
     const amount = yuan(b.amountYuan);
     if (amount < 0 || amount > 10000000) fail('业务金额不正确');
@@ -493,14 +583,13 @@ carrierRouter.post(
       if (commission < 0 || commission > 10000000) fail('佣金金额不正确');
     } else {
       const rules = await db.select().from(carrierCommissionRules).where(eq(carrierCommissionRules.tenantId, tid));
-      const matched = matchCommission(rules, schemeId, operatorName, bizType, planName, amount);
+      const matched = matchCommission(rules, schemeId, operatorName, bizType, planName, amount, storeId);
       commission = matched.commission;
       ruleId = matched.ruleId;
     }
     const orderNo = carrierNo();
     const note = s(b.note, 120);
     const idCard = s(b.idCard, 20);
-    const workerNo = s(b.workerNo, 30);
     const inserted = await db.transaction(async (tx) => {
       const [row] = await tx
         .insert(carrierOrders)
@@ -884,16 +973,21 @@ carrierRouter.get(
     const rows = await db.select().from(carrierSchemes).where(eq(carrierSchemes.tenantId, tid)).orderBy(desc(carrierSchemes.id));
     const names = await storeNameMap(tid);
     return res.json({
-      schemes: rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        scope: r.scope,
-        store_id: r.storeId,
-        store_name: r.storeId ? names.get(r.storeId) ?? '' : '',
-        worker_no: r.workerNo,
-        note: r.note,
-        active: r.active,
-      })),
+      schemes: rows.map((r) => {
+        const scopeIds = scopeIdsOf(r.scopeStoreIds);
+        return {
+          id: r.id,
+          name: r.name,
+          scope: r.scope,
+          store_id: r.storeId,
+          store_name: r.storeId ? names.get(r.storeId) ?? '' : '',
+          scope_store_ids: scopeIds,
+          scope_store_names: scopeIds.map((id) => names.get(id) ?? ''),
+          worker_no: r.workerNo,
+          note: r.note,
+          active: r.active,
+        };
+      }),
     });
   }),
 );
@@ -910,6 +1004,9 @@ carrierRouter.post(
     if (scope !== 'all' && scope !== 'store' && scope !== 'worker') fail('适用范围不正确');
     const storeId = qid(b.storeId);
     if (storeId) await requireStore(tid, storeId);
+    // 第十二批：使用范围改为门店多选（scopeStoreIds）；未传 = 更新时保持原值 / 新建时全店通用
+    const scopeStoreIds: string[] | undefined =
+      b.scopeStoreIds !== undefined ? await parseScopeStoreIds(tid, b.scopeStoreIds) : undefined;
     const vals = {
       name,
       scope,
@@ -917,6 +1014,7 @@ carrierRouter.post(
       workerNo: s(b.workerNo, 30),
       note: s(b.note, 120),
       active: b.active !== false,
+      ...(scopeStoreIds !== undefined ? { scopeStoreIds } : {}),
     };
     if (b.id) {
       const rows = await db
@@ -928,7 +1026,7 @@ carrierRouter.post(
       await db.update(carrierSchemes).set(vals).where(eq(carrierSchemes.id, rows[0].id));
       return res.json({ ok: true, id: rows[0].id });
     }
-    const [row] = await db.insert(carrierSchemes).values({ tenantId: tid, ...vals }).returning();
+    const [row] = await db.insert(carrierSchemes).values({ tenantId: tid, scopeStoreIds: [], ...vals }).returning();
     return res.json({ ok: true, id: row.id });
   }),
 );
@@ -941,22 +1039,28 @@ carrierRouter.get(
     if (!tid) return;
     const rows = await db.select().from(carrierCommissionRules).where(eq(carrierCommissionRules.tenantId, tid)).orderBy(desc(carrierCommissionRules.id));
     const schemeNames = await schemeNameMap(tid);
+    const storeNames = await storeNameMap(tid);
     return res.json({
-      rules: rows.map((r) => ({
-        id: r.id,
-        category_id: r.categoryId,
-        category_name: r.categoryName,
-        scheme_id: r.schemeId,
-        scheme_name: r.schemeId ? schemeNames.get(r.schemeId) ?? '' : '',
-        operator_name: r.operatorName,
-        biz_type: r.bizType,
-        plan_name: r.planName,
-        mode: r.mode,
-        rate_bp: r.rateBp,
-        rate_pct: round2(r.rateBp / 100),
-        fixed_cents: yuan(r.fixedAmount),
-        active: r.active,
-      })),
+      rules: rows.map((r) => {
+        const scopeIds = scopeIdsOf(r.scopeStoreIds);
+        return {
+          id: r.id,
+          category_id: r.categoryId,
+          category_name: r.categoryName,
+          scheme_id: r.schemeId,
+          scheme_name: r.schemeId ? schemeNames.get(r.schemeId) ?? '' : '',
+          operator_name: r.operatorName,
+          biz_type: r.bizType,
+          plan_name: r.planName,
+          mode: r.mode,
+          rate_bp: r.rateBp,
+          rate_pct: round2(r.rateBp / 100),
+          fixed_cents: yuan(r.fixedAmount),
+          scope_store_ids: scopeIds,
+          scope_store_names: scopeIds.map((id) => storeNames.get(id) ?? ''),
+          active: r.active,
+        };
+      }),
     });
   }),
 );
@@ -993,6 +1097,9 @@ carrierRouter.post(
         .limit(1);
       if (!sc.length) fail('所选佣金方案不存在');
     }
+    // 第十二批：使用范围门店多选；未传 = 更新时保持原值 / 新建时全店通用
+    const scopeStoreIds: string[] | undefined =
+      b.scopeStoreIds !== undefined ? await parseScopeStoreIds(tid, b.scopeStoreIds) : undefined;
     const vals = {
       categoryId,
       categoryName,
@@ -1004,6 +1111,7 @@ carrierRouter.post(
       rateBp: Math.round(ratePct * 100), // 百分比 → 万分比
       fixedAmount: String(fixedYuan),
       active: b.active !== false,
+      ...(scopeStoreIds !== undefined ? { scopeStoreIds } : {}),
     };
     if (b.id) {
       const rows = await db
@@ -1015,7 +1123,7 @@ carrierRouter.post(
       await db.update(carrierCommissionRules).set(vals).where(eq(carrierCommissionRules.id, rows[0].id));
       return res.json({ ok: true, id: rows[0].id });
     }
-    const [row] = await db.insert(carrierCommissionRules).values({ tenantId: tid, ...vals }).returning();
+    const [row] = await db.insert(carrierCommissionRules).values({ tenantId: tid, scopeStoreIds: [], ...vals }).returning();
     return res.json({ ok: true, id: row.id });
   }),
 );
@@ -1056,6 +1164,7 @@ carrierRouter.get(
         month: t.month,
         store_id: t.storeId,
         store_name: t.storeId ? names.get(t.storeId) ?? '' : '',
+        operator_name: t.operatorName,
         worker_no: t.workerNo,
         metric: t.metric,
         target_count: t.targetCount,
@@ -1100,6 +1209,7 @@ carrierRouter.post(
     const vals = {
       month,
       storeId,
+      operatorName: s(b.operatorName, 30),
       workerNo: s(b.workerNo, 30),
       metric,
       targetCount,
@@ -1344,6 +1454,8 @@ carrierRouter.get(
         store_name: r.storeId ? (names.get(r.storeId) ?? '') : '',
         monthly_amount_cents: yuan(r.monthlyAmount),
         threshold_count: r.thresholdCount,
+        threshold_metric: r.thresholdMetric || 'count',
+        threshold_amount_cents: r.thresholdAmount == null ? null : yuan(r.thresholdAmount),
         effective_from: r.effectiveFrom,
         effective_to: r.effectiveTo,
         note: r.note,
@@ -1364,11 +1476,25 @@ carrierRouter.post(
     if (storeId) await requireStore(tid, storeId);
     const amount = yuan(b.monthlyAmountYuan);
     if (!Number.isFinite(amount) || amount < 0 || amount > 10000000) fail('房补月额不正确');
+    // 门槛指标化：count 月业务单量（存量默认，行为不变）| commission 月佣金金额 | prepaid_deduct 月预存款扣减额
+    const thresholdMetric = ['count', 'commission', 'prepaid_deduct'].includes(s(b.thresholdMetric, 32)) ? s(b.thresholdMetric, 32) : 'count';
     let thresholdCount: number | null = null;
-    if (b.thresholdCount !== undefined && b.thresholdCount !== null && b.thresholdCount !== '') {
-      const n = Number(b.thresholdCount);
-      if (!Number.isInteger(n) || n < 0 || n > 1000000) fail('达量门槛应为不小于 0 的整数（单量）');
-      thresholdCount = n;
+    let thresholdAmount: string | null = null;
+    const rawThreshold = b.thresholdValue !== undefined && b.thresholdValue !== null && b.thresholdValue !== ''
+      ? b.thresholdValue
+      : thresholdMetric === 'count'
+        ? b.thresholdCount
+        : b.thresholdAmountYuan;
+    if (rawThreshold !== undefined && rawThreshold !== null && rawThreshold !== '') {
+      if (thresholdMetric === 'count') {
+        const n = Number(rawThreshold);
+        if (!Number.isInteger(n) || n < 0 || n > 1000000) fail('达量门槛（单量）应为不小于 0 的整数');
+        thresholdCount = n;
+      } else {
+        const n = yuan(rawThreshold);
+        if (!Number.isFinite(n) || n < 0 || n > 100000000) fail('达量门槛（金额）不正确');
+        thresholdAmount = String(n);
+      }
     }
     const effectiveFrom = s(b.effectiveFrom, 16);
     if (!MONTH_RE.test(effectiveFrom)) fail('生效起月格式应为 YYYY-MM');
@@ -1381,6 +1507,8 @@ carrierRouter.post(
       storeId,
       monthlyAmount: String(amount),
       thresholdCount,
+      thresholdMetric,
+      thresholdAmount,
       effectiveFrom,
       effectiveTo,
       note: s(b.note, 200),
@@ -1536,7 +1664,20 @@ carrierRouter.post(
       let rentRuleId: string | null = null;
       if (cands.length) {
         const rule = cands[0];
-        if (rule.thresholdCount == null || g.count >= rule.thresholdCount) {
+        // 门槛按规则所选指标判定：count=当月单量快照（存量默认）/ commission=当月佣金汇总（g.sum，与 calcCommission 同口径）/
+        // prepaid_deduct=当月预存款扣减额（复用达量任务的 prepaidProgress 累计逻辑，不另造口径）
+        let thresholdReached = true;
+        if (rule.thresholdMetric === 'commission') {
+          thresholdReached = rule.thresholdAmount == null || g.sum >= num(rule.thresholdAmount);
+        } else if (rule.thresholdMetric === 'prepaid_deduct') {
+          if (rule.thresholdAmount != null) {
+            const pp = await prepaidProgress(tid, { month, storeId, operatorName, targetAmount: rule.thresholdAmount } as unknown as CarrierTargetRow);
+            thresholdReached = pp.deductTotal >= num(rule.thresholdAmount);
+          }
+        } else {
+          thresholdReached = rule.thresholdCount == null || g.count >= rule.thresholdCount;
+        }
+        if (thresholdReached) {
           rent = yuan(rule.monthlyAmount);
           rentRuleId = rule.id;
         }
@@ -1975,5 +2116,661 @@ carrierRouter.post(
       });
     });
     return res.json({ ok: true });
+  }),
+);
+
+/* ---------------- 提成标准（第十二批） ---------------- */
+
+type StandardRow = typeof carrierCommissionStandards.$inferSelect;
+/** 提成标准匹配：门店范围（选店 > 全店）> 运营商 > 业务类型，同分取最新。 */
+function matchStandard(
+  standards: StandardRow[],
+  storeId: string,
+  operatorName: string,
+  bizType: string,
+): StandardRow | null {
+  let best: StandardRow | null = null;
+  let bestScore = -1;
+  for (const st of standards) {
+    if (!st.active) continue;
+    const scope = scopeIdsOf(st.storeIds);
+    if (scope.length && !scope.includes(storeId)) continue;
+    if (st.operatorName && st.operatorName !== operatorName) continue;
+    if (st.bizType && st.bizType !== bizType) continue;
+    const sc = (scope.length ? 4 : 0) + (st.operatorName ? 2 : 0) + (st.bizType ? 1 : 0);
+    if (sc > bestScore || (sc === bestScore && best && st.createdAt.getTime() > best.createdAt.getTime())) {
+      best = st;
+      bestScore = sc;
+    }
+  }
+  return best;
+}
+
+function standardRawPayable(st: StandardRow, groupOrders: CarrierOrderRow[]): number {
+  if (st.mode === 'fixed_per_order') return round2(groupOrders.length * yuan(st.fixedAmount));
+  if (st.mode === 'tiered') {
+    const tiers = (Array.isArray(st.tiers) ? st.tiers : [])
+      .filter((t) => t && Number.isFinite(Number(t.minCount)) && Number.isFinite(Number(t.perOrder)))
+      .sort((a, z) => Number(a.minCount) - Number(z.minCount));
+    let per = 0;
+    for (const t of tiers) if (groupOrders.length >= Number(t.minCount)) per = Number(t.perOrder);
+    return round2(groupOrders.length * per);
+  }
+  // percent：订单佣金 × 比例
+  const sum = groupOrders.reduce((acc, o) => acc + yuan(o.commission), 0);
+  return round2((sum * st.rateBp) / 10000);
+}
+
+function standardRow(r: StandardRow, storeNames: Map<string, string>): Record<string, unknown> {
+  const ids = scopeIdsOf(r.storeIds);
+  return {
+    id: r.id,
+    name: r.name,
+    store_ids: ids,
+    store_names: ids.map((id) => storeNames.get(id) ?? ''),
+    operator_name: r.operatorName,
+    biz_type: r.bizType,
+    mode: r.mode,
+    rate_bp: r.rateBp,
+    rate_pct: round2(r.rateBp / 100),
+    fixed_cents: yuan(r.fixedAmount),
+    tiers: Array.isArray(r.tiers) ? r.tiers : [],
+    effective_from: r.effectiveFrom,
+    effective_to: r.effectiveTo,
+    note: r.note,
+    active: r.active,
+  };
+}
+
+carrierRouter.get(
+  '/list-carrier-commission-standards',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(carrierCommissionStandards).where(eq(carrierCommissionStandards.tenantId, tid)).orderBy(desc(carrierCommissionStandards.createdAt));
+    const names = await storeNameMap(tid);
+    return res.json({ standards: rows.map((r) => standardRow(r, names)) });
+  }),
+);
+
+carrierRouter.post(
+  '/save-carrier-commission-standard',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const name = s(b.name, 60);
+    if (!name) fail('请填写提成标准名称');
+    const mode = s(b.mode, 32);
+    if (mode !== 'fixed_per_order' && mode !== 'percent' && mode !== 'tiered') fail('提成方式不正确（按单固定 / 按佣金比例 / 按单量阶梯）');
+    const storeIds = b.storeIds !== undefined ? await parseScopeStoreIds(tid, b.storeIds) : undefined;
+    const ratePct = num(b.ratePct);
+    if (ratePct < 0 || ratePct > 100) fail('提成比例应在 0–100% 之间');
+    const fixedYuan = yuan(b.fixedYuan);
+    if (fixedYuan < 0 || fixedYuan > 1000000) fail('按单固定提成金额不正确');
+    let tiers: { minCount: number; perOrder: number }[] = [];
+    if (mode === 'tiered') {
+      const raw = Array.isArray(b.tiers) ? b.tiers : [];
+      tiers = raw
+        .map((t: any) => ({ minCount: Math.floor(num(t?.minCount)), perOrder: yuan(t?.perOrder) }))
+        .filter((t) => t.minCount > 0 && t.perOrder >= 0)
+        .sort((a, z) => a.minCount - z.minCount);
+      if (!tiers.length) fail('阶梯提成至少设置一档（达标单量 + 每单提成）');
+    }
+    const effectiveFrom = s(b.effectiveFrom, 16);
+    if (effectiveFrom && !MONTH_RE.test(effectiveFrom)) fail('生效起月格式应为 YYYY-MM');
+    const effectiveTo = s(b.effectiveTo, 16);
+    if (effectiveTo && !MONTH_RE.test(effectiveTo)) fail('生效止月格式应为 YYYY-MM');
+    if (effectiveFrom && effectiveTo && effectiveTo < effectiveFrom) fail('生效止月不能早于起月');
+    const vals = {
+      name,
+      operatorName: s(b.operatorName, 30),
+      bizType: s(b.bizType, 30),
+      mode,
+      rateBp: Math.round(ratePct * 100),
+      fixedAmount: String(fixedYuan),
+      tiers,
+      effectiveFrom,
+      effectiveTo: effectiveTo || null,
+      note: s(b.note, 200),
+      active: b.active !== false,
+      ...(storeIds !== undefined ? { storeIds } : {}),
+    };
+    if (b.id) {
+      const rows = await db
+        .select()
+        .from(carrierCommissionStandards)
+        .where(and(eq(carrierCommissionStandards.id, b.id), eq(carrierCommissionStandards.tenantId, tid)))
+        .limit(1);
+      if (!rows.length) fail('这条提成标准不存在');
+      await db.update(carrierCommissionStandards).set(vals).where(eq(carrierCommissionStandards.id, rows[0].id));
+      return res.json({ ok: true, id: rows[0].id });
+    }
+    const [row] = await db.insert(carrierCommissionStandards).values({ tenantId: tid, storeIds: [], ...vals }).returning();
+    return res.json({ ok: true, id: row.id });
+  }),
+);
+
+/* ---------------- 提成生成与明细（第十二批） ---------------- */
+
+carrierRouter.post(
+  '/generate-carrier-commissions',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const month = s(b.month, 16);
+    if (!MONTH_RE.test(month)) fail('月份格式应为 YYYY-MM');
+    const { from, to } = monthRangeMs(month);
+    const monthOrders = await db
+      .select()
+      .from(carrierOrders)
+      .where(and(
+        eq(carrierOrders.tenantId, tid),
+        eq(carrierOrders.status, 'active'),
+        sql`${carrierOrders.createdAt} >= ${new Date(from)}`,
+        sql`${carrierOrders.createdAt} < ${new Date(to)}`,
+      ));
+    const standards = (await db
+      .select()
+      .from(carrierCommissionStandards)
+      .where(eq(carrierCommissionStandards.tenantId, tid)))
+      .filter((st) => (!st.effectiveFrom || st.effectiveFrom <= month) && (!st.effectiveTo || st.effectiveTo >= month));
+    const workerRows = await db.select().from(carrierWorkerNos).where(eq(carrierWorkerNos.tenantId, tid));
+    const staffNameOf = (operatorName: string, workerNo: string): string => {
+      const hit = workerRows.find((w) => w.operatorName === operatorName && w.workerNo === workerNo)
+        ?? workerRows.find((w) => w.workerNo === workerNo);
+      return hit?.staffName ?? '';
+    };
+    // 下账口径：该月+门店+运营商已有结算单且实际核发已录入 → 按 actual÷calc 折算
+    const settleRows = await db
+      .select()
+      .from(carrierSettlements)
+      .where(and(eq(carrierSettlements.tenantId, tid), eq(carrierSettlements.month, month)));
+    const ratioOf = (operatorName: string, storeId: string): { ratio: number; basis: string } => {
+      const st = settleRows.find((x) => x.operatorName === operatorName && x.storeId === storeId);
+      if (st && st.actualCommission != null && num(st.calcCommission) > 0) {
+        return { ratio: Math.round((num(st.actualCommission) / num(st.calcCommission)) * 10000) / 10000, basis: 'actual' };
+      }
+      return { ratio: 1, basis: 'estimate' };
+    };
+    type Group = {
+      storeId: string; workerNo: string; operatorName: string;
+      standard: StandardRow | null; orders: CarrierOrderRow[];
+    };
+    const groups = new Map<string, Group>();
+    for (const o of monthOrders) {
+      const st = matchStandard(standards, o.storeId, o.operatorName, o.bizType);
+      const key = [o.storeId, o.workerNo, o.operatorName, st?.id ?? ''].join('|');
+      const g = groups.get(key) ?? { storeId: o.storeId, workerNo: o.workerNo, operatorName: o.operatorName, standard: st, orders: [] };
+      g.orders.push(o);
+      groups.set(key, g);
+    }
+    const detailRows = [...groups.values()].map((g) => {
+      const { ratio, basis } = ratioOf(g.operatorName, g.storeId);
+      const raw = g.standard ? standardRawPayable(g.standard, g.orders) : 0;
+      return {
+        tenantId: tid,
+        month,
+        storeId: g.storeId,
+        workerNo: g.workerNo,
+        staffName: staffNameOf(g.operatorName, g.workerNo),
+        operatorName: g.operatorName,
+        standardId: g.standard?.id ?? null,
+        standardName: g.standard?.name ?? '未匹配提成标准',
+        orderCount: g.orders.length,
+        commissionTotal: String(round2(g.orders.reduce((acc, o) => acc + yuan(o.commission), 0))),
+        basis,
+        ratio: String(ratio),
+        payable: String(round2(raw * ratio)),
+      };
+    });
+    await db.transaction(async (tx) => {
+      await tx.delete(carrierCommissionDetails).where(and(eq(carrierCommissionDetails.tenantId, tid), eq(carrierCommissionDetails.month, month)));
+      if (detailRows.length) await tx.insert(carrierCommissionDetails).values(detailRows);
+    });
+    const totalPayable = round2(detailRows.reduce((acc, r) => acc + num(r.payable), 0));
+    return res.json({ created: detailRows.length, orders: monthOrders.length, total_payable_cents: totalPayable });
+  }),
+);
+
+carrierRouter.get(
+  '/list-carrier-commissions',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const month = s(req.query.month as string | undefined, 16);
+    if (!MONTH_RE.test(month)) fail('月份格式应为 YYYY-MM');
+    const rows = await db
+      .select()
+      .from(carrierCommissionDetails)
+      .where(and(eq(carrierCommissionDetails.tenantId, tid), eq(carrierCommissionDetails.month, month)))
+      .orderBy(carrierCommissionDetails.storeId, carrierCommissionDetails.workerNo);
+    const names = await storeNameMap(tid);
+    return res.json({
+      details: rows.map((r) => ({
+        id: r.id,
+        month: r.month,
+        store_id: r.storeId,
+        store_name: names.get(r.storeId) ?? '',
+        worker_no: r.workerNo,
+        staff_name: r.staffName,
+        operator_name: r.operatorName,
+        standard_id: r.standardId,
+        standard_name: r.standardName,
+        order_count: r.orderCount,
+        commission_total_cents: yuan(r.commissionTotal),
+        basis: r.basis,
+        ratio: num(r.ratio),
+        payable_cents: yuan(r.payable),
+      })),
+      total_payable_cents: round2(rows.reduce((acc, r) => acc + yuan(r.payable), 0)),
+    });
+  }),
+);
+
+/* ---------------- 工资明细（第十二批） ---------------- */
+
+function payrollLineRow(r: typeof carrierPayrollLines.$inferSelect): Record<string, unknown> {
+  const total = round2(num(r.commissionAmount) + num(r.rewardAmount) + num(r.baseSalary) + num(r.allowance) - num(r.deduction));
+  return {
+    id: r.id,
+    worker_no: r.workerNo,
+    staff_name: r.staffName,
+    commission_cents: yuan(r.commissionAmount),
+    reward_cents: yuan(r.rewardAmount),
+    base_salary_cents: yuan(r.baseSalary),
+    allowance_cents: yuan(r.allowance),
+    deduction_cents: yuan(r.deduction),
+    total_cents: total,
+  };
+}
+
+carrierRouter.post(
+  '/generate-carrier-payroll',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const month = s(b.month, 16);
+    if (!MONTH_RE.test(month)) fail('月份格式应为 YYYY-MM');
+    const storeId = qid(b.storeId);
+    if (!storeId) fail('请选择门店');
+    await requireStore(tid, storeId);
+    const existing = await db
+      .select()
+      .from(carrierPayrolls)
+      .where(and(eq(carrierPayrolls.tenantId, tid), eq(carrierPayrolls.month, month), eq(carrierPayrolls.storeId, storeId)))
+      .limit(1);
+    if (existing.length && existing[0].status === 'confirmed') fail('该门店当月工资单已确认，不能重新生成');
+    // 提成：汇总当月提成明细（该店）
+    const details = await db
+      .select()
+      .from(carrierCommissionDetails)
+      .where(and(eq(carrierCommissionDetails.tenantId, tid), eq(carrierCommissionDetails.month, month), eq(carrierCommissionDetails.storeId, storeId)));
+    if (!details.length) fail('该门店当月还没有提成明细，请先在「佣金与达量」里生成提成');
+    // 工号档案：姓名与归属
+    const workerRows = await db.select().from(carrierWorkerNos).where(eq(carrierWorkerNos.tenantId, tid));
+    const staffNameOf = (operatorName: string, workerNo: string): string => {
+      const hit = workerRows.find((w) => w.operatorName === operatorName && w.workerNo === workerNo)
+        ?? workerRows.find((w) => w.workerNo === workerNo);
+      return hit?.staffName ?? '';
+    };
+    const homeStoreOf = (workerNo: string): string | null =>
+      workerRows.find((w) => w.workerNo === workerNo && w.storeId)?.storeId ?? null;
+    type LineAcc = { workerNo: string; staffName: string; commission: number; reward: number };
+    const acc = new Map<string, LineAcc>();
+    const ensure = (workerNo: string, staffName: string): LineAcc => {
+      const cur = acc.get(workerNo) ?? { workerNo, staffName, commission: 0, reward: 0 };
+      if (!cur.staffName && staffName) cur.staffName = staffName;
+      acc.set(workerNo, cur);
+      return cur;
+    };
+    for (const d of details) {
+      const a = ensure(d.workerNo, d.staffName);
+      a.commission = round2(a.commission + yuan(d.payable));
+    }
+    // 达量奖励：按工号归属到人；奖励行门店为空时按工号归属店归属
+    const rewardRows = await db
+      .select()
+      .from(carrierRewards)
+      .where(and(eq(carrierRewards.tenantId, tid), eq(carrierRewards.month, month)));
+    for (const rw of rewardRows) {
+      if (!rw.workerNo) continue; // 全店奖励无法归属到人，不进个人工资行（见汇报遗留）
+      const attrStore = rw.storeId ?? homeStoreOf(rw.workerNo);
+      if (attrStore !== storeId) continue;
+      const a = ensure(rw.workerNo, staffNameOf('', rw.workerNo));
+      a.reward = round2(a.reward + yuan(rw.reward));
+    }
+    // 该店登记在册的员工一并入表（提成为 0 也能填基本工资）
+    for (const w of workerRows) {
+      if (w.storeId === storeId && w.active) ensure(w.workerNo, w.staffName);
+    }
+    const payroll = await db.transaction(async (tx) => {
+      let p = existing[0];
+      if (!p) {
+        [p] = await tx.insert(carrierPayrolls).values({ tenantId: tid, month, storeId, status: 'draft' }).returning();
+      }
+      const oldLines = await tx.select().from(carrierPayrollLines).where(eq(carrierPayrollLines.payrollId, p.id));
+      const manual = new Map(oldLines.map((l) => [l.workerNo, l]));
+      await tx.delete(carrierPayrollLines).where(eq(carrierPayrollLines.payrollId, p.id));
+      const lines = [...acc.values()].map((a) => {
+        const old = manual.get(a.workerNo);
+        return {
+          tenantId: tid,
+          payrollId: p.id,
+          workerNo: a.workerNo,
+          staffName: a.staffName,
+          commissionAmount: String(a.commission),
+          rewardAmount: String(a.reward),
+          baseSalary: old ? String(yuan(old.baseSalary)) : '0',
+          allowance: old ? String(yuan(old.allowance)) : '0',
+          deduction: old ? String(yuan(old.deduction)) : '0',
+        };
+      });
+      if (lines.length) await tx.insert(carrierPayrollLines).values(lines);
+      return p;
+    });
+    return res.json({ ok: true, id: payroll.id, lines: acc.size });
+  }),
+);
+
+carrierRouter.get(
+  '/list-carrier-payrolls',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const month = s(req.query.month as string | undefined, 16);
+    const conds = [eq(carrierPayrolls.tenantId, tid)];
+    if (month) {
+      if (!MONTH_RE.test(month)) fail('月份格式应为 YYYY-MM');
+      conds.push(eq(carrierPayrolls.month, month));
+    }
+    const rows = await db.select().from(carrierPayrolls).where(and(...conds)).orderBy(desc(carrierPayrolls.month), carrierPayrolls.storeId);
+    const ids = rows.map((r) => r.id);
+    const lineRows = ids.length
+      ? await db.select().from(carrierPayrollLines).where(inArray(carrierPayrollLines.payrollId, ids)).orderBy(carrierPayrollLines.workerNo)
+      : [];
+    const byPayroll = new Map<string, typeof lineRows>();
+    for (const ln of lineRows) {
+      const arr = byPayroll.get(ln.payrollId) ?? [];
+      arr.push(ln);
+      byPayroll.set(ln.payrollId, arr);
+    }
+    const names = await storeNameMap(tid);
+    return res.json({
+      payrolls: rows.map((p) => {
+        const lines = (byPayroll.get(p.id) ?? []).map(payrollLineRow);
+        return {
+          id: p.id,
+          month: p.month,
+          store_id: p.storeId,
+          store_name: names.get(p.storeId) ?? '',
+          status: p.status,
+          note: p.note,
+          lines,
+          total_cents: round2(lines.reduce((acc, l) => acc + num(l.total_cents), 0)),
+        };
+      }),
+    });
+  }),
+);
+
+carrierRouter.post(
+  '/save-carrier-payroll-line',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const id = s(b.id, 64);
+    if (!id) fail('请选择工资行');
+    const rows = await db
+      .select()
+      .from(carrierPayrollLines)
+      .where(and(eq(carrierPayrollLines.id, id), eq(carrierPayrollLines.tenantId, tid)))
+      .limit(1);
+    if (!rows.length) fail('工资行不存在');
+    const line = rows[0];
+    const p = await db.select().from(carrierPayrolls).where(eq(carrierPayrolls.id, line.payrollId)).limit(1);
+    if (p.length && p[0].status === 'confirmed') fail('工资单已确认，不能再修改');
+    const set: Record<string, string> = {};
+    const check = (v: unknown, label: string): string => {
+      const n = yuan(v);
+      if (n < 0 || n > 10000000) fail(`${label}金额不正确`);
+      return String(n);
+    };
+    if (b.baseSalaryYuan !== undefined) set.baseSalary = check(b.baseSalaryYuan, '基本工资');
+    if (b.allowanceYuan !== undefined) set.allowance = check(b.allowanceYuan, '补贴');
+    if (b.deductionYuan !== undefined) set.deduction = check(b.deductionYuan, '扣款');
+    if (!Object.keys(set).length) fail('没有要修改的金额');
+    await db.update(carrierPayrollLines).set(set).where(eq(carrierPayrollLines.id, line.id));
+    return res.json({ ok: true });
+  }),
+);
+
+carrierRouter.post(
+  '/confirm-carrier-payroll',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const id = s(b.id, 64);
+    if (!id) fail('请选择工资单');
+    const rows = await db
+      .select()
+      .from(carrierPayrolls)
+      .where(and(eq(carrierPayrolls.id, id), eq(carrierPayrolls.tenantId, tid)))
+      .limit(1);
+    if (!rows.length) fail('工资单不存在');
+    if (rows[0].status === 'confirmed') fail('这张工资单已经确认过了');
+    await db.update(carrierPayrolls).set({ status: 'confirmed' }).where(eq(carrierPayrolls.id, rows[0].id));
+    return res.json({ ok: true });
+  }),
+);
+
+/* ---------------- 业务类型自定义（本轮追加） ----------------
+ * 现状核实：业务类型在后端本就是 carrier_configs(kind='biztype') 配置驱动（save-carrier-config 可增改停），
+ * 但从未播种、也没有管理界面，前端办单/套餐把 5 个旧类型写死在代码里。
+ * 这里补播种与数据源接口：租户首次读取时把旧写死类型迁为初始配置项（数据不丢），之后全自定义。 */
+const LEGACY_BIZ_TYPES = ['新办卡', '合约机', '套餐变更', '话费充值', '宽带'];
+
+carrierRouter.get(
+  '/list-carrier-biztypes',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    let rows = await db
+      .select()
+      .from(carrierConfigs)
+      .where(and(eq(carrierConfigs.tenantId, tid), eq(carrierConfigs.kind, 'biztype')))
+      .orderBy(carrierConfigs.id);
+    if (!rows.length) {
+      await db.insert(carrierConfigs).values(LEGACY_BIZ_TYPES.map((name) => ({ tenantId: tid, kind: 'biztype', name, active: true })));
+      rows = await db
+        .select()
+        .from(carrierConfigs)
+        .where(and(eq(carrierConfigs.tenantId, tid), eq(carrierConfigs.kind, 'biztype')))
+        .orderBy(carrierConfigs.id);
+    }
+    return res.json({
+      biztypes: rows.map((r) => ({ id: r.id, name: r.name, active: r.active })),
+    });
+  }),
+);
+
+/* ---------------- 门店统计细分（第十三批） ----------------
+ * 口径与现有保持一致：笔数/预估佣金来自 carrier_orders(active) 的 commission 快照；
+ * 实际佣金 = 下账数据——优先月度结算单 actualCommission，其次逐单对账写回的 orders.actualCommission；
+ * 折损 = 预估 − 实际。环比 = 上月，同比 = 去年同月；对比期无数据时该项为 null（前端显示「—」）。 */
+
+function shiftMonth(month: string, delta: number): string {
+  const [y, m] = month.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+type StoreMonthAgg = { count: number; est: number; actual: number | null };
+async function storeMonthAgg(tid: string, month: string): Promise<Map<string, StoreMonthAgg>> {
+  const { from, to } = monthRangeMs(month);
+  const monthOrders = await db
+    .select()
+    .from(carrierOrders)
+    .where(and(
+      eq(carrierOrders.tenantId, tid),
+      eq(carrierOrders.status, 'active'),
+      sql`${carrierOrders.createdAt} >= ${new Date(from)}`,
+      sql`${carrierOrders.createdAt} < ${new Date(to)}`,
+    ));
+  const settleRows = await db
+    .select()
+    .from(carrierSettlements)
+    .where(and(eq(carrierSettlements.tenantId, tid), eq(carrierSettlements.month, month)));
+  const out = new Map<string, StoreMonthAgg & { orderActual: number; hasOrderActual: boolean }>();
+  const ensure = (storeId: string) => {
+    const cur = out.get(storeId) ?? { count: 0, est: 0, actual: null, orderActual: 0, hasOrderActual: false };
+    out.set(storeId, cur);
+    return cur;
+  };
+  for (const o of monthOrders) {
+    const a = ensure(o.storeId);
+    a.count += 1;
+    a.est = round2(a.est + yuan(o.commission));
+    if (o.actualCommission != null) {
+      a.orderActual = round2(a.orderActual + yuan(o.actualCommission));
+      a.hasOrderActual = true;
+    }
+  }
+  const settleActual = new Map<string, number>();
+  for (const st of settleRows) {
+    if (st.actualCommission == null) continue;
+    settleActual.set(st.storeId, round2((settleActual.get(st.storeId) ?? 0) + yuan(st.actualCommission)));
+  }
+  const result = new Map<string, StoreMonthAgg>();
+  for (const [storeId, a] of out) {
+    result.set(storeId, {
+      count: a.count,
+      est: a.est,
+      actual: settleActual.has(storeId) ? settleActual.get(storeId)! : a.hasOrderActual ? a.orderActual : null,
+    });
+  }
+  // 只有结算单、没有订单的门店也列出（理论上少见，保底不漏）
+  for (const [storeId, v] of settleActual) {
+    if (!result.has(storeId)) result.set(storeId, { count: 0, est: 0, actual: v });
+  }
+  return result;
+}
+
+function deltaOf(cur: number | null, base: number | null): { delta: number; pct: number | null } | null {
+  if (cur == null || base == null) return null;
+  return { delta: round2(cur - base), pct: base !== 0 ? Math.round(((cur - base) / Math.abs(base)) * 1000) / 10 : null };
+}
+
+carrierRouter.get(
+  '/get-carrier-store-stats',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const month = s(req.query.month as string | undefined, 16);
+    if (!MONTH_RE.test(month)) fail('月份格式应为 YYYY-MM');
+    const sort = s(req.query.sort as string | undefined, 16) === 'count' ? 'count' : 'commission';
+    const [cur, prev, yoy] = await Promise.all([
+      storeMonthAgg(tid, month),
+      storeMonthAgg(tid, shiftMonth(month, -1)),
+      storeMonthAgg(tid, shiftMonth(month, -12)),
+    ]);
+    const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid)).orderBy(stores.id);
+    const rows = storeRows.map((st) => {
+      const c = cur.get(st.id) ?? { count: 0, est: 0, actual: null };
+      const p = prev.get(st.id);
+      const y = yoy.get(st.id);
+      const hasPrev = !!p && (p.count > 0 || p.actual != null);
+      const hasYoy = !!y && (y.count > 0 || y.actual != null);
+      return {
+        store_id: st.id,
+        store_name: st.name,
+        count: c.count,
+        est_cents: c.est,
+        actual_cents: c.actual,
+        deduction_cents: c.actual == null ? null : round2(c.est - c.actual),
+        deduction_rate: c.actual == null || c.est === 0 ? null : Math.round(((c.est - c.actual) / c.est) * 1000) / 10,
+        mom: hasPrev ? { count: deltaOf(c.count, p!.count), est: deltaOf(c.est, p!.est), actual: deltaOf(c.actual, p!.actual) } : null,
+        yoy: hasYoy ? { count: deltaOf(c.count, y!.count), est: deltaOf(c.est, y!.est), actual: deltaOf(c.actual, y!.actual) } : null,
+      };
+    });
+    rows.sort((a, z) => (sort === 'count' ? z.count - a.count : z.est_cents - a.est_cents));
+    return res.json({ month, stores: rows });
+  }),
+);
+
+/* ---------------- 月度任务跟进看板（第十三批） ----------------
+ * 与达量奖励共用同一套累计逻辑（targetProgress / prepaidProgress），不另造口径。
+ * 完成率 = 实际 ÷ 目标（百分比，保留 1 位小数，不截断；进度条前端按 100 封顶显示）。 */
+
+carrierRouter.get(
+  '/get-carrier-task-board',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const month = s(req.query.month as string | undefined, 16);
+    if (!MONTH_RE.test(month)) fail('月份格式应为 YYYY-MM');
+    const targets = await db
+      .select()
+      .from(carrierTargets)
+      .where(and(eq(carrierTargets.tenantId, tid), eq(carrierTargets.month, month)))
+      .orderBy(carrierTargets.storeId, desc(carrierTargets.createdAt));
+    const { from, to } = monthRangeMs(month);
+    const monthOrders = await db
+      .select()
+      .from(carrierOrders)
+      .where(and(
+        eq(carrierOrders.tenantId, tid),
+        eq(carrierOrders.status, 'active'),
+        sql`${carrierOrders.createdAt} >= ${new Date(from)}`,
+        sql`${carrierOrders.createdAt} < ${new Date(to)}`,
+      ));
+    const names = await storeNameMap(tid);
+    const items = [];
+    for (const t of targets) {
+      const isPrepaid = t.metric === 'prepaid_deduct';
+      const p = targetProgress(t, monthOrders);
+      const pp = isPrepaid ? await prepaidProgress(tid, t) : null;
+      const achievedCount = pp ? pp.flowCount : p.achievedCount;
+      const achievedAmount = pp ? pp.deductTotal : p.achievedAmount;
+      // 主指标完成率：预存款扣减额/金额指标看金额，笔数指标看单量；任务同时设了两个目标时取较低者（与达标判定一致的保守口径）
+      const rates: number[] = [];
+      if (isPrepaid) {
+        if (num(t.targetAmount) > 0) rates.push((achievedAmount / num(t.targetAmount)) * 100);
+      } else {
+        if (t.targetCount > 0) rates.push((achievedCount / t.targetCount) * 100);
+        if (num(t.targetAmount) > 0) rates.push((achievedAmount / num(t.targetAmount)) * 100);
+      }
+      const rate = rates.length ? Math.round(Math.min(...rates) * 10) / 10 : null;
+      items.push({
+        id: t.id,
+        store_id: t.storeId,
+        store_name: t.storeId ? names.get(t.storeId) ?? '' : '全店通用',
+        operator_name: t.operatorName,
+        worker_no: t.workerNo,
+        metric: t.metric,
+        target_count: t.targetCount,
+        target_amount_cents: yuan(t.targetAmount),
+        achieved_count: achievedCount,
+        achieved_amount_cents: achievedAmount,
+        rate_pct: rate,
+        reached: pp ? pp.reached : p.reached,
+        reward_cents: yuan(t.reward),
+        note: t.note,
+      });
+    }
+    // 按门店分组呈现（全店通用任务排最前）
+    const groupMap = new Map<string, { store_id: string | null; store_name: string; tasks: typeof items }>();
+    for (const it of items) {
+      const key = it.store_id ?? '__all__';
+      const g = groupMap.get(key) ?? { store_id: it.store_id, store_name: it.store_name, tasks: [] as typeof items };
+      g.tasks.push(it);
+      groupMap.set(key, g);
+    }
+    const groups = [...groupMap.values()].sort((a, z) => (a.store_id === null ? -1 : z.store_id === null ? 1 : a.store_name.localeCompare(z.store_name)));
+    return res.json({ month, groups });
   }),
 );
