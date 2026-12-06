@@ -29,14 +29,54 @@ export async function checkPassword(pw: string, hash: string) {
   return bcrypt.compare(pw, hash);
 }
 
+export interface RolePermissions {
+  modules: Record<string, boolean>;
+  ops: { checkout: boolean; void: boolean; refund: boolean; price: boolean; export: boolean };
+}
+
 export interface AuthUser {
   accountId: string;
   username: string;
   role: string;
   tenantId: string | null;
   storeId: string | null; // 仅 store_admin 有值：绑定的门店
+  roleId: string | null; // 绑定的自定义角色（第七批）；空 = 不按矩阵收口
+  permissions: RolePermissions | null; // 角色权限矩阵（已解析）；空 = 不收口
+  extraStoreIds: string[]; // 额外授权门店（第七批）
+  expiresAt: string | null; // 账号到期时间 ISO；空 = 不到期
   viewingTenantId: string | null;
   sessionId: string;
+}
+
+export function parsePermissions(raw: string | null | undefined): RolePermissions | null {
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== 'object') return null;
+    const ops = (p as any).ops || {};
+    return {
+      modules: ((p as any).modules || {}) as Record<string, boolean>,
+      ops: {
+        checkout: ops.checkout !== false,
+        void: ops.void !== false,
+        refund: ops.refund !== false,
+        price: ops.price !== false,
+        export: ops.export !== false,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseStoreIdList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 declare global {
@@ -87,12 +127,26 @@ export async function loadSession(req: Request): Promise<AuthUser | null> {
   const acc = await db.select().from(accounts).where(eq(accounts.id, s.accountId)).limit(1);
   if (!acc.length) return null;
   if (acc[0].active === false) return null; // 已停用账号：已有会话一并失效
+  if (acc[0].expiresAt && acc[0].expiresAt.getTime() <= Date.now()) return null; // 已到期账号：会话失效（第七批）
+  // 角色权限矩阵（第七批）：绑了启用中的角色才带出 permissions
+  let permissions: RolePermissions | null = null;
+  if (acc[0].roleId) {
+    const { roles } = await import('./db/schema');
+    const rr = await db.select().from(roles).where(eq(roles.id, acc[0].roleId)).limit(1);
+    if (rr.length && rr[0].active && rr[0].tenantId === acc[0].tenantId) {
+      permissions = parsePermissions(rr[0].permissions);
+    }
+  }
   return {
     accountId: acc[0].id,
     username: acc[0].username,
     role: acc[0].role,
     tenantId: acc[0].tenantId,
     storeId: acc[0].storeId ?? null,
+    roleId: acc[0].roleId ?? null,
+    permissions,
+    extraStoreIds: parseStoreIdList(acc[0].extraStoreIds),
+    expiresAt: acc[0].expiresAt ? acc[0].expiresAt.toISOString() : null,
     viewingTenantId: s.viewingTenantId,
     sessionId: s.id,
   };
@@ -129,6 +183,22 @@ export function scopeStoreId(req: Request): string | null {
   const u = req.user;
   if (u && u.role === 'store_admin') return u.storeId ?? null;
   return null;
+}
+
+/** 门店账号可达门店集合（第七批多店授权）：本店 + 额外授权门店；其他角色返回 null（不限制）。 */
+export function scopeStoreIds(req: Request): string[] | null {
+  const u = req.user;
+  if (u && u.role === 'store_admin') {
+    const ids = [u.storeId || '', ...(u.extraStoreIds || [])].filter(Boolean);
+    return [...new Set(ids)];
+  }
+  return null;
+}
+
+/** 某门店是否在当前账号可达范围内（非门店账号恒 true）。 */
+export function storeInScope(req: Request, storeId: string): boolean {
+  const set = scopeStoreIds(req);
+  return !set || set.includes(storeId);
 }
 
 export function requireTenant(req: Request, res: Response): string | null {

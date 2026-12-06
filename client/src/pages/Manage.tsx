@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import api, { asArray, type ImportResult, type Staff, type Store, type StoreAccount } from '../api';
+import api, { asArray, type ImportResult, type RegionEntity, type RolePermissions, type Staff, type Store, type StoreAccount, type SysRole } from '../api';
 import { Empty, Modal, useToast } from '../components/ui';
 
 type ImportType = 'products' | 'members' | 'stock';
@@ -198,6 +198,10 @@ export default function ManagePage(props: {
 
       <StoreAccountsSection stores={props.stores} toast={toast} />
 
+      <RolesSection toast={toast} />
+
+      <RegionsSection toast={toast} />
+
       <h2 className="section-title">导入现成数据</h2>
       <ImportSection stores={props.stores} currentStoreName={props.currentStoreName} />
 
@@ -250,10 +254,17 @@ function StoreForm(props: {
   const [name, setName] = useState(props.initial?.name || '');
   const [address, setAddress] = useState(props.initial?.address || '');
   const [phone, setPhone] = useState(props.initial?.phone || '');
-  const [region, setRegion] = useState(props.initial?.region || '');
-  const [district, setDistrict] = useState(props.initial?.district || '');
+  const [regionId, setRegionId] = useState(props.initial?.regionId || '');
+  const [districtId, setDistrictId] = useState(props.initial?.districtId || '');
+  const [regionEntities, setRegionEntities] = useState<RegionEntity[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.regions().then((rows) => setRegionEntities(asArray<RegionEntity>(rows))).catch(() => setRegionEntities([]));
+  }, []);
+  const regionOpts = regionEntities.filter((r) => r.kind === 'region');
+  const districtOpts = regionEntities.filter((r) => r.kind === 'district' && (!regionId || !r.parent_id || r.parent_id === regionId));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -267,12 +278,12 @@ function StoreForm(props: {
       if (props.initial) {
         await api.updateStore(props.initial.id, {
           name: name.trim(), address: address.trim(), phone: phone.trim(),
-          region: region.trim() || undefined, district: district.trim() || undefined,
+          regionId: regionId || null, districtId: districtId || null,
         });
       } else {
         await api.createStore({
           name: name.trim(), address: address.trim(), phone: phone.trim(),
-          region: region.trim() || undefined, district: district.trim() || undefined,
+          regionId: regionId || null, districtId: districtId || null,
         });
       }
       props.onSaved();
@@ -293,12 +304,22 @@ function StoreForm(props: {
         </div>
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="sf-region">大区</label>
-            <input id="sf-region" className="input" value={region} onChange={(e) => setRegion(e.target.value)} placeholder="如：华东" />
+            <label htmlFor="sf-region">大区（在下方「大区 / 小区」中维护）</label>
+            <select id="sf-region" className="select" value={regionId} onChange={(e) => { setRegionId(e.target.value); setDistrictId(''); }}>
+              <option value="">未归属</option>
+              {regionOpts.map((r) => (
+                <option key={r.id} value={r.id}>{r.name}</option>
+              ))}
+            </select>
           </div>
           <div className="field">
             <label htmlFor="sf-district">小区</label>
-            <input id="sf-district" className="input" value={district} onChange={(e) => setDistrict(e.target.value)} placeholder="如：苏州片区" />
+            <select id="sf-district" className="select" value={districtId} onChange={(e) => setDistrictId(e.target.value)}>
+              <option value="">未归属</option>
+              {districtOpts.map((r) => (
+                <option key={r.id} value={r.id}>{r.name}</option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="field">
@@ -578,17 +599,22 @@ function ImportSection(props: { stores: Store[]; currentStoreName: string }) {
 
 function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => void }) {
   const [rows, setRows] = useState<StoreAccount[]>([]);
+  const [roles, setRoles] = useState<SysRole[]>([]);
   const [loading, setLoading] = useState(true);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [storeId, setStoreId] = useState('');
+  const [roleId, setRoleId] = useState('');
+  const [expiresAt, setExpiresAt] = useState('');
   const [busy, setBusy] = useState(false);
   const [resetTarget, setResetTarget] = useState<StoreAccount | null>(null);
   const [newPassword, setNewPassword] = useState('');
+  const [editTarget, setEditTarget] = useState<StoreAccount | null>(null);
   const load = useCallback(async () => {
     setLoading(true);
     try {
       setRows(asArray<StoreAccount>(await api.storeAccounts()));
+      setRoles(asArray<SysRole>(await api.roles().catch(() => [])));
     } catch {
       setRows([]);
     } finally {
@@ -610,11 +636,19 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
     }
     setBusy(true);
     try {
-      await api.createStoreAccount({ username: username.trim(), password, storeId });
+      await api.createStoreAccount({
+        username: username.trim(),
+        password,
+        storeId,
+        roleId: roleId || null,
+        expiresAt: expiresAt ? new Date(`${expiresAt}T23:59:59`).toISOString() : null,
+      });
       props.toast('门店账号已创建');
       setUsername('');
       setPassword('');
       setStoreId('');
+      setRoleId('');
+      setExpiresAt('');
       await load();
     } catch (err) {
       props.toast(err instanceof Error ? err.message : '创建失败');
@@ -647,7 +681,7 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
   return (
     <>
       <h2 className="section-title">门店登录账号</h2>
-      <p className="page-sub">门店账号绑定一家门店，登录后只能处理本店的收银、订单、库存、采购入库与调拨确认。</p>
+      <p className="page-sub">门店账号绑定一家门店，登录后只能处理本店（及额外授权门店）的收银、订单、库存、采购入库与调拨确认；绑定角色后按角色权限矩阵再收口。</p>
       <form onSubmit={create} className="toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
         <input className="input" style={{ maxWidth: 180 }} placeholder="登录账号" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" />
         <input className="input" style={{ maxWidth: 180 }} placeholder="初始密码" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
@@ -657,6 +691,15 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
             <option key={s.id} value={s.id}>{s.name}</option>
           ))}
         </select>
+        <select className="select" style={{ maxWidth: 160 }} value={roleId} onChange={(e) => setRoleId(e.target.value)}>
+          <option value="">不绑角色（全权）</option>
+          {roles.filter((r) => r.active).map((r) => (
+            <option key={r.id} value={r.id}>{r.name}</option>
+          ))}
+        </select>
+        <label className="small">到期日
+          <input className="input" style={{ maxWidth: 160, display: 'inline-block', marginLeft: 6 }} type="date" value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} />
+        </label>
         <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '创建中…' : '新建门店账号'}</button>
       </form>
       {loading ? (
@@ -670,6 +713,9 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
               <tr>
                 <th>登录账号</th>
                 <th>绑定门店</th>
+                <th>角色</th>
+                <th>额外授权门店</th>
+                <th>到期</th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
@@ -679,8 +725,14 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
                 <tr key={a.id}>
                   <td className="bold">{a.username}</td>
                   <td>{a.store_name || '—'}</td>
+                  <td>{a.role_name || '未绑定'}</td>
+                  <td>{(a.extra_store_names || []).join('、') || '—'}</td>
+                  <td>{a.expires_at ? String(a.expires_at).slice(0, 10) : '长期'}</td>
                   <td>{a.active === false ? <span className="tag">已停用</span> : <span className="tag tag-green">启用中</span>}</td>
                   <td>
+                    <button className="btn btn-sm" type="button" onClick={() => setEditTarget(a)}>
+                      编辑权限
+                    </button>{' '}
                     <button className="btn btn-sm" type="button" onClick={() => { setResetTarget(a); setNewPassword(''); }}>
                       重置密码
                     </button>{' '}
@@ -693,6 +745,19 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
             </tbody>
           </table>
         </div>
+      )}
+      {editTarget && (
+        <StoreAccountEditForm
+          account={editTarget}
+          stores={props.stores}
+          roles={roles}
+          onClose={() => setEditTarget(null)}
+          onSaved={async () => {
+            setEditTarget(null);
+            props.toast('账号权限已更新');
+            await load();
+          }}
+        />
       )}
       {resetTarget && (
         <Modal title={`重置密码 — ${resetTarget.username}`} onClose={() => setResetTarget(null)}>
@@ -709,6 +774,377 @@ function StoreAccountsSection(props: { stores: Store[]; toast: (m: string) => vo
           </form>
         </Modal>
       )}
+    </>
+  );
+}
+
+/* ---------------- 门店账号权限编辑（第七批） ---------------- */
+
+function StoreAccountEditForm(props: {
+  account: StoreAccount;
+  stores: Store[];
+  roles: SysRole[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const a = props.account;
+  const [storeId, setStoreId] = useState(a.store_id || '');
+  const [roleId, setRoleId] = useState(a.role_id || '');
+  const [extras, setExtras] = useState<string[]>(a.extra_store_ids || []);
+  const [expires, setExpires] = useState(a.expires_at ? String(a.expires_at).slice(0, 10) : '');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api.updateStoreAccount(a.id, {
+        storeId,
+        roleId: roleId || null,
+        extraStoreIds: extras.filter((x) => x !== storeId),
+        expiresAt: expires ? new Date(`${expires}T23:59:59`).toISOString() : null,
+      });
+      props.onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`编辑权限 — ${a.username}`} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="field">
+          <label>绑定门店（本店）</label>
+          <select className="select" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+            {props.stores.map((s) => (
+              <option key={s.id} value={s.id}>{s.name}</option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>绑定角色（不绑 = 在门店范围内全权）</label>
+          <select className="select" value={roleId} onChange={(e) => setRoleId(e.target.value)}>
+            <option value="">不绑角色</option>
+            {props.roles.filter((r) => r.active).map((r) => (
+              <option key={r.id} value={r.id}>{r.name}</option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>额外授权门店（可达范围 = 本店 + 以下门店）</label>
+          <div className="inline-row" style={{ gap: 12, flexWrap: 'wrap' }}>
+            {props.stores.filter((s) => s.id !== storeId).map((s) => (
+              <label key={s.id} className="small">
+                <input
+                  type="checkbox"
+                  checked={extras.includes(s.id)}
+                  onChange={(e) => setExtras(e.target.checked ? [...extras, s.id] : extras.filter((x) => x !== s.id))}
+                />{' '}
+                {s.name}
+              </label>
+            ))}
+            {props.stores.length <= 1 && <span className="muted small">暂无其他门店</span>}
+          </div>
+        </div>
+        <div className="field">
+          <label>账号到期日（留空 = 长期有效；到期后禁止登录）</label>
+          <input className="input" type="date" value={expires} onChange={(e) => setExpires(e.target.value)} />
+        </div>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/* ---------------- 角色管理（第七批） ---------------- */
+
+const MODULE_LABELS: [string, string][] = [
+  ['dashboard', '概览'], ['pos', '收银'], ['inventory', '库存'], ['products', '商品'], ['members', '会员'],
+  ['orders', '订单'], ['manage', '管理'], ['finance', '财务'], ['recycle', '回收'], ['carrier', '运营商'],
+  ['reports', '报表'], ['subsidy', '国补'], ['distribution', '分销'], ['marketing', '营销'], ['ops', '运营'],
+  ['assets', '资产'], ['aftersales', '售后'],
+];
+const OPS_LABELS: [keyof RolePermissions['ops'], string][] = [
+  ['checkout', '开单'], ['void', '作废'], ['refund', '退货'], ['price', '改价'], ['export', '导出'],
+];
+
+function RolesSection(props: { toast: (m: string) => void }) {
+  const [roles, setRoles] = useState<SysRole[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [editing, setEditing] = useState<SysRole | null>(null);
+  const [newName, setNewName] = useState('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRoles(asArray<SysRole>(await api.roles()));
+    } catch {
+      setRoles([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const addRole = async () => {
+    if (!newName.trim()) {
+      props.toast('请填写角色名称');
+      return;
+    }
+    try {
+      const modules: Record<string, boolean> = {};
+      for (const [k] of MODULE_LABELS) modules[k] = false;
+      await api.createRole({
+        name: newName.trim(),
+        permissions: { modules, ops: { checkout: false, void: false, refund: false, price: false, export: false } },
+      });
+      setNewName('');
+      props.toast('角色已新增，请点「编辑权限」勾选权限');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '新增失败');
+    }
+  };
+
+  return (
+    <>
+      <h2 className="section-title">角色权限</h2>
+      <p className="page-sub">账号绑定角色后，按矩阵收口：模块不可见且接口拒绝、关键操作（开单/作废/退货/改价/导出）逐项开关。不绑角色的账号保持原有全权行为。</p>
+      {loading ? (
+        <div className="empty">正在加载角色…</div>
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>角色</th>
+                <th>可用模块</th>
+                <th>关键操作</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {roles.map((r) => (
+                <tr key={r.id}>
+                  <td className="bold">{r.name}</td>
+                  <td className="small">{MODULE_LABELS.filter(([k]) => r.permissions.modules[k]).map(([, l]) => l).join('、') || '无'}</td>
+                  <td className="small">{OPS_LABELS.filter(([k]) => r.permissions.ops[k]).map(([, l]) => l).join('、') || '无'}</td>
+                  <td>{r.active ? <span className="tag tag-green">启用</span> : <span className="tag">已停用</span>}</td>
+                  <td>
+                    <button className="btn btn-sm" type="button" onClick={() => setEditing(r)}>编辑权限</button>{' '}
+                    {r.active ? (
+                      <button className="btn btn-sm" type="button" onClick={() => void api.deleteRole(r.id).then(() => load()).catch((e) => props.toast(e instanceof Error ? e.message : '停用失败'))}>停用</button>
+                    ) : (
+                      <button className="btn btn-sm" type="button" onClick={() => void api.updateRole(r.id, { active: true }).then(() => load()).catch((e) => props.toast(e instanceof Error ? e.message : '启用失败'))}>启用</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="inline-row" style={{ gap: 8, marginTop: 10 }}>
+        <input className="input" style={{ maxWidth: 200 }} placeholder="新角色名称" value={newName} onChange={(e) => setNewName(e.target.value)} />
+        <button className="btn btn-sm" type="button" onClick={() => void addRole()}>新增角色</button>
+      </div>
+      {editing && (
+        <RoleEditForm
+          role={editing}
+          onClose={() => setEditing(null)}
+          onSaved={async () => {
+            setEditing(null);
+            props.toast('角色权限已保存');
+            await load();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function RoleEditForm(props: { role: SysRole; onClose: () => void; onSaved: () => void }) {
+  const [modules, setModules] = useState<Record<string, boolean>>({ ...props.role.permissions.modules });
+  const [ops, setOps] = useState({ ...props.role.permissions.ops });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api.updateRole(props.role.id, { permissions: { modules, ops } });
+      props.onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`编辑权限 — ${props.role.name}`} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="field">
+          <label>模块权限</label>
+          <div className="inline-row" style={{ gap: 12, flexWrap: 'wrap' }}>
+            {MODULE_LABELS.map(([k, l]) => (
+              <label key={k} className="small">
+                <input type="checkbox" checked={!!modules[k]} onChange={(e) => setModules({ ...modules, [k]: e.target.checked })} /> {l}
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="field">
+          <label>关键操作</label>
+          <div className="inline-row" style={{ gap: 12, flexWrap: 'wrap' }}>
+            {OPS_LABELS.map(([k, l]) => (
+              <label key={k} className="small">
+                <input type="checkbox" checked={!!ops[k]} onChange={(e) => setOps({ ...ops, [k]: e.target.checked })} /> {l}
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="form-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/* ---------------- 大区 / 小区（第七批） ---------------- */
+
+function RegionsSection(props: { toast: (m: string) => void }) {
+  const [rows, setRows] = useState<RegionEntity[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [regionName, setRegionName] = useState('');
+  const [districtName, setDistrictName] = useState('');
+  const [districtParent, setDistrictParent] = useState('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRows(asArray<RegionEntity>(await api.regions()));
+    } catch {
+      setRows([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const regions = rows.filter((r) => r.kind === 'region');
+  const districts = rows.filter((r) => r.kind === 'district');
+  const parentName = (id?: string | null) => regions.find((r) => r.id === id)?.name || '—';
+
+  const add = async (kind: 'region' | 'district') => {
+    const name = kind === 'region' ? regionName.trim() : districtName.trim();
+    if (!name) {
+      props.toast(kind === 'region' ? '请填写大区名称' : '请填写小区名称');
+      return;
+    }
+    try {
+      await api.createRegion({ name, kind, parentId: kind === 'district' ? districtParent || null : null });
+      if (kind === 'region') setRegionName('');
+      else setDistrictName('');
+      props.toast('已新增');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '新增失败');
+    }
+  };
+
+  const rename = async (r: RegionEntity) => {
+    const name = window.prompt(`重命名${r.kind === 'region' ? '大区' : '小区'}`, r.name);
+    if (!name || !name.trim() || name.trim() === r.name) return;
+    try {
+      await api.updateRegion(r.id, { name: name.trim() });
+      props.toast('已重命名（门店归属名称已同步）');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '重命名失败');
+    }
+  };
+
+  const remove = async (r: RegionEntity) => {
+    if (!window.confirm(`确认删除${r.kind === 'region' ? '大区' : '小区'}「${r.name}」？门店的该归属会被清空（报表文本保留）。`)) return;
+    try {
+      await api.deleteRegion(r.id);
+      props.toast('已删除');
+      await load();
+    } catch (e) {
+      props.toast(e instanceof Error ? e.message : '删除失败');
+    }
+  };
+
+  return (
+    <>
+      <h2 className="section-title">大区 / 小区</h2>
+      <p className="page-sub">组织层级实体：先建大区、再建归属大区的小区；门店编辑里从下拉选择归属，报表维度沿用归属名称。</p>
+      {loading ? (
+        <div className="empty">正在加载区域…</div>
+      ) : (
+        <div className="table-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>类型</th>
+                <th>所属大区</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td className="bold">{r.name}</td>
+                  <td>{r.kind === 'region' ? '大区' : '小区'}</td>
+                  <td>{r.kind === 'district' ? parentName(r.parent_id) : '—'}</td>
+                  <td>
+                    <button className="btn btn-sm" type="button" onClick={() => void rename(r)}>重命名</button>{' '}
+                    <button className="btn btn-sm" type="button" onClick={() => void remove(r)}>删除</button>
+                  </td>
+                </tr>
+              ))}
+              {rows.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="muted">暂无区域，请在下方新增。</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="inline-row" style={{ gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+        <input className="input" style={{ maxWidth: 180 }} placeholder="大区名称" value={regionName} onChange={(e) => setRegionName(e.target.value)} />
+        <button className="btn btn-sm" type="button" onClick={() => void add('region')}>新增大区</button>
+        <input className="input" style={{ maxWidth: 180 }} placeholder="小区名称" value={districtName} onChange={(e) => setDistrictName(e.target.value)} />
+        <select className="select" style={{ maxWidth: 180 }} value={districtParent} onChange={(e) => setDistrictParent(e.target.value)}>
+          <option value="">所属大区（可选）</option>
+          {regions.map((r) => (
+            <option key={r.id} value={r.id}>{r.name}</option>
+          ))}
+        </select>
+        <button className="btn btn-sm" type="button" onClick={() => void add('district')}>新增小区</button>
+      </div>
+      {districts.length > 0 && <p className="muted small">共 {regions.length} 个大区、{districts.length} 个小区。</p>}
     </>
   );
 }

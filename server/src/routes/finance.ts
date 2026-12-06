@@ -1025,10 +1025,12 @@ financeRouter.get(
     const storeId = idOrNull(req.query.storeId);
     const categoryId = idOrNull(req.query.categoryId);
     const month = q(req, 'month');
+    const ticketStatus = q(req, 'ticketStatus');
     const limit = Math.min(Math.max(qn(req, 'limit', 200), 1), 500);
     const conds: any[] = [eq(expenses.tenantId, tid)];
     if (storeId) conds.push(eq(expenses.storeId, storeId));
     if (categoryId) conds.push(eq(expenses.categoryId, categoryId));
+    if (['未收票', '已收票', '不适用'].includes(ticketStatus)) conds.push(eq(expenses.ticketStatus, ticketStatus));
     if (month) conds.push(like(expenses.expenseDate, `${month}%`));
     const rows = await db.select().from(expenses).where(and(...conds)).orderBy(desc(expenses.id)).limit(limit);
     const storeName = await storeNameMap(tid);
@@ -1045,6 +1047,7 @@ financeRouter.get(
         expense_date: r.expenseDate,
         amortize_months: r.amortizeMonths,
         note: r.note,
+        ticket_status: r.ticketStatus || '未收票',
         status: r.status,
         created_at: iso(r.createdAt),
       })),
@@ -1069,6 +1072,7 @@ financeRouter.post(
     const expenseDate = s(b.expenseDate) || todayStr();
     const amortizeMonths = Math.max(1, Math.min(60, Math.floor(n(b.amortizeMonths, 1))));
     const note = s(b.note);
+    const ticketStatus = ['未收票', '已收票', '不适用'].includes(s(b.ticketStatus)) ? s(b.ticketStatus) : '未收票';
     const out = await db.transaction(async (tx) => {
       await requireStore(tid, storeId);
       await requireAccount(tx, tid, accountId);
@@ -1094,6 +1098,7 @@ financeRouter.post(
           expenseDate,
           amortizeMonths,
           note,
+          ticketStatus,
         })
         .returning();
       if (!r) fail('登记费用失败，请重试');
@@ -1114,6 +1119,23 @@ financeRouter.post(
       return { expense_id: r.id };
     });
     return res.json(out);
+  }),
+);
+
+financeRouter.post(
+  '/set-expense-ticket-status',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const expenseId = s(b.expenseId);
+    must(expenseId, '请选择费用单');
+    const ticketStatus = s(b.ticketStatus);
+    must(['未收票', '已收票', '不适用'].includes(ticketStatus), '票据状态不正确（未收票/已收票/不适用）');
+    const rows = await db.select().from(expenses).where(and(eq(expenses.id, expenseId), eq(expenses.tenantId, tid))).limit(1);
+    if (!rows.length) fail('费用单不存在', 404);
+    await db.update(expenses).set({ ticketStatus }).where(eq(expenses.id, expenseId));
+    return res.json({ ok: true });
   }),
 );
 
@@ -1905,6 +1927,7 @@ function finDocRow(r: typeof finDocs.$inferSelect) {
     doc_no: r.docNo,
     title: r.title,
     status: r.status,
+    ticket_status: r.ticketStatus || '未收票',
     status_label: DOC_STATUS_LABEL[r.status] ?? r.status,
     printed: r.printed,
     store_id: r.storeId,
@@ -2170,6 +2193,7 @@ financeRouter.get(
     const docType = q(req, 'docType');
     const status = q(req, 'status');
     const hedgeType = q(req, 'hedgeType');
+    const ticketStatus = q(req, 'ticketStatus');
     const limit = Math.min(Math.max(qn(req, 'limit', 200), 1), 500);
     const conds: any[] = [eq(finDocs.tenantId, tid)];
     if (['receipt', 'payment', 'transfer', 'adjust', 'expense', 'hedge'].includes(docType)) {
@@ -2177,6 +2201,9 @@ financeRouter.get(
     }
     if (['draft', 'pending', 'approved', 'posted', 'red'].includes(status)) {
       conds.push(eq(finDocs.status, status));
+    }
+    if (['未收票', '已收票', '不适用'].includes(ticketStatus)) {
+      conds.push(eq(finDocs.ticketStatus, ticketStatus));
     }
     if (hedgeType) conds.push(eq(finDocs.hedgeType, hedgeType));
     const rows = await db.select().from(finDocs).where(and(...conds)).orderBy(desc(finDocs.id)).limit(limit);
@@ -2258,6 +2285,7 @@ financeRouter.post(
           partnerId,
           partnerName: await partnerNameOf(partnerId),
           profitLossType: s(b.profitLossType),
+          ticketStatus: ['未收票', '已收票', '不适用'].includes(s(b.ticketStatus)) ? s(b.ticketStatus) : '未收票',
           cashFlowItem: s(b.cashFlowItem),
           subjectName: s(b.subjectText),
           bizType: s(b.bizType),
@@ -2525,6 +2553,22 @@ financeRouter.post(
       return { doc: finDocRow(r ?? doc) };
     });
     return res.json(out);
+  }),
+);
+
+financeRouter.post(
+  '/set-fin-doc-ticket-status',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const docId = s(b.docId);
+    must(docId, '请选择单据');
+    const ticketStatus = s(b.ticketStatus);
+    must(['未收票', '已收票', '不适用'].includes(ticketStatus), '票据状态不正确（未收票/已收票/不适用）');
+    await requireFinDoc(db, tid, docId);
+    await db.update(finDocs).set({ ticketStatus }).where(eq(finDocs.id, docId));
+    return res.json({ ok: true });
   }),
 );
 

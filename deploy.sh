@@ -147,11 +147,13 @@ drizzle/0003_store_accounts_transfer_orders.sql
 drizzle/0004_batch5_cost_returns_invoice_red.sql
 drizzle/0005_batch6_member_tiers.sql
 drizzle/0006_batch6b_order_points_rate.sql
+drizzle/0007_batch7_roles_regions_accounts.sql
 drizzle/meta/0002_snapshot.json
 drizzle/meta/0003_snapshot.json
 drizzle/meta/0004_snapshot.json
 drizzle/meta/0005_snapshot.json
 drizzle/meta/0006_snapshot.json
+drizzle/meta/0007_snapshot.json
 drizzle/meta/_journal.json
 package-lock.json
 package.json

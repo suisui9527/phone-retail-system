@@ -9,7 +9,19 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
   const [expanded, setExpanded] = useState<string | null>(null);
   const [voiding, setVoiding] = useState<Order | null>(null);
   const [returning, setReturning] = useState<Order | null>(null);
+  const [ops, setOps] = useState<{ void: boolean; refund: boolean }>({ void: true, refund: true });
   const [busy, setBusy] = useState(false);
+
+  // 角色操作开关（第七批）：绑角色的账号按矩阵隐藏作废/退货入口（后端同步强制）
+  useEffect(() => {
+    api
+      .authState()
+      .then((s) => {
+        const p = s.user?.permissions;
+        if (p) setOps({ void: p.ops.void !== false, refund: p.ops.refund !== false });
+      })
+      .catch(() => undefined);
+  }, []);
   const [staffFilter, setStaffFilter] = useState('all');
   const { toast, node: toastNode } = useToast();
 
@@ -150,12 +162,18 @@ export default function OrdersPage(props: { storeId: string; toast: (m: string) 
                       <td>
                         {isPaid(o) && !isVoided(o) && (
                           <>
-                            <button className="btn btn-sm" type="button" onClick={() => setReturning(o)}>
-                              退货
-                            </button>{' '}
-                            <button className="btn btn-sm" type="button" onClick={() => setVoiding(o)}>
-                              作废此单（退货）
-                            </button>
+                            {ops.refund && (
+                              <>
+                                <button className="btn btn-sm" type="button" onClick={() => setReturning(o)}>
+                                  退货
+                                </button>{' '}
+                              </>
+                            )}
+                            {ops.void && (
+                              <button className="btn btn-sm" type="button" onClick={() => setVoiding(o)}>
+                                作废此单（退货）
+                              </button>
+                            )}
                           </>
                         )}
                       </td>

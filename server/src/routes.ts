@@ -10,11 +10,15 @@ import {
   hashPassword,
   loadSession,
   num,
+  parsePermissions,
+  parseStoreIdList,
   requireAuth,
   requireSuper,
   requireTenant,
   round2,
   scopeStoreId,
+  scopeStoreIds,
+  storeInScope,
   SESSION_COOKIE,
   tenantName,
 } from './auth';
@@ -43,6 +47,8 @@ import {
   recycleCancelFeedbacks,
   recycleOrders,
   recycleStock,
+  regions,
+  roles,
   serials,
   staff,
   stock,
@@ -192,6 +198,10 @@ router.get(
         tenantName: await tenantName(user.tenantId),
         storeId: user.storeId,
         storeName: await storeNameOf(user.storeId),
+        roleId: user.roleId,
+        permissions: user.permissions,
+        extraStoreIds: user.extraStoreIds,
+        expiresAt: user.expiresAt,
         viewingTenantId: user.viewingTenantId,
       },
     });
@@ -214,6 +224,14 @@ router.post(
   }),
 );
 
+/* 账号绑定的角色权限（第七批）：角色停用/不属于本商户时视为未绑定。 */
+async function permissionsOfAccount(acc: { roleId: string | null; tenantId: string | null }) {
+  if (!acc.roleId) return null;
+  const rr = await db.select().from(roles).where(eq(roles.id, acc.roleId)).limit(1);
+  if (!rr.length || !rr[0].active || rr[0].tenantId !== acc.tenantId) return null;
+  return parsePermissions(rr[0].permissions);
+}
+
 router.post(
   '/auth/login',
   wrap(async (req, res) => {
@@ -223,6 +241,7 @@ router.post(
     if (!rows.length) return err(res, 401, '账号或密码不正确');
     if (!(await checkPassword(password, rows[0].passwordHash))) return err(res, 401, '账号或密码不正确');
     if (rows[0].active === false) return err(res, 401, '账号已停用，请联系商户管理员');
+    if (rows[0].expiresAt && rows[0].expiresAt.getTime() <= Date.now()) return err(res, 401, '账号已到期，请联系商户管理员');
     await createSession(res, { id: rows[0].id, role: rows[0].role, tenant_id: rows[0].tenantId });
     return res.json({
       username: rows[0].username,
@@ -231,6 +250,10 @@ router.post(
       tenantName: await tenantName(rows[0].tenantId),
       storeId: rows[0].storeId ?? null,
       storeName: await storeNameOf(rows[0].storeId ?? null),
+      roleId: rows[0].roleId ?? null,
+      permissions: await permissionsOfAccount(rows[0]),
+      extraStoreIds: parseStoreIdList(rows[0].extraStoreIds),
+      expiresAt: rows[0].expiresAt ? rows[0].expiresAt.toISOString() : null,
       viewingTenantId: null,
     });
   }),
@@ -298,12 +321,315 @@ router.use(async (req, res, next) => {
       const ok = STORE_ADMIN_ALLOW.some(([m, re]) => m === req.method && re.test(req.path));
       if (!ok) return err(res, 403, '门店账号无权访问该功能');
     }
+    // 角色权限矩阵（第七批）：绑了角色的账号（超管除外）在白名单/原有作用域之上再按矩阵收口
+    if (user && user.role !== 'super_admin' && user.permissions) {
+      const perms = user.permissions;
+      const p = req.path;
+      const denied = (msg: string) => err(res, 403, msg);
+      // 关键操作开关
+      if (req.method === 'POST' && /^\/orders\/checkout$/.test(p)) {
+        if (!perms.ops.checkout) return denied('当前角色无开单权限');
+        if (!perms.ops.price) {
+          const items = (req.body || {}).items;
+          const disc = num((req.body || {}).discount);
+          if (disc > 0) return denied('当前角色无改价权限（不能使用整单优惠）');
+          if (Array.isArray(items) && items.length) {
+            const ids = [...new Set(items.map((i: any) => String(i.productId || '')).filter(Boolean))];
+            if (ids.length) {
+              const prods = await db.select().from(products).where(inArray(products.id, ids));
+              const retail = new Map(prods.map((x) => [x.id, num(x.retailPrice)]));
+              for (const it of items) {
+                const rp = retail.get(String(it.productId));
+                if (rp !== undefined && num(it.price) !== rp) return denied('当前角色无改价权限（只能按零售价开单）');
+              }
+            }
+          }
+        }
+      }
+      if (req.method === 'POST' && /^\/orders\/[^/]+\/void$/.test(p) && !perms.ops.void) return denied('当前角色无作废权限');
+      if (req.method === 'POST' && /^\/orders\/[^/]+\/returns$/.test(p) && !perms.ops.refund) return denied('当前角色无退货权限');
+      if (p.includes('export') && !perms.ops.export) return denied('当前角色无导出权限');
+      // 模块开关：命中映射且所有候选模块都关 → 拒绝；未命中映射的路径不拦（如 /auth、/dashboard 辅助接口）
+      if (!/^\/auth\//.test(p) && !/^\/stores$/.test(p)) {
+        for (const [re, mods] of MODULE_ROUTES) {
+          if (re.test(p)) {
+            if (!mods.some((m) => perms.modules[m] !== false)) return denied('当前角色无权访问该模块');
+            break;
+          }
+        }
+      }
+    }
     return next();
   } catch (e) {
     console.error(e);
     return err(res, 500, '服务器错误');
   }
 });
+
+/* ---------------- 角色与组织（第七批） ----------------
+ * 权限矩阵：{ modules: { <页签key>: bool }, ops: { checkout, void, refund, price, export } }。
+ * 预置角色在首次读取时按商户懒创建；不绑角色的账号不收口。 */
+const MODULE_ROUTES: [RegExp, string[]][] = [
+  [/^\/orders\/checkout$/, ['pos']],
+  [/^\/orders(\/|$)/, ['orders', 'pos']],
+  [/^\/products/, ['products', 'pos', 'inventory']],
+  [/^\/stock(\/|$)/, ['inventory', 'pos']],
+  [/^\/movements/, ['inventory']],
+  [/^\/purchases/, ['inventory']],
+  [/^\/transfers/, ['inventory']],
+  [/^\/transfer-orders/, ['inventory']],
+  [/^\/stocktake/, ['inventory']],
+  [/^\/inventory\//, ['inventory', 'pos']],
+  [/^\/members/, ['members', 'pos']],
+  [/^\/member-tiers/, ['members', 'pos']],
+  [/^\/member-settings/, ['members', 'pos']],
+  [/^\/member-recharge-rules/, ['members']],
+  [/^\/members-ext\//, ['members']],
+  [/^\/staff/, ['manage']],
+  [/^\/accounts/, ['manage']],
+  [/^\/import/, ['manage']],
+  [/^\/regions/, ['manage']],
+  [/^\/roles/, ['manage']],
+  [/^\/stores\//, ['manage']],
+  [/^\/finance\//, ['finance']],
+  [/^\/recycle\//, ['recycle']],
+  [/^\/carrier\//, ['carrier']],
+  [/^\/reports\//, ['reports', 'dashboard']],
+  [/^\/dashboard/, ['dashboard', 'reports']],
+  [/^\/subsidy\//, ['subsidy']],
+  [/^\/distribution\//, ['distribution']],
+  [/^\/marketing\//, ['marketing']],
+  [/^\/ops\//, ['ops']],
+  [/^\/assets\//, ['assets']],
+  [/^\/aftersales\//, ['aftersales']],
+  [/^\/purchase\//, ['inventory']],
+];
+
+const ALL_MODULE_KEYS = ['dashboard', 'pos', 'inventory', 'products', 'members', 'orders', 'manage', 'finance', 'recycle', 'carrier', 'reports', 'subsidy', 'distribution', 'marketing', 'ops', 'assets', 'aftersales'];
+
+function presetPermissions(mods: string[], ops: Partial<{ checkout: boolean; void: boolean; refund: boolean; price: boolean; export: boolean }>) {
+  const modules: Record<string, boolean> = {};
+  for (const k of ALL_MODULE_KEYS) modules[k] = mods.includes(k);
+  return {
+    modules,
+    ops: { checkout: false, void: false, refund: false, price: false, export: false, ...ops },
+  };
+}
+
+const PRESET_ROLES: { name: string; permissions: ReturnType<typeof presetPermissions> }[] = [
+  { name: '店长', permissions: presetPermissions(ALL_MODULE_KEYS, { checkout: true, void: true, refund: true, price: true, export: true }) },
+  { name: '收银员', permissions: presetPermissions(['dashboard', 'pos', 'orders', 'members'], { checkout: true }) },
+  { name: '仓管', permissions: presetPermissions(['dashboard', 'inventory', 'products'], { export: true }) },
+  { name: '财务', permissions: presetPermissions(['dashboard', 'finance', 'reports'], { export: true }) },
+  { name: '售后', permissions: presetPermissions(['dashboard', 'aftersales', 'recycle', 'orders'], { refund: true }) },
+];
+
+async function ensureRoles(exec: any, tid: string) {
+  let rows = await exec.select().from(roles).where(eq(roles.tenantId, tid)).orderBy(roles.createdAt);
+  if (!rows.length) {
+    for (const p of PRESET_ROLES) {
+      await exec.insert(roles).values({ tenantId: tid, name: p.name, permissions: JSON.stringify(p.permissions), active: true });
+    }
+    rows = await exec.select().from(roles).where(eq(roles.tenantId, tid)).orderBy(roles.createdAt);
+  }
+  return rows as (typeof roles.$inferSelect)[];
+}
+
+const roleOut = (r: typeof roles.$inferSelect) => ({
+  id: r.id,
+  name: r.name,
+  permissions: parsePermissions(r.permissions) ?? { modules: {}, ops: { checkout: true, void: true, refund: true, price: true, export: true } },
+  active: r.active,
+  created_at: r.createdAt,
+});
+
+function sanitizePermissions(input: any) {
+  if (!input || typeof input !== 'object') return null;
+  const modules: Record<string, boolean> = {};
+  for (const k of ALL_MODULE_KEYS) modules[k] = (input.modules || {})[k] !== false ? (input.modules || {})[k] === true : false;
+  // 未明确给出的模块默认关闭（矩阵语义：勾选才有）
+  for (const k of ALL_MODULE_KEYS) if (!(k in (input.modules || {}))) modules[k] = false;
+  const opsIn = input.ops || {};
+  return {
+    modules,
+    ops: {
+      checkout: opsIn.checkout === true,
+      void: opsIn.void === true,
+      refund: opsIn.refund === true,
+      price: opsIn.price === true,
+      export: opsIn.export === true,
+    },
+  };
+}
+
+router.get(
+  '/roles',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await ensureRoles(db, tid);
+    return res.json(rows.map(roleOut));
+  }),
+);
+
+router.post(
+  '/roles',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const name = String(req.body?.name || '').trim();
+    if (!name) return err(res, 400, '请填写角色名称');
+    const perms = sanitizePermissions(req.body?.permissions);
+    if (!perms) return err(res, 400, '权限矩阵不正确');
+    const existing = await ensureRoles(db, tid);
+    if (existing.some((r) => r.name === name)) return err(res, 400, '角色名称已存在');
+    const [row] = await db.insert(roles).values({ tenantId: tid, name, permissions: JSON.stringify(perms), active: true }).returning();
+    return res.status(201).json(roleOut(row));
+  }),
+);
+
+router.patch(
+  '/roles/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db.select().from(roles).where(and(eq(roles.id, req.params.id), eq(roles.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '角色不存在');
+    const patch: Record<string, unknown> = {};
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name).trim();
+      if (!name) return err(res, 400, '角色名称不能为空');
+      const dup = await db.select().from(roles).where(and(eq(roles.tenantId, tid), eq(roles.name, name)));
+      if (dup.length && dup[0].id !== req.params.id) return err(res, 400, '角色名称已存在');
+      patch.name = name;
+    }
+    if (req.body?.permissions !== undefined) {
+      const perms = sanitizePermissions(req.body.permissions);
+      if (!perms) return err(res, 400, '权限矩阵不正确');
+      patch.permissions = JSON.stringify(perms);
+    }
+    if (req.body?.active !== undefined) patch.active = !!req.body.active;
+    const [row] = await db.update(roles).set(patch).where(eq(roles.id, req.params.id)).returning();
+    return res.json(roleOut(row));
+  }),
+);
+
+router.delete(
+  '/roles/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db.select().from(roles).where(and(eq(roles.id, req.params.id), eq(roles.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '角色不存在');
+    // 软删除：停用后绑定该角色的账号回落为「未绑定角色」的原有行为
+    await db.update(roles).set({ active: false }).where(eq(roles.id, req.params.id));
+    return res.json({ ok: true });
+  }),
+);
+
+/* 大区/小区实体（第七批） */
+const regionOut = (r: typeof regions.$inferSelect) => ({
+  id: r.id,
+  name: r.name,
+  kind: r.kind,
+  parent_id: r.parentId,
+  created_at: r.createdAt,
+});
+
+router.get(
+  '/regions',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(regions).where(eq(regions.tenantId, tid)).orderBy(regions.createdAt);
+    return res.json(rows.map(regionOut));
+  }),
+);
+
+router.post(
+  '/regions',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const name = String(req.body?.name || '').trim();
+    const kind = req.body?.kind === 'district' ? 'district' : 'region';
+    if (!name) return err(res, 400, '请填写名称');
+    let parentId: string | null = null;
+    if (kind === 'district' && req.body?.parentId) {
+      const pr = await db.select().from(regions).where(and(eq(regions.id, String(req.body.parentId)), eq(regions.tenantId, tid), eq(regions.kind, 'region')));
+      if (!pr.length) return err(res, 400, '所属大区不存在');
+      parentId = pr[0].id;
+    }
+    const [row] = await db.insert(regions).values({ tenantId: tid, name, kind, parentId }).returning();
+    return res.status(201).json(regionOut(row));
+  }),
+);
+
+router.patch(
+  '/regions/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db.select().from(regions).where(and(eq(regions.id, req.params.id), eq(regions.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '区域不存在');
+    const patch: Record<string, unknown> = {};
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name).trim();
+      if (!name) return err(res, 400, '名称不能为空');
+      patch.name = name;
+    }
+    if (req.body?.parentId !== undefined && rows[0].kind === 'district') {
+      if (!req.body.parentId) patch.parentId = null;
+      else {
+        const pr = await db.select().from(regions).where(and(eq(regions.id, String(req.body.parentId)), eq(regions.tenantId, tid), eq(regions.kind, 'region')));
+        if (!pr.length) return err(res, 400, '所属大区不存在');
+        patch.parentId = pr[0].id;
+      }
+    }
+    const [row] = await db.update(regions).set(patch).where(eq(regions.id, req.params.id)).returning();
+    // 改名同步门店文本维度（报表按文本聚合）
+    if (patch.name) {
+      if (row.kind === 'region') await db.update(stores).set({ region: row.name }).where(and(eq(stores.tenantId, tid), eq(stores.regionId, row.id)));
+      else await db.update(stores).set({ district: row.name }).where(and(eq(stores.tenantId, tid), eq(stores.districtId, row.id)));
+    }
+    return res.json(regionOut(row));
+  }),
+);
+
+router.delete(
+  '/regions/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db.select().from(regions).where(and(eq(regions.id, req.params.id), eq(regions.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '区域不存在');
+    const row = rows[0];
+    if (row.kind === 'region') {
+      const children = await db.select().from(regions).where(and(eq(regions.tenantId, tid), eq(regions.parentId, row.id)));
+      if (children.length) return err(res, 400, '该大区下还有小区，请先处理小区归属');
+      await db.update(stores).set({ regionId: null }).where(and(eq(stores.tenantId, tid), eq(stores.regionId, row.id)));
+    } else {
+      await db.update(stores).set({ districtId: null }).where(and(eq(stores.tenantId, tid), eq(stores.districtId, row.id)));
+    }
+    await db.delete(regions).where(eq(regions.id, row.id));
+    return res.json({ ok: true });
+  }),
+);
 
 router.get(
   '/platform/stats',
@@ -449,18 +775,53 @@ router.get(
       .orderBy(desc(accounts.createdAt));
     const storeRows = await db.select().from(stores).where(eq(stores.tenantId, tid));
     const names = new Map(storeRows.map((s) => [s.id, s.name]));
+    const roleRows = await db.select().from(roles).where(eq(roles.tenantId, tid));
+    const roleNames = new Map(roleRows.map((r) => [r.id, r.name]));
     return res.json(
       rows.map((a) => ({
         id: a.id,
         username: a.username,
         store_id: a.storeId,
         store_name: a.storeId ? (names.get(a.storeId) ?? '') : '',
+        role_id: a.roleId,
+        role_name: a.roleId ? (roleNames.get(a.roleId) ?? '') : '',
+        extra_store_ids: parseStoreIdList(a.extraStoreIds),
+        extra_store_names: parseStoreIdList(a.extraStoreIds).map((id) => names.get(id) ?? ''),
+        expires_at: a.expiresAt ? a.expiresAt.toISOString() : null,
         active: a.active,
         created_at: a.createdAt,
       })),
     );
   }),
 );
+
+/** 校验门店账号的可选字段（角色/额外授权门店/到期时间），返回规范化值或抛中文错误。 */
+async function validateAccountExtras(tid: string, body: any, boundStoreId: string) {
+  let roleId: string | null = null;
+  if (body.roleId) {
+    const rr = await db.select().from(roles).where(and(eq(roles.id, String(body.roleId)), eq(roles.tenantId, tid)));
+    if (!rr.length) throw Object.assign(new Error('所选角色不存在'), { status: 400 });
+    roleId = rr[0].id;
+  }
+  let extraStoreIds: string[] = [];
+  if (body.extraStoreIds !== undefined) {
+    if (!Array.isArray(body.extraStoreIds)) throw Object.assign(new Error('额外授权门店格式不正确'), { status: 400 });
+    for (const id of body.extraStoreIds) {
+      const sid = String(id);
+      if (sid === boundStoreId) continue; // 本店无需重复授权
+      if (!(await assertStoreInTenant(sid, tid))) throw Object.assign(new Error('额外授权门店不属于当前商户'), { status: 400 });
+      if (!extraStoreIds.includes(sid)) extraStoreIds.push(sid);
+    }
+  }
+  let expiresAt: Date | null = null;
+  if (body.expiresAt) {
+    const d = new Date(String(body.expiresAt));
+    if (Number.isNaN(d.getTime())) throw Object.assign(new Error('到期时间格式不正确'), { status: 400 });
+    expiresAt = d;
+  }
+  return { roleId, extraStoreIds, expiresAt };
+}
+
 router.post(
   '/accounts/store-accounts',
   requireAuth,
@@ -474,11 +835,70 @@ router.post(
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     const exists = await db.select().from(accounts).where(eq(accounts.username, username)).limit(1);
     if (exists.length) return err(res, 400, '该登录账号已存在');
+    let extras: Awaited<ReturnType<typeof validateAccountExtras>>;
+    try {
+      extras = await validateAccountExtras(tid, req.body || {}, storeId);
+    } catch (e: any) {
+      return err(res, e.status || 400, e.message);
+    }
     const [a] = await db
       .insert(accounts)
-      .values({ tenantId: tid, username, passwordHash: await hashPassword(password), role: 'store_admin', storeId, active: true })
+      .values({
+        tenantId: tid,
+        username,
+        passwordHash: await hashPassword(password),
+        role: 'store_admin',
+        storeId,
+        roleId: extras.roleId,
+        extraStoreIds: JSON.stringify(extras.extraStoreIds),
+        expiresAt: extras.expiresAt,
+        active: true,
+      })
       .returning();
     return res.status(201).json({ id: a.id, username: a.username });
+  }),
+);
+
+/* 编辑门店账号：绑定门店 / 角色 / 额外授权门店 / 到期时间（第七批） */
+router.patch(
+  '/accounts/store-accounts/:id',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db
+      .select()
+      .from(accounts)
+      .where(and(eq(accounts.id, req.params.id), eq(accounts.tenantId, tid), eq(accounts.role, 'store_admin')))
+      .limit(1);
+    if (!rows.length) return err(res, 404, '门店账号不存在');
+    const acc = rows[0];
+    const patch: Record<string, unknown> = {};
+    let boundStoreId = acc.storeId || '';
+    if (req.body?.storeId !== undefined) {
+      if (!req.body.storeId) return err(res, 400, '请选择绑定门店');
+      if (!(await assertStoreInTenant(String(req.body.storeId), tid))) return err(res, 403, '门店不属于当前商户');
+      boundStoreId = String(req.body.storeId);
+      patch.storeId = boundStoreId;
+    }
+    try {
+      if (req.body?.roleId !== undefined || req.body?.extraStoreIds !== undefined || req.body?.expiresAt !== undefined) {
+        const extras = await validateAccountExtras(tid, {
+          roleId: req.body?.roleId !== undefined ? req.body.roleId : acc.roleId,
+          extraStoreIds: req.body?.extraStoreIds !== undefined ? req.body.extraStoreIds : parseStoreIdList(acc.extraStoreIds),
+          expiresAt: req.body?.expiresAt !== undefined ? req.body.expiresAt : acc.expiresAt,
+        }, boundStoreId);
+        if (req.body?.roleId !== undefined) patch.roleId = extras.roleId;
+        if (req.body?.extraStoreIds !== undefined) patch.extraStoreIds = JSON.stringify(extras.extraStoreIds);
+        if (req.body?.expiresAt !== undefined) patch.expiresAt = extras.expiresAt;
+      }
+    } catch (e: any) {
+      return err(res, e.status || 400, e.message);
+    }
+    if (req.body?.expiresAt === null || req.body?.expiresAt === '') patch.expiresAt = null; // 明确清空到期
+    await db.update(accounts).set(patch).where(eq(accounts.id, acc.id));
+    return res.json({ ok: true });
   }),
 );
 router.post(
@@ -589,7 +1009,24 @@ router.post(
     if (!tid) return;
     const { name, address, phone } = req.body || {};
     if (!name) return err(res, 400, '请填写门店名称');
-    const [s] = await db.insert(stores).values({ tenantId: tid, name, address: address || null, phone: phone || null, region: (req.body || {}).region || null, district: (req.body || {}).district || null, active: true }).returning();
+    // 大区/小区实体（第七批）：传 regionId/districtId 时以实体为准并同步文本维度
+    let regionText: string | null = (req.body || {}).region || null;
+    let districtText: string | null = (req.body || {}).district || null;
+    let regionId: string | null = null;
+    let districtId: string | null = null;
+    if ((req.body || {}).regionId) {
+      const rr = await db.select().from(regions).where(and(eq(regions.id, String(req.body.regionId)), eq(regions.tenantId, tid), eq(regions.kind, 'region')));
+      if (!rr.length) return err(res, 400, '所选大区不存在');
+      regionId = rr[0].id;
+      regionText = rr[0].name;
+    }
+    if ((req.body || {}).districtId) {
+      const dr = await db.select().from(regions).where(and(eq(regions.id, String(req.body.districtId)), eq(regions.tenantId, tid), eq(regions.kind, 'district')));
+      if (!dr.length) return err(res, 400, '所选小区不存在');
+      districtId = dr[0].id;
+      districtText = dr[0].name;
+    }
+    const [s] = await db.insert(stores).values({ tenantId: tid, name, address: address || null, phone: phone || null, region: regionText, district: districtText, regionId, districtId, active: true }).returning();
     return res.status(201).json(s);
   }),
 );
@@ -601,10 +1038,40 @@ router.patch(
     if (!tid) return;
     const rows = await db.select().from(stores).where(and(eq(stores.id, req.params.id), eq(stores.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该门店');
-    const { name, address, phone, active, region, district } = req.body || {};
+    const { name, address, phone, active, region, district, regionId, districtId } = req.body || {};
+    const patch: Record<string, unknown> = {
+      ...(name !== undefined ? { name } : {}),
+      ...(address !== undefined ? { address } : {}),
+      ...(phone !== undefined ? { phone } : {}),
+      ...(active !== undefined ? { active: !!active } : {}),
+      ...(region !== undefined ? { region: region || null } : {}),
+      ...(district !== undefined ? { district: district || null } : {}),
+    };
+    if (regionId !== undefined) {
+      if (!regionId) {
+        patch.regionId = null;
+        patch.region = null;
+      } else {
+        const rr = await db.select().from(regions).where(and(eq(regions.id, String(regionId)), eq(regions.tenantId, tid), eq(regions.kind, 'region')));
+        if (!rr.length) return err(res, 400, '所选大区不存在');
+        patch.regionId = rr[0].id;
+        patch.region = rr[0].name;
+      }
+    }
+    if (districtId !== undefined) {
+      if (!districtId) {
+        patch.districtId = null;
+        patch.district = null;
+      } else {
+        const dr = await db.select().from(regions).where(and(eq(regions.id, String(districtId)), eq(regions.tenantId, tid), eq(regions.kind, 'district')));
+        if (!dr.length) return err(res, 400, '所选小区不存在');
+        patch.districtId = dr[0].id;
+        patch.district = dr[0].name;
+      }
+    }
     const [s] = await db
       .update(stores)
-      .set({ ...(name !== undefined ? { name } : {}), ...(address !== undefined ? { address } : {}), ...(phone !== undefined ? { phone } : {}), ...(active !== undefined ? { active: !!active } : {}), ...(region !== undefined ? { region: region || null } : {}), ...(district !== undefined ? { district: district || null } : {}) })
+      .set(patch)
       .where(eq(stores.id, req.params.id))
       .returning();
     return res.json(s);
@@ -758,18 +1225,22 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const storeIdRaw = (req.query.storeId as string) || '';
-    const scopedStore = scopeStoreId(req);
-    const storeId = scopedStore ?? (storeIdRaw === 'all' ? '' : storeIdRaw);
+    const scopeSet = scopeStoreIds(req);
+    let storeId = storeIdRaw === 'all' ? '' : storeIdRaw;
+    if (scopeSet && storeId && !scopeSet.includes(storeId)) return err(res, 403, '门店账号只能查看本店或授权门店');
     if (storeId && !(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
     const prods = await db.select().from(products).where(eq(products.tenantId, tid)).orderBy(products.name);
     const storeConds = [eq(stores.tenantId, tid)];
     if (storeId) storeConds.push(eq(stores.id, storeId));
+    else if (scopeSet) storeConds.push(inArray(stores.id, scopeSet));
     const storeRows = await db.select().from(stores).where(and(...storeConds));
     const stockConds = [eq(stock.tenantId, tid)];
     if (storeId) stockConds.push(eq(stock.storeId, storeId));
+    else if (scopeSet) stockConds.push(inArray(stock.storeId, scopeSet));
     const stockRows = await db.select().from(stock).where(and(...stockConds));
     const serialConds = [eq(serials.tenantId, tid), eq(serials.status, 'in_stock')];
     if (storeId) serialConds.push(eq(serials.storeId, storeId));
+    else if (scopeSet) serialConds.push(inArray(serials.storeId, scopeSet));
     const serialRows = await db.select().from(serials).where(and(...serialConds));
     const rows: any[] = [];
     for (const p of prods) {
@@ -867,6 +1338,14 @@ async function lineCostSnapshot(
   return round2(unit * qty);
 }
 
+/** 考核成本结转（第八批双成本）：商品设了考核成本价 → 数量 × 考核价；未设 → 与实际成本一致。 */
+async function assessCostFor(tx: any, productId: string, qty: number, actualTotal: number): Promise<number> {
+  const prod = await tx.select().from(products).where(eq(products.id, productId)).limit(1);
+  const assess = prod[0]?.assessCostPrice;
+  if (assess == null) return actualTotal;
+  return round2(num(assess) * qty);
+}
+
 /* ---------------- 会员等级/积分配置（第六批） ----------------
  * 成长值 = 累计消费 totalSpent；结账后自动升、只升不降；赚分按等级倍率；
  * 积分抵扣比例为商户级配置 points_per_yuan_off（默认 100 积分抵 1 元）。 */
@@ -957,7 +1436,60 @@ async function writeBalanceFlow(
   });
 }
 
-/* 采购入库 */
+/* 采购入库执行（第八批抽出共用）：写明细、调库存、串码建档 + 逐台流水。
+ * 普通入库立即调用；门店账号提交的待审核单在审核通过时调用同一函数。 */
+async function executePurchaseInbound(tx: any, tid: string, pur: any, items: any[]) {
+  for (const it of items) {
+    const ss: string[] = Array.isArray(it.serials) ? it.serials : [];
+    await tx.insert(purchaseItems).values({
+      purchaseId: pur.id,
+      productId: it.productId,
+      qty: it.qty,
+      costPrice: String(round2(num(it.costPrice))),
+      serials: JSON.stringify(ss),
+    });
+    await adjustStock(tx, tid, pur.storeId, it.productId, it.qty);
+    for (const s of ss) {
+      await tx.insert(serials).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, serial: s, status: 'in_stock', purchaseId: pur.id });
+      await tx.insert(stockMovements).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, type: 'purchase', qtyChange: 1, serial: s, refId: pur.id, remark: null });
+    }
+    if (!ss.length) {
+      await tx.insert(stockMovements).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, type: 'purchase', qtyChange: it.qty, serial: null, refId: pur.id, remark: null });
+    }
+  }
+}
+
+/* 采购明细校验（提交与审核共用）：商品归属、串号数量、串码规范、本批验重、与已有档案验重。 */
+async function validatePurchaseItems(tid: string, items: any[]): Promise<string | null> {
+  const allSerials: string[] = [];
+  for (const it of items) {
+    if (!it.productId || !Number.isInteger(it.qty) || it.qty <= 0) return '采购明细不正确';
+    const pr = await db
+      .select()
+      .from(products)
+      .where(and(eq(products.id, it.productId), eq(products.tenantId, tid)))
+      .limit(1);
+    if (!pr.length) return '商品不属于当前商户';
+    const ss: string[] = (Array.isArray(it.serials) ? it.serials : [])
+      .map((x: any) => normalizeSerial(x))
+      .filter(Boolean);
+    if (pr[0].serialManaged) {
+      if (ss.length !== it.qty) return `串号商品 ${pr[0].name} 的串号数量必须等于采购数量`;
+      it.serials = ss;
+      allSerials.push(...ss);
+    }
+  }
+  try {
+    assertSerialFormat(allSerials);
+    assertSerialNoDupInBatch(allSerials);
+    await assertSerialsNotArchived(tid, allSerials);
+  } catch (e: any) {
+    return e.message || '串码校验失败';
+  }
+  return null;
+}
+
+/* 采购入库：商户管理员自建单直接入库；门店账号提交先 pending，审核通过才入库（第八批轻量审核）。 */
 router.post(
   '/purchases',
   requireAuth,
@@ -967,53 +1499,94 @@ router.post(
     const { storeId, supplier, remark, items } = req.body || {};
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && storeId !== scopedStore) return err(res, 403, '门店账号只能入本店库存');
+    if (!storeInScope(req, storeId)) return err(res, 403, '门店账号只能入本店或授权门店库存');
     if (!Array.isArray(items) || !items.length) return err(res, 400, '采购明细不能为空');
-    // 先校验全部明细（串号数量、串码规范、重复串号），再进事务
-    const allSerials: string[] = [];
-    for (const it of items) {
-      if (!it.productId || !Number.isInteger(it.qty) || it.qty <= 0) return err(res, 400, '采购明细不正确');
-      const pr = await db
-        .select()
-        .from(products)
-        .where(and(eq(products.id, it.productId), eq(products.tenantId, tid)))
-        .limit(1);
-      if (!pr.length) return err(res, 403, '商品不属于当前商户');
-      const ss: string[] = (Array.isArray(it.serials) ? it.serials : [])
-        .map((x: any) => normalizeSerial(x))
-        .filter(Boolean);
-      if (pr[0].serialManaged) {
-        if (ss.length !== it.qty) return err(res, 400, `串号商品 ${pr[0].name} 的串号数量必须等于采购数量`);
-        it.serials = ss; // 规范化后的串码再落库
-        allSerials.push(...ss);
-      }
-    }
-    // 串码统一校验：15 位纯数字 → 本次提交内验重 → 与已有档案验重（重复会指明串码与所在门店/状态）
-    assertSerialFormat(allSerials);
-    assertSerialNoDupInBatch(allSerials);
-    await assertSerialsNotArchived(tid, allSerials);
+    const invalid = await validatePurchaseItems(tid, items);
+    if (invalid) return err(res, 400, invalid);
     const totalCost = round2(items.reduce((a: number, it: any) => a + it.qty * num(it.costPrice), 0));
+    const isStoreAccount = req.user!.role === 'store_admin';
     const result = await db.transaction(async (tx) => {
       const [pur] = await tx
         .insert(purchases)
-        .values({ tenantId: tid, storeId, supplier: supplier || null, remark: remark || null, totalCost: String(totalCost), createdBy: req.user!.accountId })
+        .values({
+          tenantId: tid,
+          storeId,
+          supplier: supplier || null,
+          remark: remark || null,
+          totalCost: String(totalCost),
+          status: isStoreAccount ? 'pending' : 'done',
+          createdBy: req.user!.accountId,
+        })
         .returning();
-      for (const it of items) {
-        await tx.insert(purchaseItems).values({ purchaseId: pur.id, productId: it.productId, qty: it.qty, costPrice: String(round2(num(it.costPrice))) });
-        await adjustStock(tx, tid, storeId, it.productId, it.qty);
-        const ss: string[] = Array.isArray(it.serials) ? it.serials : [];
-        for (const s of ss) {
-          await tx.insert(serials).values({ tenantId: tid, storeId, productId: it.productId, serial: s, status: 'in_stock', purchaseId: pur.id });
-          await tx.insert(stockMovements).values({ tenantId: tid, storeId, productId: it.productId, type: 'purchase', qtyChange: 1, serial: s, refId: pur.id, remark: null });
+      if (isStoreAccount) {
+        // 待审核：只存明细（含串码），不调库存、不建档
+        for (const it of items) {
+          await tx.insert(purchaseItems).values({
+            purchaseId: pur.id,
+            productId: it.productId,
+            qty: it.qty,
+            costPrice: String(round2(num(it.costPrice))),
+            serials: JSON.stringify(Array.isArray(it.serials) ? it.serials : []),
+          });
         }
-        if (!ss.length) {
-          await tx.insert(stockMovements).values({ tenantId: tid, storeId, productId: it.productId, type: 'purchase', qtyChange: it.qty, serial: null, refId: pur.id, remark: null });
-        }
+      } else {
+        await executePurchaseInbound(tx, tid, pur, items);
       }
       return pur;
     });
-    return res.status(201).json({ ...result, totalCost: num(result.totalCost) });
+    return res.status(201).json({ ...result, totalCost: num(result.totalCost), pending: isStoreAccount });
+  }),
+);
+
+/* 采购单审核（第八批）：仅商户管理员；通过 → 走原入库事务；驳回 → 置 rejected，均不改已入库数据。 */
+router.post(
+  '/purchases/:id/audit',
+  requireAuth,
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (denyStoreAdmin(req, res)) return;
+    const rows = await db.select().from(purchases).where(and(eq(purchases.id, req.params.id), eq(purchases.tenantId, tid)));
+    if (!rows.length) return err(res, 404, '采购单不存在');
+    const pur = rows[0];
+    if (pur.status !== 'pending') return err(res, 400, '只有待审核的采购单可以审核');
+    const approve = (req.body || {}).approve !== false;
+    if (!approve) {
+      await db
+        .update(purchases)
+        .set({ status: 'rejected', auditedBy: req.user!.accountId, auditedAt: new Date() })
+        .where(eq(purchases.id, pur.id));
+      return res.json({ ok: true, status: 'rejected' });
+    }
+    const itemRows = await db.select().from(purchaseItems).where(eq(purchaseItems.purchaseId, pur.id));
+    const items = itemRows.map((i) => ({
+      productId: i.productId,
+      qty: i.qty,
+      costPrice: num(i.costPrice),
+      serials: parseSerialList(i.serials),
+    }));
+    // 审核时重新校验串码（提交后可能已被其他单据建档）
+    const recheck = await validatePurchaseItems(tid, items.map((i) => ({ ...i })));
+    if (recheck) return err(res, 400, `审核未通过：${recheck}`);
+    await db.transaction(async (tx) => {
+      // 入库只写库存/串码/流水（明细行已存在，不重复插入）
+      for (const it of items) {
+        const ss: string[] = Array.isArray(it.serials) ? it.serials : [];
+        await adjustStock(tx, tid, pur.storeId, it.productId, it.qty);
+        for (const s of ss) {
+          await tx.insert(serials).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, serial: s, status: 'in_stock', purchaseId: pur.id });
+          await tx.insert(stockMovements).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, type: 'purchase', qtyChange: 1, serial: s, refId: pur.id, remark: null });
+        }
+        if (!ss.length) {
+          await tx.insert(stockMovements).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, type: 'purchase', qtyChange: it.qty, serial: null, refId: pur.id, remark: null });
+        }
+      }
+      await tx
+        .update(purchases)
+        .set({ status: 'done', auditedBy: req.user!.accountId, auditedAt: new Date() })
+        .where(eq(purchases.id, pur.id));
+    });
+    return res.json({ ok: true, status: 'done' });
   }),
 );
 
@@ -1024,14 +1597,14 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(purchases.tenantId, tid)];
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore) conds.push(eq(purchases.storeId, scopedStore));
+    const scopeSet = scopeStoreIds(req);
+    if (scopeSet) conds.push(inArray(purchases.storeId, scopeSet));
     else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(purchases.storeId, req.query.storeId as string));
     const rows = await db.select().from(purchases).where(and(...conds)).orderBy(desc(purchases.createdAt));
     const out: any[] = [];
     for (const p of rows) {
       const items = await db.select().from(purchaseItems).where(eq(purchaseItems.purchaseId, p.id));
-      out.push({ ...p, totalCost: num(p.totalCost), items: items.map((i) => ({ ...i, costPrice: num(i.costPrice) })) });
+      out.push({ ...p, totalCost: num(p.totalCost), items: items.map((i) => ({ ...i, costPrice: num(i.costPrice), serials: parseSerialList(i.serials) })) });
     }
     return res.json(out);
   }),
@@ -1084,10 +1657,10 @@ async function transferOrderOutList(tid: string, rows: any[], req: Request) {
   const prodNames = new Map(prodRows.map((p) => [p.id, p.name]));
   const accRows = await db.select().from(accounts).where(eq(accounts.tenantId, tid));
   const accNames = new Map(accRows.map((a) => [a.id, a.username]));
-  const scopedStore = scopeStoreId(req);
+  const scopeSet = scopeStoreIds(req);
   const isAdmin = req.user!.role !== 'store_admin';
   return rows.map((r) => {
-    const canHandle = r.status === 'pending' && (isAdmin || scopedStore === r.toStoreId);
+    const canHandle = r.status === 'pending' && (isAdmin || (scopeSet ? scopeSet.includes(r.toStoreId) : false));
     return {
       id: r.id,
       transfer_no: r.transferNo,
@@ -1124,8 +1697,7 @@ router.post(
     const { fromStoreId, toStoreId, productId, qty, serial, serials: serialsIn, remark } = req.body || {};
     if (!fromStoreId || !toStoreId || !productId) return err(res, 400, '请填写调出门店、调入门店和商品');
     if (fromStoreId === toStoreId) return err(res, 400, '调出门店与调入门店不能相同');
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && fromStoreId !== scopedStore) return err(res, 403, '门店账号只能从本店发起调拨');
+    if (!storeInScope(req, fromStoreId)) return err(res, 403, '门店账号只能从本店或授权门店发起调拨');
     if (!(await assertStoreInTenant(fromStoreId, tid)) || !(await assertStoreInTenant(toStoreId, tid)))
       return err(res, 403, '门店不属于当前商户');
     const pr = await db.select().from(products).where(and(eq(products.id, productId), eq(products.tenantId, tid))).limit(1);
@@ -1195,11 +1767,11 @@ router.get(
     if (!tid) return;
     const scope = String(req.query.scope || 'all');
     const conds = [eq(transferOrders.tenantId, tid)];
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore) conds.push(or(eq(transferOrders.fromStoreId, scopedStore), eq(transferOrders.toStoreId, scopedStore))!);
+    const scopeSet = scopeStoreIds(req);
+    if (scopeSet) conds.push(or(inArray(transferOrders.fromStoreId, scopeSet), inArray(transferOrders.toStoreId, scopeSet))!);
     if (scope === 'pending_mine') {
       conds.push(eq(transferOrders.status, 'pending'));
-      if (scopedStore) conds.push(eq(transferOrders.toStoreId, scopedStore));
+      if (scopeSet) conds.push(inArray(transferOrders.toStoreId, scopeSet));
     } else if (scope === 'created_mine') {
       conds.push(eq(transferOrders.createdBy, req.user!.accountId));
     } else if (req.query.status) {
@@ -1236,8 +1808,7 @@ router.post(
     if (!tid) return;
     const o = await loadPendingTransfer(req, res, tid);
     if (!o) return;
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && scopedStore !== o.toStoreId) return err(res, 403, '只有调入店可确认该调拨单');
+    if (!storeInScope(req, o.toStoreId)) return err(res, 403, '只有调入门店（或其授权账号）可确认该调拨单');
     const pr = await db.select().from(products).where(eq(products.id, o.productId)).limit(1);
     const serialList = parseSerialList(o.serials);
     await db.transaction(async (tx) => {
@@ -1268,8 +1839,7 @@ router.post(
     if (!tid) return;
     const o = await loadPendingTransfer(req, res, tid);
     if (!o) return;
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && scopedStore !== o.toStoreId) return err(res, 403, '只有调入店可驳回该调拨单');
+    if (!storeInScope(req, o.toStoreId)) return err(res, 403, '只有调入门店（或其授权账号）可驳回该调拨单');
     await db
       .update(transferOrders)
       .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
@@ -1287,8 +1857,7 @@ router.post(
     if (!tid) return;
     const o = await loadPendingTransfer(req, res, tid);
     if (!o) return;
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && o.createdBy !== req.user!.accountId) return err(res, 403, '只能撤销自己发起的调拨单');
+    if (req.user!.role === 'store_admin' && o.createdBy !== req.user!.accountId) return err(res, 403, '只能撤销自己发起的调拨单');
     await db
       .update(transferOrders)
       .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
@@ -1307,8 +1876,7 @@ router.post(
     const { storeId, productId, qty } = req.body || {};
     if (!storeId || !productId || !Number.isInteger(qty) || qty < 0) return err(res, 400, '请填写门店、商品和盘点数量');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && storeId !== scopedStore) return err(res, 403, '门店账号只能盘点本店库存');
+    if (!storeInScope(req, storeId)) return err(res, 403, '门店账号只能盘点本店或授权门店库存');
     const pr = await db.select().from(products).where(and(eq(products.id, productId), eq(products.tenantId, tid))).limit(1);
     if (!pr.length) return err(res, 403, '商品不属于当前商户');
     if (pr[0].serialManaged) return err(res, 400, '串号商品不允许盘点数量，请以串号为准');
@@ -1331,8 +1899,8 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(stockMovements.tenantId, tid)];
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore) conds.push(eq(stockMovements.storeId, scopedStore));
+    const scopeSet = scopeStoreIds(req);
+    if (scopeSet) conds.push(inArray(stockMovements.storeId, scopeSet));
     else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(stockMovements.storeId, req.query.storeId as string));
     if (req.query.productId) conds.push(eq(stockMovements.productId, req.query.productId as string));
     return res.json(await db.select().from(stockMovements).where(and(...conds)).orderBy(desc(stockMovements.createdAt)).limit(500));
@@ -1347,8 +1915,8 @@ router.get(
     const tid = tenant(req, res);
     if (!tid) return;
     const conds = [eq(orders.tenantId, tid)];
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore) conds.push(eq(orders.storeId, scopedStore));
+    const scopeSet = scopeStoreIds(req);
+    if (scopeSet) conds.push(inArray(orders.storeId, scopeSet));
     else if (req.query.storeId && req.query.storeId !== 'all') conds.push(eq(orders.storeId, req.query.storeId as string));
     const rows = await db.select().from(orders).where(and(...conds)).orderBy(desc(orders.createdAt));
     // 退货记录（第五批）：随订单一并带出，含每行已退数量
@@ -1414,8 +1982,7 @@ router.post(
     const { storeId, items, memberPhone, discount, pointsUsed, payMethod, memberCouponId, bookingId, today, staffId } = req.body || {};
     if (!storeId) return err(res, 400, '请选择门店');
     if (!(await assertStoreInTenant(storeId, tid))) return err(res, 403, '门店不属于当前商户');
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && storeId !== scopedStore) return err(res, 403, '门店账号只能在本店开单');
+    if (!storeInScope(req, storeId)) return err(res, 403, '门店账号只能在本店或授权门店开单');
     if (!Array.isArray(items) || !items.length) return err(res, 400, '订单明细不能为空');
     const disc = round2(num(discount));
     const ptsUsed = Number(pointsUsed) || 0;
@@ -1552,8 +2119,9 @@ router.post(
         })
         .returning();
       for (const l of effLines) {
-        // 成本快照：按串码批次/最近批次结转（第五批）；考核成本快照第八批起按商品考核价写，此处先与实际成本一致
+        // 成本快照：实际成本按串码批次/最近批次结转（第五批）；考核成本按商品考核价结转（第八批，未设考核价时与实际一致）
         const lineCost = await lineCostSnapshot(tx, tid, storeId, l.productId, l.qty, l.serials);
+        const lineAssess = await assessCostFor(tx, l.productId, l.qty, lineCost);
         await tx.insert(orderItems).values({
           orderId: o.id,
           productId: l.productId,
@@ -1561,7 +2129,7 @@ router.post(
           price: String(round2(l.priceYuan)),
           serial: l.serials.length ? l.serials.join(',') : null,
           costTotal: String(lineCost),
-          assessCostTotal: String(lineCost),
+          assessCostTotal: String(lineAssess),
         });
       }
       for (const it of items) {
@@ -1630,8 +2198,7 @@ router.post(
     const rows = await db.select().from(orders).where(and(eq(orders.id, req.params.id), eq(orders.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该订单');
     const o = rows[0];
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && o.storeId !== scopedStore) return err(res, 403, '门店账号只能作废本店订单');
+    if (!storeInScope(req, o.storeId)) return err(res, 403, '门店账号只能作废本店或授权门店订单');
     if (o.status !== 'paid') return err(res, 400, '仅已支付订单可作废');
     await db.transaction(async (tx) => {
       const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, o.id));
@@ -1799,8 +2366,7 @@ router.post(
     const rows = await db.select().from(orders).where(and(eq(orders.id, req.params.id), eq(orders.tenantId, tid))).limit(1);
     if (!rows.length) return err(res, 403, '无权操作该订单');
     const o = rows[0];
-    const scopedStore = scopeStoreId(req);
-    if (scopedStore && o.storeId !== scopedStore) return err(res, 403, '门店账号只能退本店订单');
+    if (!storeInScope(req, o.storeId)) return err(res, 403, '门店账号只能退本店或授权门店订单');
     if (o.status !== 'paid') return err(res, 400, '仅已支付订单可退货');
     const tins = await db.select().from(tradeIns).where(eq(tradeIns.orderId, o.id));
     if (tins.length) return err(res, 400, '以旧换新订单暂不支持部分退货，请整单作废处理');
@@ -1894,16 +2460,25 @@ router.post(
               ? round2((refundTotal * l.lineAmount) / thisLineAmt)
               : 0;
         allocated = round2(allocated + lineRefund);
-        // 退回成本：串码逐台取批次成本；有行成本快照时按累计比例结转；都没有时取最近批次
+        // 退回成本：串码逐台取批次成本；有行成本快照时按累计比例结转；都没有时取最近批次。考核成本同理结转。
         let retCost: number;
+        let retAssess: number;
         if (l.serials.length) {
           retCost = await lineCostSnapshot(tx, tid, o.storeId, l.item.productId, l.qty, l.serials);
+          retAssess = await assessCostFor(tx, l.item.productId, l.qty, retCost);
         } else if (l.item.costTotal != null) {
           const already = priorQtyByItem.get(l.item.id) ?? 0;
           const cumCost = (q: number) => round2((num(l.item.costTotal) * q) / l.item.qty);
           retCost = round2(cumCost(already + l.qty) - cumCost(already));
+          if (l.item.assessCostTotal != null) {
+            const cumAssess = (q: number) => round2((num(l.item.assessCostTotal) * q) / l.item.qty);
+            retAssess = round2(cumAssess(already + l.qty) - cumAssess(already));
+          } else {
+            retAssess = retCost;
+          }
         } else {
           retCost = await lineCostSnapshot(tx, tid, o.storeId, l.item.productId, l.qty, []);
+          retAssess = await assessCostFor(tx, l.item.productId, l.qty, retCost);
         }
         await tx.insert(orderReturnItems).values({
           returnId: ret.id,
@@ -1915,7 +2490,7 @@ router.post(
           refundAmount: String(lineRefund),
           serials: l.serials.length ? JSON.stringify(l.serials) : '',
           costTotal: String(retCost),
-          assessCostTotal: String(retCost),
+          assessCostTotal: String(retAssess),
         });
         await adjustStock(tx, tid, o.storeId, l.item.productId, l.qty);
         if (l.serials.length) {

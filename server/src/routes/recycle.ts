@@ -924,10 +924,12 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
     for (const item of items) {
       const p = productById.get(s(item.productId))!;
       const itemCost = await lineCostSnapshotR(tx, tid, storeId, p.id, item.qty, s(item.imei));
+      // 考核成本（第八批）：设了考核价按 考核价 × 数量，未设与实际一致（此处行数即台数，串码机 qty=1）
+      const itemAssess = p.assessCostPrice == null ? itemCost : round2(yuan(p.assessCostPrice) * item.qty);
       await tx.insert(orderItems).values({
         orderId: order.id, productId: p.id, qty: item.qty,
         price: String(priceYuanOf(item)), serial: s(item.imei) || null,
-        costTotal: String(itemCost), assessCostTotal: String(itemCost),
+        costTotal: String(itemCost), assessCostTotal: String(itemAssess),
       });
     }
     for (const [pid, qty] of qtyByProduct) {

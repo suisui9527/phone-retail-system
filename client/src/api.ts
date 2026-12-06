@@ -6,6 +6,27 @@
 
 export type Role = 'super_admin' | 'tenant_admin' | 'store_admin';
 
+export interface RolePermissions {
+  modules: Record<string, boolean>;
+  ops: { checkout: boolean; void: boolean; refund: boolean; price: boolean; export: boolean };
+}
+
+export interface SysRole {
+  id: string;
+  name: string;
+  permissions: RolePermissions;
+  active: boolean;
+  created_at?: string;
+}
+
+export interface RegionEntity {
+  id: string;
+  name: string;
+  kind: 'region' | 'district';
+  parent_id?: string | null;
+  created_at?: string;
+}
+
 export interface AuthUser {
   username: string;
   role: Role;
@@ -13,6 +34,10 @@ export interface AuthUser {
   tenantName?: string;
   storeId?: string | null; // 仅 store_admin：绑定门店
   storeName?: string | null;
+  roleId?: string | null; // 绑定的自定义角色（第七批）
+  permissions?: RolePermissions | null; // 角色权限矩阵；空 = 不收口
+  extraStoreIds?: string[]; // 额外授权门店（第七批）
+  expiresAt?: string | null;
   viewingTenantId?: string | null;
 }
 
@@ -50,10 +75,12 @@ export interface Store {
   tenantId?: string;
   status?: string;
   active?: boolean;
-  /** 门店大区（schema 已有列；保存接口尚待服务端放开接收，见 Manage.tsx 提示） */
+  /** 门店大区（报表维度文本，保存实体时由服务端同步） */
   region?: string;
   /** 门店小区（同上） */
   district?: string;
+  regionId?: string | null;
+  districtId?: string | null;
   [key: string]: unknown;
 }
 
@@ -235,6 +262,11 @@ export interface StoreAccount {
   username: string;
   store_id?: string | null;
   store_name?: string;
+  role_id?: string | null;
+  role_name?: string;
+  extra_store_ids?: string[];
+  extra_store_names?: string[];
+  expires_at?: string | null;
   active?: boolean;
   created_at?: string;
   [key: string]: unknown;
@@ -381,7 +413,7 @@ export const api = {
 
   // ---- 门店 / 员工 / 商品 / 会员 ----
   stores: () => get<Store[]>('/api/stores'),
-  createStore: (body: { name: string; address?: string; phone?: string; region?: string; district?: string }) =>
+  createStore: (body: { name: string; address?: string; phone?: string; region?: string; district?: string; regionId?: string | null; districtId?: string | null }) =>
     post<Store>('/api/stores', body),
   updateStore: (id: string, body: Partial<Store>) => patch<Store>(`/api/stores/${id}`, body),
   staff: () => get<Staff[]>('/api/staff'),
@@ -472,12 +504,25 @@ export const api = {
   rejectTransferOrder: (id: string) => post<{ ok: boolean }>(`/api/transfer-orders/${id}/reject`, {}),
   cancelTransferOrder: (id: string) => post<{ ok: boolean }>(`/api/transfer-orders/${id}/cancel`, {}),
   storeAccounts: () => get<StoreAccount[]>('/api/accounts/store-accounts'),
-  createStoreAccount: (body: { username: string; password: string; storeId: string }) =>
+  createStoreAccount: (body: { username: string; password: string; storeId: string; roleId?: string | null; extraStoreIds?: string[]; expiresAt?: string | null }) =>
     post<{ id: string; username: string }>('/api/accounts/store-accounts', body),
+  updateStoreAccount: (id: string, body: { storeId?: string; roleId?: string | null; extraStoreIds?: string[]; expiresAt?: string | null }) =>
+    patch<{ ok: boolean }>(`/api/accounts/store-accounts/${id}`, body),
   setStoreAccountActive: (id: string, active: boolean) =>
     post<{ ok: boolean }>(`/api/accounts/store-accounts/${id}/active`, { active }),
   resetStoreAccountPassword: (id: string, password: string) =>
     post<{ ok: boolean }>(`/api/accounts/store-accounts/${id}/reset-password`, { password }),
+  roles: () => get<SysRole[]>('/api/roles'),
+  createRole: (body: { name: string; permissions: RolePermissions }) => post<SysRole>('/api/roles', body),
+  updateRole: (id: string, body: Partial<{ name: string; permissions: RolePermissions; active: boolean }>) =>
+    patch<SysRole>(`/api/roles/${id}`, body),
+  deleteRole: (id: string) => del<{ ok: boolean }>(`/api/roles/${id}`),
+  regions: () => get<RegionEntity[]>('/api/regions'),
+  createRegion: (body: { name: string; kind: 'region' | 'district'; parentId?: string | null }) =>
+    post<RegionEntity>('/api/regions', body),
+  updateRegion: (id: string, body: Partial<{ name: string; parentId: string | null }>) =>
+    patch<RegionEntity>(`/api/regions/${id}`, body),
+  deleteRegion: (id: string) => del<{ ok: boolean }>(`/api/regions/${id}`),
   stocktake: (body: { storeId: string; productId: string; qty: number }) =>
     post<void>('/api/stocktake', body),
   movements: (storeId = 'all', productId = '') =>

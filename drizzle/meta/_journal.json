@@ -49,6 +49,20 @@
       "when": 1796547818621,
       "tag": "0006_batch6b_order_points_rate",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796548534244,
+      "tag": "0007_batch7_roles_regions_accounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796548831105,
+      "tag": "0008_batch8_docs_inventory",
+      "breakpoints": true
     }
   ],
   "version": "7"

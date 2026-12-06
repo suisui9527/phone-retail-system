@@ -19,7 +19,36 @@ export const accounts = pgTable('accounts', {
   passwordHash: varchar('password_hash', { length: 255 }).notNull(),
   role: varchar('role', { length: 32 }).notNull(), // 'super_admin' | 'tenant_admin' | 'store_admin'
   storeId: uuid('store_id'), // 仅 store_admin：绑定的门店（一账号一店）
+  roleId: uuid('role_id'), // 绑定的自定义角色（第七批 roles 表）；空 = 不按角色矩阵收口
+  extraStoreIds: text('extra_store_ids').default('').notNull(), // 额外授权门店 id 的 JSON 数组（第七批，门店账号多店授权）
+  expiresAt: timestamp('expires_at', { withTimezone: true }), // 账号到期时间（第七批）；空 = 不到期
   active: boolean('active').default(true).notNull(), // 停用后不可登录、已有会话失效
+  createdAt: createdAt(),
+});
+
+/* 自定义角色与权限矩阵（第七批）：permissions 为 JSON 文本
+ * { modules: { <tabKey>: boolean }, ops: { checkout, void, refund, price, export } }。
+ * 账号绑了角色才按矩阵收口；不绑保持原有行为。 */
+export const roles = pgTable(
+  'roles',
+  {
+    id: id(),
+    tenantId: tenantId().references(() => tenants.id),
+    name: varchar('name', { length: 64 }).notNull(),
+    permissions: text('permissions').default('{}').notNull(),
+    active: boolean('active').default(true).notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [unique('roles_tenant_name_unique').on(t.tenantId, t.name)],
+);
+
+/* 组织层级实体（第七批）：大区 kind='region'，小区 kind='district'（parent_id 指向所属大区）。 */
+export const regions = pgTable('regions', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  name: varchar('name', { length: 128 }).notNull(),
+  kind: varchar('kind', { length: 16 }).default('region').notNull(),
+  parentId: uuid('parent_id'),
   createdAt: createdAt(),
 });
 
@@ -42,6 +71,8 @@ export const stores = pgTable('stores', {
   phone: varchar('phone', { length: 50 }),
   region: varchar('region', { length: 255 }), // 大区（报表维度）
   district: varchar('district', { length: 255 }), // 小区（报表维度）
+  regionId: uuid('region_id'), // 大区实体（第七批 regions 表）；保存时同步 region 文本，报表维度不变
+  districtId: uuid('district_id'), // 小区实体（第七批）
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });
@@ -70,6 +101,7 @@ export const products = pgTable(
     brand: varchar('brand', { length: 255 }),
     category: varchar('category', { length: 32 }).notNull(), // 手机|平板|配件|穿戴设备|服务|其他
     costPrice: numeric('cost_price', { precision: 12, scale: 2 }).default('0').notNull(),
+    assessCostPrice: numeric('assess_cost_price', { precision: 12, scale: 2 }), // 考核成本价（第八批双成本第二步）；空 = 按实际成本考核
     retailPrice: numeric('retail_price', { precision: 12, scale: 2 }).default('0').notNull(),
     serialManaged: boolean('serial_managed').default(false).notNull(),
     active: boolean('active').default(true).notNull(),
@@ -114,6 +146,9 @@ export const purchases = pgTable('purchases', {
   supplier: varchar('supplier', { length: 255 }),
   remark: text('remark'),
   totalCost: numeric('total_cost', { precision: 12, scale: 2 }).default('0').notNull(),
+  status: varchar('status', { length: 16 }).default('done').notNull(), // done 已入库 | pending 待审核（门店账号提交，第八批） | rejected 已驳回
+  auditedBy: uuid('audited_by'),
+  auditedAt: timestamp('audited_at', { withTimezone: true }),
   createdAt: createdAt(),
   createdBy: uuid('created_by'),
 });
@@ -124,6 +159,7 @@ export const purchaseItems = pgTable('purchase_items', {
   productId: uuid('product_id').notNull().references(() => products.id),
   qty: integer('qty').notNull(),
   costPrice: numeric('cost_price', { precision: 12, scale: 2 }).notNull(),
+  serials: text('serials').default('').notNull(), // 串码 JSON 数组（第八批：待审核单先存明细，审核通过才建档入库）
 });
 
 export const orders = pgTable('orders', {
@@ -369,6 +405,7 @@ export const expenses = pgTable('expenses', {
   expenseDate: varchar('expense_date', { length: 10 }).default('').notNull(), // YYYY-MM-DD
   amortizeMonths: integer('amortize_months').default(1).notNull(),
   note: text('note').default('').notNull(),
+  ticketStatus: varchar('ticket_status', { length: 16 }).default('未收票').notNull(), // 未收票 | 已收票 | 不适用（第八批）
   status: varchar('status', { length: 16 }).default('active').notNull(), // active | voided
   createdAt: createdAt(),
 });
@@ -510,7 +547,32 @@ export const finDocs = pgTable('fin_docs', {
   currentApprover: varchar('current_approver', { length: 60 }).default('').notNull(),
   flowIds: text('flow_ids').default('').notNull(), // JSON 数组：记账生成的流水 id（uuid）
   postingJson: text('posting_json').default('').notNull(), // JSON：记账对 fin_bills 的冲减明细（红冲回滚用）
+  ticketStatus: varchar('ticket_status', { length: 16 }).default('未收票').notNull(), // 未收票 | 已收票 | 不适用（第八批）
   createdAt: createdAt(),
+});
+
+/* 盘点单（第八批）：先录盘点结果 → 提交 → 审核确认后才调账。
+ * status: draft 草稿 | pending 待审核 | confirmed 已确认调账 | rejected 已驳回 */
+export const stocktakeOrders = pgTable('stocktake_orders', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  stocktakeNo: varchar('stocktake_no', { length: 64 }).notNull(),
+  storeId: uuid('store_id').notNull().references(() => stores.id),
+  status: varchar('status', { length: 16 }).default('draft').notNull(),
+  createdBy: uuid('created_by'),
+  auditedBy: uuid('audited_by'),
+  auditedAt: timestamp('audited_at', { withTimezone: true }),
+  createdAt: createdAt(),
+});
+
+export const stocktakeItems = pgTable('stocktake_items', {
+  id: id(),
+  stocktakeId: uuid('stocktake_id').notNull().references(() => stocktakeOrders.id),
+  productId: uuid('product_id').notNull().references(() => products.id),
+  systemQty: integer('system_qty').default(0).notNull(), // 建单时系统库存快照
+  countedQty: integer('counted_qty'), // 实盘数量（数量商品）；串码商品按 counted_serials 数量
+  serials: text('serials').default('').notNull(), // 应盘串码 JSON（建单时该店在库串码）
+  countedSerials: text('counted_serials').default('').notNull(), // 实盘点到的串码 JSON
 });
 
 export const finSettlements = pgTable('fin_settlements', {

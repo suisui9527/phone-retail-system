@@ -68,9 +68,12 @@ export default function Workbench(props: {
   onExitView: () => Promise<void>;
 }) {
   const isStoreAdmin = props.user.role === 'store_admin';
-  const visibleTabs = isStoreAdmin
+  const perms = props.user.permissions || null;
+  const baseTabs = isStoreAdmin
     ? TABS.filter((t) => ['pos', 'inventory', 'orders', 'members'].includes(t.key))
     : TABS;
+  // 角色矩阵（第七批）：绑了角色的账号只显示有权模块页签
+  const visibleTabs = perms ? baseTabs.filter((t) => perms.modules[t.key] !== false) : baseTabs;
   const [tab, setTab] = useState<MainTab>('pos');
   const [stores, setStores] = useState<Store[]>([]);
   const [storeId, setStoreId] = useState<string>(() => safeStorage.get(STORE_KEY) || 'all');
@@ -111,6 +114,18 @@ export default function Workbench(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isStoreAdmin, props.user.storeId]);
 
+  // 当前页签被角色矩阵隐藏时，回落到第一个可见页签
+  useEffect(() => {
+    if (visibleTabs.length && !visibleTabs.some((t) => t.key === tab)) setTab(visibleTabs[0].key);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleTabs.map((t) => t.key).join(','), tab]);
+
+  // 门店账号可达门店（本店 + 额外授权门店，第七批）
+  const allowedStoreIds = isStoreAdmin
+    ? [props.user.storeId || '', ...(props.user.extraStoreIds || [])].filter(Boolean)
+    : null;
+  const allowedStores = allowedStoreIds ? stores.filter((s) => allowedStoreIds.includes(s.id)) : stores;
+
   const tenantName = props.user.tenantName || '商户';
   const currentStoreName =
     storeId === 'all' ? '全部' : stores.find((s) => s.id === storeId)?.name || '全部';
@@ -145,8 +160,18 @@ export default function Workbench(props: {
           <option value={tenantName}>{tenantName}</option>
         </select>
         {isStoreAdmin ? (
-          <select className="select top-select" value={storeId} aria-label="门店" disabled title="门店账号绑定门店">
-            <option value={storeId}>{props.user.storeName || currentStoreName}</option>
+          <select
+            className="select top-select"
+            value={storeId}
+            aria-label="门店"
+            onChange={(e) => changeStore(e.target.value)}
+            disabled={allowedStores.length <= 1}
+            title={allowedStores.length <= 1 ? '门店账号绑定门店' : '本店与授权门店可切换'}
+          >
+            {allowedStores.map((s) => (
+              <option key={s.id} value={s.id}>{s.name}</option>
+            ))}
+            {allowedStores.length === 0 && <option value={storeId}>{props.user.storeName || currentStoreName}</option>}
           </select>
         ) : (
           <select
@@ -193,7 +218,7 @@ export default function Workbench(props: {
         {tab === 'dashboard' && <DashboardPage storeId={storeId} toast={toast} />}
         {tab === 'pos' && (
           <PosPage
-            stores={isStoreAdmin ? stores.filter((s) => s.id === props.user.storeId) : stores}
+            stores={isStoreAdmin ? allowedStores : stores}
             storeId={storeId}
             onStoreChange={changeStore}
             toast={toast}
