@@ -8,7 +8,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { err, num, requireTenant, round2 } from '../auth';
 import { db } from '../db';
-import { opLogs, purchaseReturnItems, purchaseReturns, returnOrders, serials, serialStatusEvents, stores, transferOrders } from '../db/schema';
+import { opLogs, purchaseReturnItems, purchaseReturns, returnOrders, serials, serialStatusEvents, stores, tenantSettings, transferOrders } from '../db/schema';
 
 export { and, desc, eq, gte, inArray, lte, sql };
 export { db, err, num, round2 };
@@ -396,6 +396,50 @@ export async function setSerialBizStatus(
   });
 }
 
+/** 商户级键值配置读取（tenant_settings）。 */
+export async function getTenantSettingValue(q: any, tid: string, key: string): Promise<string> {
+  const rows = await q.select().from(tenantSettings).where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, key))).limit(1);
+  return rows.length ? String(rows[0].value ?? '') : '';
+}
+
+/** 机器类型（第二十一批）：内置三类 + 商户可在 unit_type_options 配置里扩展 {key,label}。 */
+export const BUILTIN_UNIT_TYPES: { key: string; label: string }[] = [
+  { key: 'sale', label: '销售机' },
+  { key: 'display', label: '陈列机' },
+  { key: 'spare', label: '备用机' },
+];
+
+export async function unitTypeOptions(q: any, tid: string): Promise<{ key: string; label: string }[]> {
+  const raw = await getTenantSettingValue(q, tid, 'unit_type_options');
+  if (raw) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length) {
+        const opts = arr
+          .filter((x: any) => x && typeof x.key === 'string' && x.key)
+          .map((x: any) => ({ key: String(x.key), label: String(x.label || x.key) }));
+        if (opts.length) return opts;
+      }
+    } catch { /* 配置损坏时回退内置 */ }
+  }
+  return BUILTIN_UNIT_TYPES;
+}
+
+export async function unitTypeLabel(q: any, tid: string, key: string): Promise<string> {
+  const opts = await unitTypeOptions(q, tid);
+  return opts.find((o) => o.key === key)?.label ?? key;
+}
+
+/** 陈列机禁售开关（默认开）：'0' 才关闭。 */
+export async function displayNoSale(q: any, tid: string): Promise<boolean> {
+  return (await getTenantSettingValue(q, tid, 'display_no_sale')) !== '0';
+}
+
+/** 陈列机禁调拨开关（默认开）：'0' 才关闭。 */
+export async function displayNoTransfer(q: any, tid: string): Promise<boolean> {
+  return (await getTenantSettingValue(q, tid, 'display_no_transfer')) !== '0';
+}
+
 /* ---------------- 强制配串（第二十批，用户强制规则） ---------------- */
 
 function parseSerialsJson(raw: string | null | undefined): string[] {
@@ -437,6 +481,7 @@ export async function allocateSerials(
   if (qty <= 0) return [];
   const locked = await lockedSerialSetCommon(q, tid);
   const ex = new Set(exclude);
+  const noSaleDisplay = await displayNoSale(q, tid);
   const rows = await q
     .select()
     .from(serials)
@@ -453,6 +498,8 @@ export async function allocateSerials(
   const picked: string[] = [];
   for (const r of rows) {
     if (locked.has(r.serial) || ex.has(r.serial)) continue;
+    // 陈列机禁售时不参与配串（与结账拦截同口径，第二十一批）
+    if (noSaleDisplay && (r.unitType ?? 'sale') === 'display') continue;
     picked.push(r.serial);
     if (picked.length >= qty) break;
   }

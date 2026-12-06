@@ -63,6 +63,7 @@ export default function InventoryPage(props: {
         <button type="button" className={tab === 'movements' ? 'active' : ''} onClick={() => setTab('movements')}>流水台账</button>
         <button type="button" className={tab === 'purchases' ? 'active' : ''} onClick={() => setTab('purchases')}>入库单</button>
         <button type="button" className={tab === 'trace' ? 'active' : ''} onClick={() => setTab('trace')}>串码轨迹</button>
+        <button type="button" className={tab === 'types' ? 'active' : ''} onClick={() => setTab('types')}>机器类型</button>
         <button type="button" className={tab === 'stale' ? 'active' : ''} onClick={() => setTab('stale')}>库龄积压</button>
         <button type="button" className={tab === 'alerts' ? 'active' : ''} onClick={() => setTab('alerts')}>
           库存预警{alertTotal > 0 ? <span className="tag tag-red" style={{ marginLeft: 6 }}>{alertTotal}</span> : null}
@@ -88,6 +89,7 @@ export default function InventoryPage(props: {
         </div>
       )}
       {tab === 'trace' && <SerialTraceTab />}
+      {tab === 'types' && <UnitTypesTab storeId={concreteStoreId} toast={toast} />}
       {tab === 'stale' && <StaleTab toast={toast} />}
       {tab === 'alerts' && <AlertsTab stores={stores} storeId={storeId} toast={toast} />}
     </div>
@@ -1894,6 +1896,199 @@ function fmtTraceTime(isoStr: string): string {
   if (Number.isNaN(d.getTime())) return isoStr;
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/* ---------------- 机器类型（第二十一批）：类型配置 + 转类型单 ---------------- */
+function UnitTypesTab({ storeId, toast }: { storeId: string; toast: (m: string) => void }) {
+  const [options, setOptions] = useState<{ key: string; label: string }[]>([]);
+  const [noSale, setNoSale] = useState(true);
+  const [noTransfer, setNoTransfer] = useState(true);
+  const [newTypeKey, setNewTypeKey] = useState('');
+  const [newTypeLabel, setNewTypeLabel] = useState('');
+  const [toType, setToType] = useState('display');
+  const [serialText, setSerialText] = useState('');
+  const [note, setNote] = useState('');
+  const [convs, setConvs] = useState<Record<string, unknown>[]>([]);
+  const [typeFilter, setTypeFilter] = useState('');
+  const [typeRows, setTypeRows] = useState<Record<string, unknown>[] | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const s = await api.unitTypeSettings();
+      setOptions(s.options || []);
+      setNoSale(s.display_no_sale !== false);
+      setNoTransfer(s.display_no_transfer !== false);
+      const c = await api.typeConversions();
+      setConvs(c.conversions || []);
+    } catch {
+      /* 权限不足（门店账号部分接口受限）时静默 */
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const saveSettings = async (patch: { options?: { key: string; label: string }[]; displayNoSale?: boolean; displayNoTransfer?: boolean }) => {
+    try {
+      await api.saveUnitTypeSettings(patch);
+      toast('配置已保存');
+      void load();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '保存失败');
+    }
+  };
+
+  const submitConversion = async () => {
+    const serials = [...new Set(serialText.split(/[\s,，;；]+/).map((x) => x.trim()).filter(Boolean))];
+    if (!storeId) return toast('请先选择门店');
+    if (!serials.length) return toast('请填写要转换的串码');
+    setBusy(true);
+    try {
+      const r = await api.createTypeConversion({ storeId, toType, serials, note: note || undefined });
+      toast(`转类型单 ${r.conv_no} 已提交，等待管理员审核`);
+      setSerialText('');
+      setNote('');
+      void load();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '提交失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const audit = async (id: string, approve: boolean) => {
+    try {
+      await api.auditTypeConversion(id, approve);
+      toast(approve ? '已通过，机器类型已生效' : '已驳回');
+      void load();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '审核失败');
+    }
+  };
+
+  const queryByType = async (t: string) => {
+    setTypeFilter(t);
+    if (!t) {
+      setTypeRows(null);
+      return;
+    }
+    try {
+      const r = await api.serialsByStatus('在库', storeId, t);
+      setTypeRows(r.serials || []);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '查询失败');
+    }
+  };
+
+  return (
+    <div>
+      <div className="card" style={{ marginBottom: 12 }}>
+        <div className="bold" style={{ marginBottom: 8 }}>类型与开关配置（商户管理员）</div>
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' }}>
+          <label className="small">
+            <input type="checkbox" checked={noSale} onChange={(e) => { setNoSale(e.target.checked); void saveSettings({ displayNoSale: e.target.checked }); }} /> 陈列机禁止销售
+          </label>
+          <label className="small">
+            <input type="checkbox" checked={noTransfer} onChange={(e) => { setNoTransfer(e.target.checked); void saveSettings({ displayNoTransfer: e.target.checked }); }} /> 陈列机禁止调拨
+          </label>
+          <span className="muted small">当前类型：{options.map((o) => `${o.label}(${o.key})`).join('、')}</span>
+        </div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+          <input className="input" style={{ width: 140 }} placeholder="新类型 key（如 demo）" value={newTypeKey} onChange={(e) => setNewTypeKey(e.target.value)} />
+          <input className="input" style={{ width: 140 }} placeholder="显示名（如 演示机）" value={newTypeLabel} onChange={(e) => setNewTypeLabel(e.target.value)} />
+          <button
+            className="btn"
+            type="button"
+            onClick={() => {
+              const key = newTypeKey.trim();
+              if (!/^[a-z0-9_]+$/.test(key)) return toast('类型 key 只能用小写字母、数字和下划线');
+              if (options.some((o) => o.key === key)) return toast('该类型已存在');
+              void saveSettings({ options: [...options, { key, label: newTypeLabel.trim() || key }] });
+              setNewTypeKey('');
+              setNewTypeLabel('');
+            }}
+          >
+            添加类型
+          </button>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 12 }}>
+        <div className="bold" style={{ marginBottom: 8 }}>发起转类型单（提交后需管理员审核才生效，成本不变）</div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select className="input" value={toType} onChange={(e) => setToType(e.target.value)}>
+            {options.map((o) => (
+              <option key={o.key} value={o.key}>转成：{o.label}</option>
+            ))}
+          </select>
+          <input className="input" placeholder="备注（可选）" value={note} onChange={(e) => setNote(e.target.value)} />
+          <button className="btn btn-red" type="button" disabled={busy} onClick={() => void submitConversion()}>
+            {busy ? '提交中…' : '提交转类型单'}
+          </button>
+          <select className="input" value={typeFilter} onChange={(e) => void queryByType(e.target.value)}>
+            <option value="">按类型看在库串码…</option>
+            {options.map((o) => (
+              <option key={o.key} value={o.key}>{o.label}</option>
+            ))}
+          </select>
+        </div>
+        <textarea
+          className="input"
+          style={{ width: '100%', minHeight: 64, marginTop: 8 }}
+          placeholder="串码（多个可用逗号/空格/换行分隔；同单串码当前类型须一致）"
+          value={serialText}
+          onChange={(e) => setSerialText(e.target.value)}
+        />
+        {typeRows && (
+          <div className="table-wrap" style={{ marginTop: 8 }}>
+            <table className="tbl">
+              <thead><tr><th>串码</th><th>商品</th><th>类型</th><th>状态</th></tr></thead>
+              <tbody>
+                {typeRows.map((r) => (
+                  <tr key={String(r.id)}>
+                    <td className="bold">{String(r.serial || '')}</td>
+                    <td>{String(r.product_name || '')}</td>
+                    <td>{String(r.unit_type_label || '')}</td>
+                    <td>{String(r.status_label || '')}</td>
+                  </tr>
+                ))}
+                {!typeRows.length && <tr><td colSpan={4}>该类型暂无在库串码</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="table-wrap">
+        <table className="tbl">
+          <thead>
+            <tr><th>单号</th><th>门店</th><th>转换</th><th>串码</th><th>状态</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            {convs.map((c) => (
+              <tr key={String(c.id)}>
+                <td className="bold">{String(c.conv_no || '')}</td>
+                <td>{String(c.store_name || '')}</td>
+                <td>{String(c.from_type_label || '')} → {String(c.to_type_label || '')}</td>
+                <td className="small">{(c.serials as string[] | undefined)?.join('、') || ''}</td>
+                <td>{c.status === 'pending' ? '待审核' : c.status === 'approved' ? '已通过' : '已驳回'}</td>
+                <td>
+                  {c.status === 'pending' && (
+                    <>
+                      <button className="btn btn-sm btn-red" type="button" onClick={() => void audit(String(c.id), true)}>通过</button>{' '}
+                      <button className="btn btn-sm" type="button" onClick={() => void audit(String(c.id), false)}>驳回</button>
+                    </>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {!convs.length && <tr><td colSpan={6}>暂无转类型单</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 function SerialTraceTab() {

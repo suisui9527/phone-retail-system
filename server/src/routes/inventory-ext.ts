@@ -28,13 +28,14 @@ import {
   safetyStockHistory,
   serials,
   serialStatusEvents,
+  serialTypeConversions,
   stock,
   stockMovements,
   stores,
   tenantSettings,
   transferOrders,
 } from '../db/schema';
-import { allocateSerials, fail, postFlow, serialStatusLabel, tenant, wrap } from './common';
+import { allocateSerials, displayNoSale, displayNoTransfer, fail, getTenantSettingValue, postFlow, serialStatusLabel, tenant, unitTypeLabel, unitTypeOptions, wrap, writeOpLog } from './common';
 
 export const inventoryExtRouter = express.Router();
 inventoryExtRouter.use(requireAuth);
@@ -113,6 +114,7 @@ inventoryExtRouter.get(
     const units = rows.map((r) => ({
       id: r.id, serial: r.serial, imei: r.serial, status: r.status,
       biz_status: r.bizStatus ?? '', status_label: serialStatusLabel(r.status, r.bizStatus ?? ''),
+      unit_type: r.unitType ?? 'sale',
       priority: markBySerial.has(r.id), priority_rule_id: markBySerial.get(r.id) ?? null,
       age_days: ageDaysOf(r.createdAt), created_at: iso(r.createdAt),
     }));
@@ -143,8 +145,11 @@ inventoryExtRouter.get(
     else if (label === '已售出') conds.push(eq(serials.status, 'sold'));
     else if (label === '已退供应商') conds.push(eq(serials.status, 'returned'));
     else if (label) fail(`不支持的状态筛选：${label}`);
+    if (req.query.unitType) conds.push(eq(serials.unitType, String(req.query.unitType)));
     const rows = await db.select().from(serials).where(and(...conds)).orderBy(desc(serials.createdAt)).limit(500);
     const names = await storeNames(tid);
+    const typeOptions = await unitTypeOptions(db, tid);
+    const typeLabelOf = (k: string) => typeOptions.find((o) => o.key === k)?.label ?? k;
     const prodMap = new Map((await db.select().from(products).where(eq(products.tenantId, tid))).map((p) => [p.id, p.name]));
     return res.json({
       serials: rows.map((r) => ({
@@ -153,6 +158,7 @@ inventoryExtRouter.get(
         store_id: r.storeId, store_name: names.get(r.storeId) ?? '',
         status: r.status, biz_status: r.bizStatus ?? '',
         status_label: serialStatusLabel(r.status, r.bizStatus ?? ''),
+        unit_type: r.unitType ?? 'sale', unit_type_label: typeLabelOf(r.unitType ?? 'sale'),
         age_days: ageDaysOf(r.createdAt), created_at: iso(r.createdAt),
       })),
     });
@@ -173,6 +179,154 @@ inventoryExtRouter.get(
     const exclude = s(req.query.exclude).split(',').map((x) => x.trim()).filter(Boolean);
     const serials = await allocateSerials(db, tid, String(req.query.storeId), String(req.query.productId), qty, exclude);
     return res.json({ serials, short: serials.length < qty });
+  }),
+);
+
+/* ---------------- 机器类型与转类型单（第二十一批） ---------------- */
+
+function convNo(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  return `LX${ymd}${Math.floor(100000 + Math.random() * 900000)}`;
+}
+
+inventoryExtRouter.get(
+  '/inventory/unit-type-settings',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const options = await unitTypeOptions(db, tid);
+    return res.json({
+      options,
+      display_no_sale: await displayNoSale(db, tid),
+      display_no_transfer: await displayNoTransfer(db, tid),
+    });
+  }),
+);
+
+/* 保存机器类型配置（仅商户管理员）：类型选项可扩展；陈列机禁售/禁调拨开关默认开 */
+inventoryExtRouter.post(
+  '/inventory/unit-type-settings',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (req.user && req.user.role === 'store_admin') fail('门店账号不能修改机器类型配置', 403);
+    const b = req.body || {};
+    const upsert = async (key: string, value: string) => {
+      const rows = await db.select().from(tenantSettings).where(and(eq(tenantSettings.tenantId, tid), eq(tenantSettings.key, key))).limit(1);
+      if (rows.length) await db.update(tenantSettings).set({ value }).where(eq(tenantSettings.id, rows[0].id));
+      else await db.insert(tenantSettings).values({ tenantId: tid, key, value });
+    };
+    if (Array.isArray(b.options)) {
+      const opts = b.options
+        .filter((x: any) => x && typeof x.key === 'string' && /^[a-z0-9_]+$/.test(x.key))
+        .map((x: any) => ({ key: String(x.key), label: String(x.label || x.key).slice(0, 16) }));
+      if (!opts.length) fail('类型选项不能为空');
+      if (!opts.some((o: any) => o.key === 'sale')) fail('类型选项必须保留 sale（销售机）');
+      await upsert('unit_type_options', JSON.stringify(opts));
+    }
+    if (b.displayNoSale != null) await upsert('display_no_sale', b.displayNoSale ? '1' : '0');
+    if (b.displayNoTransfer != null) await upsert('display_no_transfer', b.displayNoTransfer ? '1' : '0');
+    return res.json({ ok: true });
+  }),
+);
+
+/* 发起转类型单：只建单（pending），审核通过才真正改类型；同单串码须同门店在库且当前类型一致 */
+inventoryExtRouter.post(
+  '/inventory/create-type-conversion',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const storeId = s(b.storeId);
+    const toType = s(b.toType);
+    const list: string[] = (Array.isArray(b.serials) ? b.serials : []).map((x: any) => s(x)).filter(Boolean);
+    if (!storeId || !toType || !list.length) fail('请填写门店、目标类型和串码');
+    await needStore(tid, storeId);
+    const options = await unitTypeOptions(db, tid);
+    if (!options.some((o) => o.key === toType)) fail(`目标类型「${toType}」不在商户的类型配置中`);
+    const rows = await db
+      .select()
+      .from(serials)
+      .where(and(eq(serials.tenantId, tid), eq(serials.storeId, storeId), eq(serials.status, 'in_stock'), inArray(serials.serial, list)));
+    if (rows.length !== list.length) fail('有串码不在该门店在库中，请核对后重试');
+    const fromTypes = new Set(rows.map((r) => r.unitType ?? 'sale'));
+    if (fromTypes.size !== 1) fail('同一张转类型单里的串码当前类型须一致，请分开提交');
+    const fromType = [...fromTypes][0];
+    if (fromType === toType) fail('串码已经是目标类型，无需转换');
+    const [row] = await db
+      .insert(serialTypeConversions)
+      .values({
+        tenantId: tid, convNo: convNo(), storeId, fromType, toType,
+        serials: JSON.stringify(list), status: 'pending',
+        note: s(b.note) || null, createdBy: req.user?.accountId ?? null,
+      })
+      .returning();
+    return res.status(201).json({ ok: true, id: row.id, conv_no: row.convNo });
+  }),
+);
+
+inventoryExtRouter.get(
+  '/inventory/list-type-conversions',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const conds: any[] = [eq(serialTypeConversions.tenantId, tid)];
+    if (req.query.status) conds.push(eq(serialTypeConversions.status, String(req.query.status)));
+    const rows = await db.select().from(serialTypeConversions).where(and(...conds)).orderBy(desc(serialTypeConversions.createdAt)).limit(200);
+    const names = await storeNames(tid);
+    const options = await unitTypeOptions(db, tid);
+    const labelOf = (k: string) => options.find((o) => o.key === k)?.label ?? k;
+    return res.json({
+      conversions: rows.map((r) => ({
+        id: r.id, conv_no: r.convNo, store_id: r.storeId, store_name: names.get(r.storeId) ?? '',
+        from_type: r.fromType, from_type_label: labelOf(r.fromType),
+        to_type: r.toType, to_type_label: labelOf(r.toType),
+        serials: (() => { try { return JSON.parse(r.serials); } catch { return []; } })(),
+        status: r.status, note: r.note ?? '', created_at: iso(r.createdAt), audited_at: iso(r.auditedAt),
+      })),
+    });
+  }),
+);
+
+/* 审核转类型单（仅商户管理员）：通过 → 逐台改类型（成本不变）+ 流水轨迹 + 操作日志；驳回 → 只改单据状态 */
+inventoryExtRouter.post(
+  '/inventory/audit-type-conversion',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (req.user && req.user.role === 'store_admin') fail('门店账号不能审核转类型单', 403);
+    const b = req.body || {};
+    const rows = await db.select().from(serialTypeConversions).where(and(eq(serialTypeConversions.id, s(b.id)), eq(serialTypeConversions.tenantId, tid))).limit(1);
+    if (!rows.length) fail('转类型单不存在', 404);
+    const doc = rows[0];
+    if (doc.status !== 'pending') fail('该转类型单已审核，不能重复操作');
+    if (!b.approve) {
+      await db.update(serialTypeConversions).set({ status: 'rejected', auditedBy: req.user?.accountId ?? null, auditedAt: new Date() }).where(eq(serialTypeConversions.id, doc.id));
+      return res.json({ ok: true, status: 'rejected' });
+    }
+    let list: string[] = [];
+    try { list = JSON.parse(doc.serials); } catch { list = []; }
+    const fromLabel = await unitTypeLabel(db, tid, doc.fromType);
+    const toLabel = await unitTypeLabel(db, tid, doc.toType);
+    await db.transaction(async (tx) => {
+      for (const serial of list) {
+        const sr = await tx.select().from(serials).where(and(eq(serials.tenantId, tid), eq(serials.serial, serial), eq(serials.storeId, doc.storeId), eq(serials.status, 'in_stock'))).limit(1);
+        if (!sr.length) throw Object.assign(new Error(`串码 ${serial} 已不在该门店在库，整单无法通过`), { status: 400 });
+        await tx.update(serials).set({ unitType: doc.toType }).where(eq(serials.id, sr[0].id));
+        await tx.insert(stockMovements).values({
+          tenantId: tid, storeId: doc.storeId, productId: sr[0].productId, type: 'type_convert',
+          qtyChange: 0, serial, refId: doc.id,
+          remark: `转类型 ${doc.convNo}：${fromLabel} → ${toLabel}（成本不变）`,
+        });
+      }
+      await tx.update(serialTypeConversions).set({ status: 'approved', auditedBy: req.user?.accountId ?? null, auditedAt: new Date() }).where(eq(serialTypeConversions.id, doc.id));
+    });
+    await writeOpLog(db, {
+      tenantId: tid, accountId: req.user?.accountId ?? null, action: 'unit_type_convert', targetType: 'serial_type_conversion', targetId: doc.id,
+      summary: `转类型单 ${doc.convNo} 审核通过：${fromLabel} → ${toLabel}，串码 ${list.join('、')}`,
+    });
+    return res.json({ ok: true, status: 'approved' });
   }),
 );
 

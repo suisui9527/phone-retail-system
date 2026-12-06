@@ -70,6 +70,8 @@ import {
 import {
   assertSerialFormat,
   allocateSerials,
+  displayNoSale,
+  displayNoTransfer,
   assertSerialNoDupInBatch,
   assertSerialsNotArchived,
   fail,
@@ -1987,6 +1989,7 @@ router.post(
     if (pr[0].serialManaged) {
       if (!ss.length) return err(res, 400, '串号商品请指定串号');
       assertSerialNoDupInBatch(ss);
+      const noTransferDisplay = await displayNoTransfer(db, tid);
       for (const s of ss) {
         const row = await db
           .select()
@@ -1994,6 +1997,10 @@ router.post(
           .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, fromStoreId), eq(serials.productId, productId)))
           .limit(1);
         if (!row.length) return err(res, 400, `串号 ${s} 不在调出门店库存中`);
+        // 陈列机禁调拨（第二十一批，商户开关默认开）
+        if (noTransferDisplay && (row[0].unitType ?? 'sale') === 'display') {
+          return err(res, 400, `串号 ${s} 是陈列机，商户已设置禁止调拨陈列机；如需调拨请先转回销售机`);
+        }
       }
       const pend = await db
         .select()
@@ -3092,6 +3099,7 @@ router.post(
     // 强制配串（第二十批）：同单同商品多行时，后一行在前面已分配的基础上续配
     const allocatedByProduct = new Map<string, string[]>();
     const serialOverrides: { productName: string; expected: string[]; submitted: string[]; reason: string }[] = [];
+    const noSaleDisplay = await displayNoSale(db, tid);
     for (const it of items) {
       if (!it.productId || !Number.isInteger(it.qty) || it.qty <= 0 || num(it.price) < 0) return err(res, 400, '订单明细不正确');
       const pr = await db.select().from(products).where(and(eq(products.id, it.productId), eq(products.tenantId, tid))).limit(1);
@@ -3106,6 +3114,10 @@ router.post(
             .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, storeId), eq(serials.productId, it.productId)))
             .limit(1);
           if (!row.length) return err(res, 400, `串号 ${s} 不在库`);
+          // 陈列机禁售（第二十一批，商户开关默认开）
+          if (noSaleDisplay && (row[0].unitType ?? 'sale') === 'display') {
+            return err(res, 400, `串号 ${s} 是陈列机，商户已设置禁止销售陈列机；如需出售请先转回销售机`);
+          }
         }
         // 强制配串校验：提交串码必须与系统按库龄分配的一致（扫码录入别的串码同样拦截）；
         // 仅商户管理员可改配，且必须填改配原因（结账成功后写操作日志）。

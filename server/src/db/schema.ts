@@ -178,6 +178,9 @@ export const serials = pgTable(
     // | aftersales 售后中（售后单未完结） | scrapped 已报损（盘点盘亏确认，与 status=missing 同步置位）。
     // status 仍是库存账面状态（不改既有口径），biz_status 是叠加的业务态；有效状态标签见 common.serialStatusLabel。
     bizStatus: varchar('biz_status', { length: 32 }).default('').notNull(),
+    // 机器类型（第二十一批）：sale 销售机 | display 陈列机 | spare 备用机，可经商户配置扩展；
+    // 类型只由「转类型单」审核通过后变更，成本不变。陈列机禁售/禁调拨由商户开关控制（默认开）。
+    unitType: varchar('unit_type', { length: 32 }).default('sale').notNull(),
     orderId: uuid('order_id'),
     purchaseId: uuid('purchase_id'),
     createdAt: createdAt(),
@@ -196,6 +199,23 @@ export const serialStatusEvents = pgTable('serial_status_events', {
   sourceType: varchar('source_type', { length: 32 }).default('').notNull(), // transfer|return_order|purchase_return|stocktake|aftersales
   sourceId: uuid('source_id'),
   remark: text('remark'),
+  createdAt: createdAt(),
+});
+
+/* 转类型单（第二十一批）：串码机器类型转换（销售机/陈列机/备用机），提交→审核通过才生效，成本不变。 */
+export const serialTypeConversions = pgTable('serial_type_conversions', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  convNo: varchar('conv_no', { length: 32 }).notNull(),
+  storeId: uuid('store_id').notNull(),
+  fromType: varchar('from_type', { length: 32 }).default('').notNull(),
+  toType: varchar('to_type', { length: 32 }).notNull(),
+  serials: text('serials').notNull().default('[]'), // JSON 数组
+  status: varchar('status', { length: 16 }).default('pending').notNull(), // pending | approved | rejected
+  note: text('note'),
+  createdBy: uuid('created_by'),
+  auditedBy: uuid('audited_by'),
+  auditedAt: timestamp('audited_at', { withTimezone: true }),
   createdAt: createdAt(),
 });
 

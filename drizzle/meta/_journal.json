@@ -140,6 +140,13 @@
       "when": 1796555877234,
       "tag": "0019_batch19_serial_biz_status",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796556379842,
+      "tag": "0020_batch20_unit_types",
+      "breakpoints": true
     }
   ],
   "version": "7"

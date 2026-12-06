@@ -658,14 +658,24 @@ export const api = {
     ),
   serialTrace: (serial: string) =>
     get<SerialTraceResult>(`/api/inventory/serial-trace?serial=${encodeURIComponent(serial)}`),
-  serialsByStatus: (status: string, storeId = '') =>
+  serialsByStatus: (status: string, storeId = '', unitType = '') =>
     get<{ serials: Record<string, unknown>[] }>(
-      `/api/inventory/serials-by-status?status=${encodeURIComponent(status)}${storeId ? `&storeId=${encodeURIComponent(storeId)}` : ''}`,
+      `/api/inventory/serials-by-status?status=${encodeURIComponent(status)}${storeId ? `&storeId=${encodeURIComponent(storeId)}` : ''}${unitType ? `&unitType=${encodeURIComponent(unitType)}` : ''}`,
     ),
   allocateSerials: (storeId: string, productId: string, qty: number, exclude: string[] = []) =>
     get<{ serials: string[]; short: boolean }>(
       `/api/inventory/allocate-serials?storeId=${encodeURIComponent(storeId)}&productId=${encodeURIComponent(productId)}&qty=${qty}${exclude.length ? `&exclude=${encodeURIComponent(exclude.join(','))}` : ''}`,
     ),
+  unitTypeSettings: () =>
+    get<{ options: { key: string; label: string }[]; display_no_sale: boolean; display_no_transfer: boolean }>('/api/inventory/unit-type-settings'),
+  saveUnitTypeSettings: (body: { options?: { key: string; label: string }[]; displayNoSale?: boolean; displayNoTransfer?: boolean }) =>
+    post<{ ok: boolean }>('/api/inventory/unit-type-settings', body),
+  createTypeConversion: (body: { storeId: string; toType: string; serials: string[]; note?: string }) =>
+    post<{ ok: boolean; id: string; conv_no: string }>('/api/inventory/create-type-conversion', body),
+  typeConversions: (status = '') =>
+    get<{ conversions: Record<string, unknown>[] }>(`/api/inventory/list-type-conversions${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  auditTypeConversion: (id: string, approve: boolean) =>
+    post<{ ok: boolean; status: string }>('/api/inventory/audit-type-conversion', { id, approve }),
   checkSerials: (serials: string[]) =>
     post<{ existing: { serial: string; status: string }[] }>('/api/inventory/check-serials', { serials }),
 
