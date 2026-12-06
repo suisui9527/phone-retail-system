@@ -2100,6 +2100,9 @@ function SerialTraceTab() {
   const [statusFilter, setStatusFilter] = useState('');
   const [statusRows, setStatusRows] = useState<Record<string, unknown>[] | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
+  const [chgOld, setChgOld] = useState('');
+  const [chgNew, setChgNew] = useState('');
+  const [chgReason, setChgReason] = useState('');
 
   const queryByStatus = async (label: string) => {
     setStatusFilter(label);
@@ -2196,6 +2199,38 @@ function SerialTraceTab() {
       )}
 
       {error && <div className="error-box">{error}</div>}
+
+      <details style={{ marginBottom: 12 }}>
+        <summary className="small" style={{ cursor: 'pointer' }}>改串（仅商户管理员）：录错串码时更正档案串码</summary>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+          <input className="input" placeholder="原串码" value={chgOld} onChange={(e) => setChgOld(e.target.value)} />
+          <input className="input" placeholder="新串码（15 位纯数字）" value={chgNew} onChange={(e) => setChgNew(e.target.value)} />
+          <input className="input" placeholder="改串原因（必填）" value={chgReason} onChange={(e) => setChgReason(e.target.value)} />
+          <button
+            className="btn"
+            type="button"
+            onClick={async () => {
+              try {
+                const r = await api.changeSerial({ oldSerial: chgOld.trim(), newSerial: chgNew.trim(), reason: chgReason.trim() });
+                setError('');
+                setResult(null);
+                setBatch(null);
+                setInput(r.new_serial);
+                alert(`改串成功：${r.old_serial} → ${r.new_serial}。历史单据上的旧串码不会回改，新旧号在轨迹里互相可查。`);
+                setChgOld('');
+                setChgNew('');
+                setChgReason('');
+              } catch (err) {
+                setError(err instanceof Error ? err.message : '改串失败');
+              }
+            }}
+          >
+            执行改串
+          </button>
+        </div>
+        <p className="muted small" style={{ marginTop: 6 }}>改串只更正串码档案：库存、订单等按档案关联不受影响；已生成的历史单据仍显示旧串码（当时记录为准）。</p>
+      </details>
+
       {!error && !result && !batch && !loading && <Empty text="输入任意一台机的串码，就能看到它从入库到售出、售后的全程轨迹；批量粘贴多个串码可一次看摘要。" />}
 
       {batch && (

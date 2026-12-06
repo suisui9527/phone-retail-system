@@ -676,6 +676,8 @@ export const api = {
     get<{ conversions: Record<string, unknown>[] }>(`/api/inventory/list-type-conversions${status ? `?status=${encodeURIComponent(status)}` : ''}`),
   auditTypeConversion: (id: string, approve: boolean) =>
     post<{ ok: boolean; status: string }>('/api/inventory/audit-type-conversion', { id, approve }),
+  changeSerial: (body: { oldSerial: string; newSerial: string; reason: string }) =>
+    post<{ ok: boolean; old_serial: string; new_serial: string }>('/api/inventory/change-serial', body),
   checkSerials: (serials: string[]) =>
     post<{ existing: { serial: string; status: string }[] }>('/api/inventory/check-serials', { serials }),
 

@@ -35,7 +35,7 @@ import {
   tenantSettings,
   transferOrders,
 } from '../db/schema';
-import { allocateSerials, displayNoSale, displayNoTransfer, fail, getTenantSettingValue, postFlow, serialStatusLabel, tenant, unitTypeLabel, unitTypeOptions, wrap, writeOpLog } from './common';
+import { allocateSerials, assertSerialFormat, assertSerialsNotArchived, displayNoSale, displayNoTransfer, fail, getTenantSettingValue, normalizeSerial, postFlow, serialStatusLabel, tenant, unitTypeLabel, unitTypeOptions, wrap, writeOpLog } from './common';
 
 export const inventoryExtRouter = express.Router();
 inventoryExtRouter.use(requireAuth);
@@ -330,6 +330,48 @@ inventoryExtRouter.post(
   }),
 );
 
+/* ---------------- 改串（第二十二批）：仅商户管理员 ----------------
+ * 档案行 id 不变，只改 serial 文本：库存/销售等按 id 的引用不受影响；
+ * 历史单据与流水上的旧串码文本不回改（按当时记录为准）。
+ * 轨迹关联：新旧两号各写一条 serial_change 事件，旧号查轨迹时经事件兜底跳到新号档案。 */
+inventoryExtRouter.post(
+  '/inventory/change-serial',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    if (req.user && req.user.role === 'store_admin') fail('改串仅商户管理员可操作', 403);
+    const b = req.body || {};
+    const oldSerial = normalizeSerial(s(b.oldSerial));
+    const newSerial = normalizeSerial(s(b.newSerial));
+    const reason = s(b.reason);
+    if (!oldSerial || !newSerial) fail('请填写原串码与新串码');
+    if (oldSerial === newSerial) fail('新串码与原串码相同，无需改串');
+    if (!reason) fail('请填写改串原因');
+    assertSerialFormat([newSerial]);
+    const rows = await db.select().from(serials).where(and(eq(serials.tenantId, tid), eq(serials.serial, oldSerial))).limit(1);
+    if (!rows.length) fail(`未找到串码「${oldSerial}」的档案`, 404);
+    const rec = rows[0];
+    await assertSerialsNotArchived(tid, [newSerial]);
+    await db.transaction(async (tx) => {
+      await tx.update(serials).set({ serial: newSerial }).where(eq(serials.id, rec.id));
+      const base = { tenantId: tid, serialId: rec.id, sourceType: 'serial_change', sourceId: rec.id };
+      await tx.insert(serialStatusEvents).values({
+        ...base, serial: oldSerial, fromLabel: '原串码', toLabel: newSerial,
+        remark: `改串：本机串码由 ${oldSerial} 变更为 ${newSerial}，原因：${reason}`,
+      });
+      await tx.insert(serialStatusEvents).values({
+        ...base, serial: newSerial, fromLabel: oldSerial, toLabel: '现串码',
+        remark: `改串：本机串码由 ${oldSerial} 变更为 ${newSerial}，原因：${reason}`,
+      });
+    });
+    await writeOpLog(db, {
+      tenantId: tid, accountId: req.user?.accountId ?? null, action: 'serial_change', targetType: 'serial', targetId: rec.id,
+      summary: `改串：${oldSerial} → ${newSerial}，原因：${reason}（历史单据上的旧串码不回改）`,
+    });
+    return res.json({ ok: true, old_serial: oldSerial, new_serial: newSerial });
+  }),
+);
+
 /* ---------------- 串码存在性预检（批量入库用，只读） ----------------
  * 返回入参串码中已在本商户建档的（任意状态），供批量入库前端提前剔除；
  * 真正落库仍走 POST /purchases 的整单校验，这里不写任何数据。 */
@@ -368,12 +410,28 @@ inventoryExtRouter.get(
     if (!tid) return;
     const serial = s(req.query.serial);
     if (!serial) fail('请输入串码');
-    const rows = await db
+    let rows = await db
       .select()
       .from(serials)
       .where(and(eq(serials.tenantId, tid), eq(serials.serial, serial)))
       .limit(1);
-    if (!rows.length) fail(`未找到串码「${serial}」的档案，请确认该串码已在本商户入库`, 404);
+    // 改串兜底（第二十二批）：按旧号查不到档案时，经改串事件找到现串码，轨迹合并新旧两号的记录
+    const traceSerials = [serial];
+    if (!rows.length) {
+      const changeEvs = await db
+        .select()
+        .from(serialStatusEvents)
+        .where(and(eq(serialStatusEvents.tenantId, tid), eq(serialStatusEvents.serial, serial), eq(serialStatusEvents.sourceType, 'serial_change')));
+      const fwd = changeEvs.find((e) => e.fromLabel === '原串码');
+      if (!fwd) fail(`未找到串码「${serial}」的档案，请确认该串码已在本商户入库`, 404);
+      traceSerials.push(fwd.toLabel);
+      rows = await db
+        .select()
+        .from(serials)
+        .where(and(eq(serials.tenantId, tid), eq(serials.serial, fwd.toLabel)))
+        .limit(1);
+      if (!rows.length) fail(`未找到串码「${serial}」的档案，请确认该串码已在本商户入库`, 404);
+    }
     const rec = rows[0];
     const names = await storeNames(tid);
 
@@ -398,21 +456,20 @@ inventoryExtRouter.get(
       }
     }
 
-    const esc = serial.replace(/[\\%_]/g, (c) => `\\${c}`);
+    const escOf = (v: string) => v.replace(/[\\%_]/g, (c) => `\\${c}`);
+    const mvConds = traceSerials.flatMap((ts) => {
+      const esc = escOf(ts);
+      return [
+        eq(stockMovements.serial, ts),
+        like(stockMovements.serial, `${esc},%`),
+        like(stockMovements.serial, `%,${esc}`),
+        like(stockMovements.serial, `%,${esc},%`),
+      ];
+    });
     const mvs = await db
       .select()
       .from(stockMovements)
-      .where(
-        and(
-          eq(stockMovements.tenantId, tid),
-          or(
-            eq(stockMovements.serial, serial),
-            like(stockMovements.serial, `${esc},%`),
-            like(stockMovements.serial, `%,${esc}`),
-            like(stockMovements.serial, `%,${esc},%`),
-          ),
-        ),
-      )
+      .where(and(eq(stockMovements.tenantId, tid), or(...mvConds)))
       .orderBy(asc(stockMovements.createdAt));
 
     const refIds = [...new Set(mvs.map((m) => m.refId).filter(Boolean) as string[])];
@@ -466,10 +523,10 @@ inventoryExtRouter.get(
     const asRows = await db
       .select()
       .from(asOrders)
-      .where(and(eq(asOrders.tenantId, tid), or(eq(asOrders.imei, serial), eq(asOrders.exchangeImei, serial))))
+      .where(and(eq(asOrders.tenantId, tid), or(inArray(asOrders.imei, traceSerials), inArray(asOrders.exchangeImei, traceSerials))))
       .orderBy(asc(asOrders.createdAt));
     for (const a of asRows) {
-      const exchangeOut = a.exchangeImei === serial && a.imei !== serial;
+      const exchangeOut = traceSerials.includes(a.exchangeImei ?? '') && !traceSerials.includes(a.imei ?? '');
       events.push({
         time: iso(a.createdAt),
         ts: a.createdAt ? new Date(a.createdAt).getTime() : 0,
@@ -491,7 +548,7 @@ inventoryExtRouter.get(
     const statusEvents = await db
       .select()
       .from(serialStatusEvents)
-      .where(and(eq(serialStatusEvents.tenantId, tid), eq(serialStatusEvents.serial, serial)))
+      .where(and(eq(serialStatusEvents.tenantId, tid), inArray(serialStatusEvents.serial, traceSerials)))
       .orderBy(asc(serialStatusEvents.createdAt));
     for (const se of statusEvents) {
       events.push({
@@ -510,6 +567,7 @@ inventoryExtRouter.get(
       found: true,
       profile: {
         serial: rec.serial,
+        renamed_from: traceSerials.length > 1 ? traceSerials[0] : null,
         product_id: rec.productId,
         product_name: productName,
         store_id: rec.storeId,
