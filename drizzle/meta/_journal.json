@@ -14,6 +14,13 @@
       "when": 1796465296210,
       "tag": "0002_v26_modules",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796545217816,
+      "tag": "0002_carrier_monthly_settlements",
+      "breakpoints": true
     }
   ],
   "version": "7"

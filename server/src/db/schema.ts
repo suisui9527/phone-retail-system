@@ -578,6 +578,7 @@ export const carrierConfigs = pgTable('carrier_configs', {
   tenantId: tenantId().references(() => tenants.id),
   kind: varchar('kind', { length: 32 }).notNull(), // operator | biztype
   name: varchar('name', { length: 255 }).notNull(),
+  estDeductionRate: numeric('est_deduction_rate', { precision: 5, scale: 2 }), // 预估核质量折损率%（仅 kind=operator 行用；空 = 未设，结算前预估用）
   active: boolean('active').default(true).notNull(),
   createdAt: createdAt(),
 });
@@ -718,6 +719,57 @@ export const carrierPlanUsers = pgTable('carrier_plan_users', {
   phone: varchar('phone', { length: 50 }).notNull().default(''),
   idCard: varchar('id_card', { length: 50 }).notNull().default(''),
   storeId: uuid('store_id'),
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+/* ---------------- 运营商月度结算（第三批） ---------------- */
+
+export const carrierRentRules = pgTable('carrier_rent_rules', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''), // 空 = 全部运营商
+  storeId: uuid('store_id'), // 空 = 全部门店
+  monthlyAmount: numeric('monthly_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 房补月额（元）
+  thresholdCount: integer('threshold_count'), // 达量门槛：当月该店该运营商业务单量 ≥ N 才发；空 = 无门槛
+  effectiveFrom: varchar('effective_from', { length: 16 }).notNull().default(''), // 生效起月 YYYY-MM
+  effectiveTo: varchar('effective_to', { length: 16 }), // 生效止月 YYYY-MM；空 = 长期有效
+  note: text('note').notNull().default(''),
+  active: boolean('active').default(true).notNull(),
+  createdAt: createdAt(),
+});
+
+export const carrierSettlements = pgTable(
+  'carrier_settlements',
+  {
+    id: id(),
+    tenantId: tenantId().references(() => tenants.id),
+    operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+    storeId: uuid('store_id').notNull(),
+    month: varchar('month', { length: 16 }).notNull(), // YYYY-MM
+    orderCount: integer('order_count').default(0).notNull(), // 生成时该月业务单量快照
+    calcCommission: numeric('calc_commission', { precision: 12, scale: 2 }).default('0').notNull(), // 计算酬金（系统按 carrier_orders.commission 汇总，元）
+    estRatePct: numeric('est_rate_pct', { precision: 5, scale: 2 }), // 生成时预估折损率%快照（来自运营商配置）
+    estAmount: numeric('est_amount', { precision: 12, scale: 2 }), // 预估核发 = 计算酬金 × (1 - 折损率)
+    actualCommission: numeric('actual_commission', { precision: 12, scale: 2 }), // 实际核发酬金（按账单人工录入；空 = 未录入）。核质量折损 = 计算 - 核发（读时算）
+    rentSubsidy: numeric('rent_subsidy', { precision: 12, scale: 2 }).default('0').notNull(), // 房补（按规则自动带出，可人工改，元）
+    rentRuleId: uuid('rent_rule_id'), // 自动带出时命中的房补规则
+    expectedAmount: numeric('expected_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 应到账 = 核发(未录入按 0) + 房补 + 激励合计（保存时重算）
+    receivedAmount: numeric('received_amount', { precision: 12, scale: 2 }), // 实到账金额
+    receivedDate: varchar('received_date', { length: 16 }), // 到账日期 YYYY-MM-DD
+    status: varchar('status', { length: 32 }).default('pending').notNull(), // pending 待录入 | confirmed 已确认 | received 已到账
+    note: text('note').notNull().default(''),
+    createdAt: createdAt(),
+  },
+  (t) => [unique('carrier_settlements_dim_unique').on(t.tenantId, t.operatorName, t.storeId, t.month)],
+);
+
+export const carrierSettlementLines = pgTable('carrier_settlement_lines', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  settlementId: uuid('settlement_id').notNull().references(() => carrierSettlements.id),
+  name: varchar('name', { length: 255 }).notNull().default(''), // 激励名称
+  amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(), // 金额（元，可负 = 扣减）
   note: text('note').notNull().default(''),
   createdAt: createdAt(),
 });

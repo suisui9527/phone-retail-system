@@ -27,6 +27,9 @@ import {
   carrierRewards,
   carrierRuleCategories,
   carrierSchemes,
+  carrierRentRules,
+  carrierSettlementLines,
+  carrierSettlements,
   carrierTargets,
   carrierWorkerNos,
   members,
@@ -187,7 +190,10 @@ carrierRouter.get(
     if (!tid) return;
     const rows = await db.select().from(carrierConfigs).where(eq(carrierConfigs.tenantId, tid)).orderBy(carrierConfigs.id);
     return res.json({
-      configs: rows.map((r) => ({ id: r.id, kind: r.kind, name: r.name, active: r.active })),
+      configs: rows.map((r) => ({
+        id: r.id, kind: r.kind, name: r.name, active: r.active,
+        est_deduction_rate: r.estDeductionRate == null ? null : num(r.estDeductionRate),
+      })),
     });
   }),
 );
@@ -203,6 +209,17 @@ carrierRouter.post(
     if (kind !== 'operator' && kind !== 'biztype') fail('配置类型不正确');
     if (!name) fail('请填写配置名称');
     const active = b.active !== false;
+    // 预估核质量折损率%（可选）：未传 = 更新时保持原值 / 新建时为空；传 null/'' = 清空
+    let estRate: string | null | undefined;
+    if (b.estDeductionRatePct !== undefined) {
+      if (b.estDeductionRatePct === null || b.estDeductionRatePct === '') {
+        estRate = null;
+      } else {
+        const n = num(b.estDeductionRatePct);
+        if (!Number.isFinite(n) || n < 0 || n > 100) fail('预估折损率应在 0–100% 之间');
+        estRate = String(round2(n));
+      }
+    }
     if (b.id) {
       const rows = await db
         .select()
@@ -210,10 +227,16 @@ carrierRouter.post(
         .where(sql`${carrierConfigs.id} = ${b.id} AND ${carrierConfigs.tenantId} = ${tid}`)
         .limit(1);
       if (!rows.length) fail('这个配置不存在');
-      await db.update(carrierConfigs).set({ kind, name, active }).where(eq(carrierConfigs.id, rows[0].id));
+      await db
+        .update(carrierConfigs)
+        .set({ kind, name, active, ...(estRate !== undefined ? { estDeductionRate: estRate } : {}) })
+        .where(eq(carrierConfigs.id, rows[0].id));
       return res.json({ ok: true, id: rows[0].id });
     }
-    const [row] = await db.insert(carrierConfigs).values({ tenantId: tid, kind, name, active }).returning();
+    const [row] = await db
+      .insert(carrierConfigs)
+      .values({ tenantId: tid, kind, name, active, estDeductionRate: estRate ?? null })
+      .returning();
     return res.json({ ok: true, id: row.id });
   }),
 );
@@ -1250,5 +1273,310 @@ carrierRouter.get(
       total_unpaid_commission_cents: round2(out.reduce((sum, t) => sum + num(t.unpaid_commission_cents), 0)),
       tenants: out,
     });
+  }),
+);
+
+/* ---------------- 房补规则（第三批） ---------------- */
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+carrierRouter.get(
+  '/list-carrier-rent-rules',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const rows = await db.select().from(carrierRentRules).where(eq(carrierRentRules.tenantId, tid)).orderBy(desc(carrierRentRules.createdAt));
+    const names = await storeNameMap(tid);
+    return res.json({
+      rules: rows.map((r) => ({
+        id: r.id,
+        operator_name: r.operatorName,
+        store_id: r.storeId,
+        store_name: r.storeId ? (names.get(r.storeId) ?? '') : '',
+        monthly_amount_cents: yuan(r.monthlyAmount),
+        threshold_count: r.thresholdCount,
+        effective_from: r.effectiveFrom,
+        effective_to: r.effectiveTo,
+        note: r.note,
+        active: r.active,
+      })),
+    });
+  }),
+);
+
+carrierRouter.post(
+  '/save-carrier-rent-rule',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const operatorName = s(b.operatorName, 30);
+    const storeId = qid(b.storeId);
+    if (storeId) await requireStore(tid, storeId);
+    const amount = yuan(b.monthlyAmountYuan);
+    if (!Number.isFinite(amount) || amount < 0 || amount > 10000000) fail('房补月额不正确');
+    let thresholdCount: number | null = null;
+    if (b.thresholdCount !== undefined && b.thresholdCount !== null && b.thresholdCount !== '') {
+      const n = Number(b.thresholdCount);
+      if (!Number.isInteger(n) || n < 0 || n > 1000000) fail('达量门槛应为不小于 0 的整数（单量）');
+      thresholdCount = n;
+    }
+    const effectiveFrom = s(b.effectiveFrom, 16);
+    if (!MONTH_RE.test(effectiveFrom)) fail('生效起月格式应为 YYYY-MM');
+    const effectiveToRaw = s(b.effectiveTo, 16);
+    const effectiveTo = effectiveToRaw || null;
+    if (effectiveTo && !MONTH_RE.test(effectiveTo)) fail('生效止月格式应为 YYYY-MM');
+    if (effectiveTo && effectiveTo < effectiveFrom) fail('生效止月不能早于起月');
+    const vals = {
+      operatorName,
+      storeId,
+      monthlyAmount: String(amount),
+      thresholdCount,
+      effectiveFrom,
+      effectiveTo,
+      note: s(b.note, 200),
+      active: b.active !== false,
+    };
+    if (b.id) {
+      const rows = await db
+        .select()
+        .from(carrierRentRules)
+        .where(sql`${carrierRentRules.id} = ${b.id} AND ${carrierRentRules.tenantId} = ${tid}`)
+        .limit(1);
+      if (!rows.length) fail('这条房补规则不存在');
+      await db.update(carrierRentRules).set(vals).where(eq(carrierRentRules.id, rows[0].id));
+      return res.json({ ok: true, id: rows[0].id });
+    }
+    const [row] = await db.insert(carrierRentRules).values({ tenantId: tid, ...vals }).returning();
+    return res.json({ ok: true, id: row.id });
+  }),
+);
+
+/* ---------------- 月度结算单（第三批） ---------------- */
+
+carrierRouter.get(
+  '/list-carrier-settlements',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const month = s(req.query.month as string | undefined, 16);
+    const operatorName = s(req.query.operatorName as string | undefined, 30);
+    const conds = [eq(carrierSettlements.tenantId, tid)];
+    if (month) conds.push(eq(carrierSettlements.month, month));
+    if (operatorName) conds.push(eq(carrierSettlements.operatorName, operatorName));
+    const rows = await db
+      .select()
+      .from(carrierSettlements)
+      .where(and(...conds))
+      .orderBy(desc(carrierSettlements.month), carrierSettlements.operatorName, carrierSettlements.storeId);
+    const ids = rows.map((r) => r.id);
+    const lineRows = ids.length
+      ? await db.select().from(carrierSettlementLines).where(inArray(carrierSettlementLines.settlementId, ids)).orderBy(carrierSettlementLines.createdAt)
+      : [];
+    const linesBySettle = new Map<string, typeof lineRows>();
+    for (const ln of lineRows) {
+      const arr = linesBySettle.get(ln.settlementId) ?? [];
+      arr.push(ln);
+      linesBySettle.set(ln.settlementId, arr);
+    }
+    const names = await storeNameMap(tid);
+    return res.json({
+      settlements: rows.map((r) => {
+        const lines = (linesBySettle.get(r.id) ?? []).map((ln) => ({
+          id: ln.id, name: ln.name, amount_cents: yuan(ln.amount), note: ln.note,
+        }));
+        const incentiveTotal = round2(lines.reduce((a, ln) => a + ln.amount_cents, 0));
+        return {
+          id: r.id,
+          operator_name: r.operatorName,
+          store_id: r.storeId,
+          store_name: names.get(r.storeId) ?? '',
+          month: r.month,
+          order_count: r.orderCount,
+          calc_commission_cents: yuan(r.calcCommission),
+          est_rate_pct: r.estRatePct == null ? null : num(r.estRatePct),
+          est_amount_cents: r.estAmount == null ? null : yuan(r.estAmount),
+          actual_commission_cents: r.actualCommission == null ? null : yuan(r.actualCommission),
+          deduction_cents: r.actualCommission == null ? null : round2(yuan(r.calcCommission) - yuan(r.actualCommission)),
+          rent_subsidy_cents: yuan(r.rentSubsidy),
+          rent_rule_id: r.rentRuleId,
+          incentive_total_cents: incentiveTotal,
+          lines,
+          expected_amount_cents: yuan(r.expectedAmount),
+          received_amount_cents: r.receivedAmount == null ? null : yuan(r.receivedAmount),
+          received_date: r.receivedDate,
+          status: r.status,
+          note: r.note,
+        };
+      }),
+    });
+  }),
+);
+
+carrierRouter.post(
+  '/generate-carrier-settlements',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const month = s(b.month, 16);
+    if (!MONTH_RE.test(month)) fail('月份格式应为 YYYY-MM');
+    const operatorName = s(b.operatorName, 30);
+    if (!operatorName) fail('请选择运营商');
+    const { from, to } = monthRangeMs(month);
+    const monthOrders = await db
+      .select()
+      .from(carrierOrders)
+      .where(and(
+        eq(carrierOrders.tenantId, tid),
+        eq(carrierOrders.operatorName, operatorName),
+        eq(carrierOrders.status, 'active'),
+        sql`${carrierOrders.createdAt} >= ${new Date(from)}`,
+        sql`${carrierOrders.createdAt} < ${new Date(to)}`,
+      ));
+    const byStore = new Map<string, { sum: number; count: number }>();
+    for (const o of monthOrders) {
+      const g = byStore.get(o.storeId) ?? { sum: 0, count: 0 };
+      g.sum = round2(g.sum + yuan(o.commission));
+      g.count += 1;
+      byStore.set(o.storeId, g);
+    }
+    const cfgRows = await db
+      .select()
+      .from(carrierConfigs)
+      .where(and(eq(carrierConfigs.tenantId, tid), eq(carrierConfigs.kind, 'operator'), eq(carrierConfigs.name, operatorName)))
+      .limit(1);
+    const estRate = cfgRows.length && cfgRows[0].estDeductionRate != null ? num(cfgRows[0].estDeductionRate) : null;
+    const ruleRows = await db
+      .select()
+      .from(carrierRentRules)
+      .where(and(eq(carrierRentRules.tenantId, tid), eq(carrierRentRules.active, true)));
+    const applicable = ruleRows.filter(
+      (r) => (r.operatorName === '' || r.operatorName === operatorName)
+        && (!r.effectiveFrom || r.effectiveFrom <= month)
+        && (!r.effectiveTo || r.effectiveTo >= month),
+    );
+    let created = 0;
+    let skipped = 0;
+    for (const [storeId, g] of byStore) {
+      const exists = await db
+        .select()
+        .from(carrierSettlements)
+        .where(and(
+          eq(carrierSettlements.tenantId, tid),
+          eq(carrierSettlements.operatorName, operatorName),
+          eq(carrierSettlements.storeId, storeId),
+          eq(carrierSettlements.month, month),
+        ))
+        .limit(1);
+      if (exists.length) {
+        skipped += 1;
+        continue;
+      }
+      const cands = applicable
+        .filter((r) => r.storeId === null || r.storeId === storeId)
+        .sort((a, z) =>
+          Number(z.storeId === storeId) - Number(a.storeId === storeId)
+          || Number(z.operatorName === operatorName) - Number(a.operatorName === operatorName)
+          || z.createdAt.getTime() - a.createdAt.getTime());
+      let rent = 0;
+      let rentRuleId: string | null = null;
+      if (cands.length) {
+        const rule = cands[0];
+        if (rule.thresholdCount == null || g.count >= rule.thresholdCount) {
+          rent = yuan(rule.monthlyAmount);
+          rentRuleId = rule.id;
+        }
+      }
+      const estAmount = estRate == null ? null : round2(g.sum * (1 - estRate / 100));
+      await db.insert(carrierSettlements).values({
+        tenantId: tid,
+        operatorName,
+        storeId,
+        month,
+        orderCount: g.count,
+        calcCommission: String(g.sum),
+        estRatePct: estRate == null ? null : String(estRate),
+        estAmount: estAmount == null ? null : String(estAmount),
+        rentSubsidy: String(rent),
+        rentRuleId,
+        expectedAmount: String(rent),
+        status: 'pending',
+        note: '',
+      });
+      created += 1;
+    }
+    return res.json({ created, skipped, stores_with_orders: byStore.size });
+  }),
+);
+
+carrierRouter.post(
+  '/save-carrier-settlement',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const id = s(b.id, 64);
+    if (!id) fail('缺少结算单 id');
+    const rows = await db
+      .select()
+      .from(carrierSettlements)
+      .where(and(eq(carrierSettlements.id, id), eq(carrierSettlements.tenantId, tid)))
+      .limit(1);
+    if (!rows.length) fail('结算单不存在');
+    const has = (k: string) => b[k] !== undefined;
+    const moneyOrNull = (v: unknown, label: string): string | null => {
+      if (v === null || v === '') return null;
+      const n = yuan(v);
+      if (!Number.isFinite(n) || n < 0 || n > 100000000) fail(`${label}不正确`);
+      return String(n);
+    };
+    const updates: Record<string, unknown> = {};
+    if (has('actualCommissionYuan')) updates.actualCommission = moneyOrNull(b.actualCommissionYuan, '实际核发酬金');
+    if (has('rentSubsidyYuan')) {
+      const n = yuan(b.rentSubsidyYuan);
+      if (!Number.isFinite(n) || n < 0 || n > 100000000) fail('房补金额不正确');
+      updates.rentSubsidy = String(n);
+    }
+    if (has('receivedAmountYuan')) updates.receivedAmount = moneyOrNull(b.receivedAmountYuan, '实到账金额');
+    if (has('receivedDate')) {
+      const d = s(b.receivedDate, 16);
+      if (d && !/^\d{4}-\d{2}-\d{2}$/.test(d)) fail('到账日期格式应为 YYYY-MM-DD');
+      updates.receivedDate = d || null;
+    }
+    if (has('status')) {
+      const st = s(b.status, 32);
+      if (!['pending', 'confirmed', 'received'].includes(st)) fail('结算状态不正确');
+      updates.status = st;
+    }
+    if (has('note')) updates.note = s(b.note, 500);
+    let lines: { name: string; amount: number; note: string }[] | null = null;
+    if (Array.isArray(b.lines)) {
+      lines = (b.lines as Record<string, unknown>[]).map((ln) => {
+        const name = s(ln?.name, 60);
+        if (!name) fail('激励明细名称不能为空');
+        const amount = yuan(ln?.amountYuan);
+        if (!Number.isFinite(amount) || Math.abs(amount) > 10000000) fail('激励金额不正确');
+        return { name, amount, note: s(ln?.note, 120) };
+      });
+    }
+    await db.transaction(async (tx) => {
+      if (Object.keys(updates).length) {
+        await tx.update(carrierSettlements).set(updates).where(eq(carrierSettlements.id, id));
+      }
+      if (lines) {
+        await tx.delete(carrierSettlementLines).where(eq(carrierSettlementLines.settlementId, id));
+        for (const ln of lines) {
+          await tx.insert(carrierSettlementLines).values({
+            tenantId: tid, settlementId: id, name: ln.name, amount: String(ln.amount), note: ln.note,
+          });
+        }
+      }
+      const fresh = (await tx.select().from(carrierSettlements).where(eq(carrierSettlements.id, id)).limit(1))[0];
+      const lineRows = await tx.select().from(carrierSettlementLines).where(eq(carrierSettlementLines.settlementId, id));
+      const incentive = round2(lineRows.reduce((a, r) => a + yuan(r.amount), 0));
+      const expected = round2((fresh.actualCommission == null ? 0 : yuan(fresh.actualCommission)) + yuan(fresh.rentSubsidy) + incentive);
+      await tx.update(carrierSettlements).set({ expectedAmount: String(expected) }).where(eq(carrierSettlements.id, id));
+    });
+    return res.json({ ok: true, id });
   }),
 );

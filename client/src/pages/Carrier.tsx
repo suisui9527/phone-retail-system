@@ -22,6 +22,7 @@ export default function CarrierPage(props: { storeId: string; toast: (m: string)
           { key: 'orders', label: '业务单' },
           { key: 'plans', label: '套餐与渠道' },
           { key: 'commission', label: '佣金与达量' },
+          { key: 'settlements', label: '月度结算' },
           { key: 'users', label: '套餐用户' },
           { key: 'stats', label: '统计' },
         ]}
@@ -29,6 +30,7 @@ export default function CarrierPage(props: { storeId: string; toast: (m: string)
       {tab === 'orders' && <OrdersSection storeId={props.storeId} toast={props.toast} />}
       {tab === 'plans' && <PlansSection toast={props.toast} />}
       {tab === 'commission' && <CommissionSection toast={props.toast} />}
+      {tab === 'settlements' && <SettlementsSection toast={props.toast} />}
       {tab === 'users' && <UsersSection toast={props.toast} />}
       {tab === 'stats' && <StatsSection storeId={props.storeId} />}
     </div>
@@ -614,21 +616,26 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
   const [editScheme, setEditScheme] = useState<R | null>(null);
   const [editRule, setEditRule] = useState<R | null>(null);
   const [editTarget, setEditTarget] = useState<R | null>(null);
+  const [rentRules, setRentRules] = useState<R[]>([]);
+  const [showRentRule, setShowRentRule] = useState(false);
+  const [editRentRule, setEditRentRule] = useState<R | null>(null);
   const { toast, node: toastNode } = useToast();
   const load = async () => {
     setLoading(true);
     setError('');
     try {
-      const [s, r, t, w] = await Promise.all([
+      const [s, r, t, w, rr] = await Promise.all([
         apiRaw.get<R>('/api/carrier/list-carrier-schemes'),
         apiRaw.get<R>('/api/carrier/list-carrier-rules'),
         apiRaw.get<R>(`/api/carrier/list-carrier-targets${qs({ month })}`),
         apiRaw.get<R>('/api/carrier/list-carrier-rewards'),
+        apiRaw.get<R>('/api/carrier/list-carrier-rent-rules'),
       ]);
       setSchemes(arrOf(s, 'schemes'));
       setRules(arrOf(r, 'rules'));
       setTargets(arrOf(t, 'targets'));
       setRewards(arrOf(w, 'rewards'));
+      setRentRules(arrOf(rr, 'rules'));
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -692,6 +699,26 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         active: next,
       });
       toast(next ? '规则已启用' : '规则已停用');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const toggleRentRule = async (r: R) => {
+    const next = r.active === false;
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-rent-rule', {
+        id: str(r, 'id'),
+        operatorName: str(r, 'operator_name', 'operatorName'),
+        ...(str(r, 'store_id', 'storeId') ? { storeId: str(r, 'store_id', 'storeId') } : {}),
+        monthlyAmountYuan: num(r, 'monthly_amount_cents'),
+        thresholdCount: r.threshold_count === null || r.threshold_count === undefined ? undefined : Number(r.threshold_count),
+        effectiveFrom: str(r, 'effective_from', 'effectiveFrom'),
+        effectiveTo: str(r, 'effective_to', 'effectiveTo') || undefined,
+        note: str(r, 'note') || undefined,
+        active: next,
+      });
+      toast(next ? '房补规则已启用' : '房补规则已停用');
       await load();
     } catch (e) {
       toast(errMsg(e));
@@ -799,6 +826,34 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
         ]}
         rows={rewards}
       />
+      <div className="toolbar" style={{ marginTop: 8 }}>
+        <h2 className="section-title" style={{ margin: 0 }}>房补规则</h2>
+        <div className="spacer" />
+        <button className="btn btn-red btn-sm" type="button" onClick={() => setShowRentRule(true)}>新增房补规则</button>
+      </div>
+      <Tbl
+        loading={loading}
+        emptyText="暂无房补规则。月度结算生成时按规则自动带出房补。"
+        cols={[
+          { label: '运营商', render: (r) => str(r, 'operator_name', 'operatorName') || '全部' },
+          { label: '门店', render: (r) => str(r, 'store_name', 'storeName') || '全部门店' },
+          { label: '月额', num: true, render: (r) => yuanOf(r, 'monthly_amount_cents') },
+          { label: '达量门槛', render: (r) => (r.threshold_count === null || r.threshold_count === undefined ? '无门槛' : `月业务量 ≥ ${num(r, 'threshold_count')} 单`) },
+          { label: '生效期', render: (r) => `${str(r, 'effective_from', 'effectiveFrom') || '—'} 起${str(r, 'effective_to', 'effectiveTo') ? ` 至 ${str(r, 'effective_to', 'effectiveTo')}` : '（长期）'}` },
+          { label: '备注', render: (r) => str(r, 'note') || '—' },
+          { label: '状态', render: (r) => <Tag text={r.active === false ? '停用' : '启用'} tone={r.active === false ? 'red' : 'green'} /> },
+          {
+            label: '操作',
+            render: (r) => (
+              <span style={{ display: 'inline-flex', gap: 6 }}>
+                <button className="btn btn-sm" type="button" onClick={() => setEditRentRule(r)}>编辑</button>
+                <button className="btn btn-sm" type="button" onClick={() => void toggleRentRule(r)}>{r.active === false ? '启用' : '停用'}</button>
+              </span>
+            ),
+          },
+        ]}
+        rows={rentRules}
+      />
       {showScheme && (
         <SchemeForm
           onClose={() => setShowScheme(false)}
@@ -862,6 +917,27 @@ function CommissionSection(_props: { toast: (m: string) => void }) {
           onSaved={async () => {
             setEditTarget(null);
             toast('达量任务已保存');
+            await load();
+          }}
+        />
+      )}
+      {showRentRule && (
+        <RentRuleForm
+          onClose={() => setShowRentRule(false)}
+          onSaved={async () => {
+            setShowRentRule(false);
+            toast('房补规则已保存');
+            await load();
+          }}
+        />
+      )}
+      {editRentRule && (
+        <RentRuleForm
+          initial={editRentRule}
+          onClose={() => setEditRentRule(null)}
+          onSaved={async () => {
+            setEditRentRule(null);
+            toast('房补规则已保存');
             await load();
           }}
         />
@@ -1301,5 +1377,375 @@ function StatsSection(props: { storeId: string }) {
         </>
       )}
     </div>
+  );
+}
+
+/* ---------------- 房补规则表单（第三批） ---------------- */
+
+function RentRuleForm(props: { initial?: R; onClose: () => void; onSaved: () => void }) {
+  const init = props.initial;
+  const [stores, setStores] = useState<R[]>([]);
+  const [operatorName, setOperatorName] = useState(init ? str(init, 'operator_name', 'operatorName') : '');
+  const [storeId, setStoreId] = useState(init ? str(init, 'store_id', 'storeId') : '');
+  const [amount, setAmount] = useState(init ? String(num(init, 'monthly_amount_cents')) : '');
+  const [threshold, setThreshold] = useState(init && init.threshold_count !== null && init.threshold_count !== undefined ? String(num(init, 'threshold_count')) : '');
+  const [from, setFrom] = useState(init ? str(init, 'effective_from', 'effectiveFrom') : todayStr().slice(0, 7));
+  const [to, setTo] = useState(init ? str(init, 'effective_to', 'effectiveTo') : '');
+  const [note, setNote] = useState(init ? str(init, 'note') : '');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void apiRaw.get<R>('/api/stores').then((r) => setStores(arrOf(r, 'stores'))).catch(() => setStores([]));
+  }, []);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (amount === '' || !(Number(amount) >= 0)) {
+      setError('请填写房补月额');
+      return;
+    }
+    if (!from) {
+      setError('请选择生效起月');
+      return;
+    }
+    if (to && to < from) {
+      setError('生效止月不能早于起月');
+      return;
+    }
+    if (threshold !== '' && (!Number.isInteger(Number(threshold)) || Number(threshold) < 0)) {
+      setError('达量门槛应为不小于 0 的整数');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-rent-rule', {
+        ...(init ? { id: str(init, 'id') } : {}),
+        operatorName,
+        storeId: storeId || undefined,
+        monthlyAmountYuan: Number(amount),
+        thresholdCount: threshold === '' ? undefined : Number(threshold),
+        effectiveFrom: from,
+        effectiveTo: to || undefined,
+        note: note.trim() || undefined,
+        active: init ? init.active !== false : true,
+      });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={init ? '编辑房补规则' : '新增房补规则'} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <div className="form-grid">
+          <label>运营商
+            <select className="input" value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+              <option value="">全部运营商</option>
+              <option value="移动">移动</option>
+              <option value="联通">联通</option>
+              <option value="电信">电信</option>
+              <option value="广电">广电</option>
+            </select>
+          </label>
+          <label>门店
+            <select className="input" value={storeId} onChange={(e) => setStoreId(e.target.value)}>
+              <option value="">全部门店</option>
+              {stores.map((s) => (
+                <option key={str(s, 'id')} value={str(s, 'id')}>{str(s, 'name')}</option>
+              ))}
+            </select>
+          </label>
+          <label>房补月额（元）
+            <input className="input" type="number" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          </label>
+          <label>达量门槛（单/月，可空）
+            <input className="input" type="number" min={0} step={1} value={threshold} onChange={(e) => setThreshold(e.target.value)} placeholder="空 = 无门槛" />
+          </label>
+          <label>生效起月
+            <input className="input" type="month" value={from} onChange={(e) => setFrom(e.target.value)} />
+          </label>
+          <label>生效止月（可空）
+            <input className="input" type="month" value={to} onChange={(e) => setTo(e.target.value)} />
+          </label>
+          <label>备注
+            <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+          </label>
+        </div>
+        <div className="modal-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/* ---------------- 月度结算（第三批） ---------------- */
+
+function SettlementsSection(_props: { toast: (m: string) => void }) {
+  const [month, setMonth] = useState(todayStr().slice(0, 7));
+  const [operatorName, setOperatorName] = useState('');
+  const [rows, setRows] = useState<R[]>([]);
+  const [configs, setConfigs] = useState<R[]>([]);
+  const [rateInput, setRateInput] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [editRow, setEditRow] = useState<R | null>(null);
+  const { toast, node: toastNode } = useToast();
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const [s, g] = await Promise.all([
+        apiRaw.get<R>(`/api/carrier/list-carrier-settlements${qs({ month, operatorName: operatorName || undefined })}`),
+        apiRaw.get<R>('/api/carrier/list-carrier-configs'),
+      ]);
+      setRows(arrOf(s, 'settlements'));
+      setConfigs(arrOf(g, 'configs'));
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [month, operatorName]);
+  const cfg = configs.find((c) => str(c, 'kind') === 'operator' && str(c, 'name') === operatorName);
+  useEffect(() => {
+    setRateInput(cfg && cfg.est_deduction_rate !== null && cfg.est_deduction_rate !== undefined ? String(num(cfg, 'est_deduction_rate')) : '');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [operatorName, configs]);
+  const generate = async () => {
+    if (!operatorName) {
+      toast('生成结算单前请先选择运营商');
+      return;
+    }
+    try {
+      const r = await apiRaw.post<R>('/api/carrier/generate-carrier-settlements', { month, operatorName });
+      const created = num(r, 'created');
+      const skipped = num(r, 'skipped');
+      toast(created || skipped ? `已生成 ${created} 张结算单${skipped ? `，${skipped} 张已存在已跳过` : ''}` : '该月该运营商暂无业务单，未生成结算单');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const saveRate = async () => {
+    if (!operatorName) {
+      toast('先选择运营商');
+      return;
+    }
+    const v = rateInput.trim();
+    if (v !== '' && (!(Number(v) >= 0) || Number(v) > 100)) {
+      toast('预估折损率应在 0–100% 之间');
+      return;
+    }
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-config', {
+        ...(cfg ? { id: str(cfg, 'id') } : {}),
+        kind: 'operator',
+        name: operatorName,
+        active: cfg ? cfg.active !== false : true,
+        estDeductionRatePct: v === '' ? null : Number(v),
+      });
+      toast('预估折损率已保存');
+      await load();
+    } catch (e) {
+      toast(errMsg(e));
+    }
+  };
+  const totals = rows.reduce<{ calc: number; actual: number; rent: number; incentive: number; expected: number; received: number }>(
+    (a, r) => ({
+      calc: a.calc + num(r, 'calc_commission_cents'),
+      actual: a.actual + num(r, 'actual_commission_cents'),
+      rent: a.rent + num(r, 'rent_subsidy_cents'),
+      incentive: a.incentive + num(r, 'incentive_total_cents'),
+      expected: a.expected + num(r, 'expected_amount_cents'),
+      received: a.received + num(r, 'received_amount_cents'),
+    }),
+    { calc: 0, actual: 0, rent: 0, incentive: 0, expected: 0, received: 0 },
+  );
+  const statusTag = (r: R) => {
+    const st = str(r, 'status');
+    if (st === 'received') return <Tag text="已到账" tone="green" />;
+    if (st === 'confirmed') return <Tag text="已确认" tone="amber" />;
+    return <Tag text="待录入" />;
+  };
+  return (
+    <div>
+      {error && <div className="error-box">{error}</div>}
+      <div className="toolbar">
+        <h2 className="section-title" style={{ margin: 0 }}>月度结算</h2>
+        <div className="spacer" />
+        <input className="input" style={{ maxWidth: 150 }} type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+        <select className="input" style={{ maxWidth: 140 }} value={operatorName} onChange={(e) => setOperatorName(e.target.value)}>
+          <option value="">全部运营商</option>
+          <option value="移动">移动</option>
+          <option value="联通">联通</option>
+          <option value="电信">电信</option>
+          <option value="广电">广电</option>
+        </select>
+        <button className="btn btn-red btn-sm" type="button" onClick={() => void generate()}>按店生成结算单</button>
+      </div>
+      <div className="toolbar">
+        <span className="muted small">预估核质量折损率（{operatorName || '先选运营商'}）：</span>
+        <input className="input" style={{ maxWidth: 110 }} type="number" min={0} max={100} step="0.01" value={rateInput} onChange={(e) => setRateInput(e.target.value)} placeholder="未设置" disabled={!operatorName} />
+        <span className="muted small">%</span>
+        <button className="btn btn-sm" type="button" onClick={() => void saveRate()} disabled={!operatorName}>保存折损率</button>
+        <span className="muted small">仅用于结算前预估：预估核发 = 计算酬金 ×（1 − 折损率）</span>
+      </div>
+      <Tbl
+        loading={loading}
+        emptyText="暂无结算单。选好月份和运营商后点「按店生成结算单」。"
+        cols={[
+          { label: '门店', render: (r) => <span className="bold">{str(r, 'store_name', 'storeName') || '—'}</span> },
+          { label: '运营商', render: (r) => str(r, 'operator_name', 'operatorName') || '—' },
+          { label: '单量', render: (r) => String(num(r, 'order_count')) },
+          { label: '计算酬金', num: true, render: (r) => yuanOf(r, 'calc_commission_cents') },
+          { label: '预估核发', num: true, render: (r) => (r.est_amount_cents === null || r.est_amount_cents === undefined ? '—' : yuanOf(r, 'est_amount_cents')) },
+          { label: '实际核发', num: true, render: (r) => (r.actual_commission_cents === null || r.actual_commission_cents === undefined ? '未录入' : yuanOf(r, 'actual_commission_cents')) },
+          { label: '核质量折损', num: true, render: (r) => (r.deduction_cents === null || r.deduction_cents === undefined ? '—' : yuanOf(r, 'deduction_cents')) },
+          { label: '房补', num: true, render: (r) => yuanOf(r, 'rent_subsidy_cents') },
+          { label: '激励', num: true, render: (r) => yuanOf(r, 'incentive_total_cents') },
+          { label: '应到账', num: true, render: (r) => yuanOf(r, 'expected_amount_cents') },
+          { label: '实到账', num: true, render: (r) => (r.received_amount_cents === null || r.received_amount_cents === undefined ? '—' : yuanOf(r, 'received_amount_cents')) },
+          { label: '状态', render: (r) => statusTag(r) },
+          {
+            label: '操作',
+            render: (r) => (
+              <button className="btn btn-sm" type="button" onClick={() => setEditRow(r)}>录入/编辑</button>
+            ),
+          },
+        ]}
+        rows={rows}
+      />
+      {rows.length > 0 && (
+        <p className="muted" style={{ marginTop: 8 }}>
+          全店合计：计算酬金 <b>{fmtMoney(totals.calc)}</b> · 实际核发 <b>{fmtMoney(totals.actual)}</b> · 房补 <b>{fmtMoney(totals.rent)}</b> · 激励 <b>{fmtMoney(totals.incentive)}</b> · 应到账 <b>{fmtMoney(totals.expected)}</b> · 实到账 <b>{fmtMoney(totals.received)}</b>
+        </p>
+      )}
+      {editRow && (
+        <SettlementForm
+          row={editRow}
+          onClose={() => setEditRow(null)}
+          onSaved={async () => {
+            setEditRow(null);
+            toast('结算单已保存');
+            await load();
+          }}
+        />
+      )}
+      {toastNode}
+    </div>
+  );
+}
+
+function SettlementForm(props: { row: R; onClose: () => void; onSaved: () => void }) {
+  const r = props.row;
+  const [actual, setActual] = useState(r.actual_commission_cents === null || r.actual_commission_cents === undefined ? '' : String(num(r, 'actual_commission_cents')));
+  const [rent, setRent] = useState(String(num(r, 'rent_subsidy_cents')));
+  const [lines, setLines] = useState<{ name: string; amount: string }[]>(
+    (Array.isArray(r.lines) ? r.lines : []).map((ln) => {
+      const line = ln as R;
+      return { name: str(line, 'name'), amount: String(num(line, 'amount_cents')) };
+    }),
+  );
+  const [status, setStatus] = useState(str(r, 'status') || 'pending');
+  const [received, setReceived] = useState(r.received_amount_cents === null || r.received_amount_cents === undefined ? '' : String(num(r, 'received_amount_cents')));
+  const [receivedDate, setReceivedDate] = useState(str(r, 'received_date', 'receivedDate'));
+  const [note, setNote] = useState(str(r, 'note'));
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const calc = num(r, 'calc_commission_cents');
+  const incentiveTotal = lines.reduce((a, ln) => a + (Number(ln.amount) || 0), 0);
+  const expected = (actual === '' ? 0 : Number(actual) || 0) + (Number(rent) || 0) + incentiveTotal;
+  const deduction = actual === '' ? null : calc - (Number(actual) || 0);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanLines = lines.filter((ln) => ln.name.trim() || ln.amount !== '');
+    for (const ln of cleanLines) {
+      if (!ln.name.trim()) {
+        setError('激励明细名称不能为空');
+        return;
+      }
+      if (!Number.isFinite(Number(ln.amount))) {
+        setError('激励金额不正确');
+        return;
+      }
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await apiRaw.post('/api/carrier/save-carrier-settlement', {
+        id: str(r, 'id'),
+        actualCommissionYuan: actual === '' ? null : Number(actual),
+        rentSubsidyYuan: Number(rent) || 0,
+        lines: cleanLines.map((ln) => ({ name: ln.name.trim(), amountYuan: Number(ln.amount) || 0 })),
+        status,
+        receivedAmountYuan: received === '' ? null : Number(received),
+        receivedDate: receivedDate || null,
+        note: note.trim(),
+      });
+      props.onSaved();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`结算单 · ${str(r, 'store_name', 'storeName')} · ${str(r, 'operator_name', 'operatorName')} · ${str(r, 'month')}`} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        {error && <div className="error-box">{error}</div>}
+        <p className="muted small">
+          计算酬金 {fmtMoney(calc)}（系统按业务单佣金汇总，共 {num(r, 'order_count')} 单）
+          {r.est_amount_cents !== null && r.est_amount_cents !== undefined ? ` · 预估核发 ${fmtMoney(num(r, 'est_amount_cents'))}（折损率 ${num(r, 'est_rate_pct')}%）` : ''}
+          {deduction !== null ? ` · 核质量折损 ${fmtMoney(deduction)}` : ''}
+          {` · 应到账 ${fmtMoney(expected)}`}
+        </p>
+        <div className="form-grid">
+          <label>实际核发酬金（元，按账单）
+            <input className="input" type="number" min={0} step="0.01" value={actual} onChange={(e) => setActual(e.target.value)} placeholder="未录入" />
+          </label>
+          <label>房补（元）
+            <input className="input" type="number" min={0} step="0.01" value={rent} onChange={(e) => setRent(e.target.value)} />
+          </label>
+          <label>状态
+            <select className="input" value={status} onChange={(e) => setStatus(e.target.value)}>
+              <option value="pending">待录入</option>
+              <option value="confirmed">已确认</option>
+              <option value="received">已到账</option>
+            </select>
+          </label>
+          <label>实到账金额（元）
+            <input className="input" type="number" min={0} step="0.01" value={received} onChange={(e) => setReceived(e.target.value)} placeholder="未到账" />
+          </label>
+          <label>到账日期
+            <input className="input" type="date" value={receivedDate} onChange={(e) => setReceivedDate(e.target.value)} />
+          </label>
+          <label>备注
+            <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+          </label>
+        </div>
+        <h3 className="section-title" style={{ marginTop: 12 }}>激励明细</h3>
+        {lines.map((ln, i) => (
+          <div key={i} style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+            <input className="input" style={{ flex: 2 }} placeholder="激励名称" value={ln.name} onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))} />
+            <input className="input" style={{ flex: 1 }} type="number" step="0.01" placeholder="金额（元）" value={ln.amount} onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, amount: e.target.value } : x)))} />
+            <button className="btn btn-sm" type="button" onClick={() => setLines(lines.filter((_, j) => j !== i))}>删除</button>
+          </div>
+        ))}
+        <button className="btn btn-sm" type="button" onClick={() => setLines([...lines, { name: '', amount: '' }])}>+ 添加激励</button>
+        <div className="modal-actions">
+          <button className="btn" type="button" onClick={props.onClose}>取消</button>
+          <button className="btn btn-red" type="submit" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }

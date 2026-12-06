@@ -142,6 +142,7 @@ deploy.sh
 drizzle.config.ts
 drizzle/0001_initial.sql
 drizzle/0002_v26_modules.sql
+drizzle/0002_carrier_monthly_settlements.sql
 drizzle/meta/0002_snapshot.json
 drizzle/meta/_journal.json
 package-lock.json
