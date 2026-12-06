@@ -816,7 +816,8 @@ export const carrierOrders = pgTable('carrier_orders', {
   idCard: varchar('id_card', { length: 50 }).notNull().default(''),
   workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
   amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
-  commission: numeric('commission', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  commission: numeric('commission', { precision: 12, scale: 2 }).default('0').notNull(), // 元（预估佣金）
+  actualCommission: numeric('actual_commission', { precision: 12, scale: 2 }), // 实际佣金（第十批逐单对账导入；空 = 未对账）
   commissionRuleId: uuid('commission_rule_id'),
   commissionPaid: boolean('commission_paid').default(false).notNull(),
   schemeId: uuid('scheme_id'),
@@ -870,6 +871,7 @@ export const carrierTargets = pgTable('carrier_targets', {
   month: varchar('month', { length: 16 }).notNull(), // YYYY-MM
   storeId: uuid('store_id'),
   workerNo: varchar('worker_no', { length: 64 }).notNull().default(''),
+  metric: varchar('metric', { length: 32 }).default('count').notNull(), // count 单量 | amount 金额 | prepaid_deduct 预存款扣减额（第十批）
   targetCount: integer('target_count').default(0).notNull(),
   targetAmount: numeric('target_amount', { precision: 12, scale: 2 }).default('0').notNull(), // 元
   reward: numeric('reward', { precision: 12, scale: 2 }).default('0').notNull(), // 元
@@ -952,6 +954,43 @@ export const carrierSettlementLines = pgTable('carrier_settlement_lines', {
   settlementId: uuid('settlement_id').notNull().references(() => carrierSettlements.id),
   name: varchar('name', { length: 255 }).notNull().default(''), // 激励名称
   amount: numeric('amount', { precision: 12, scale: 2 }).default('0').notNull(), // 金额（元，可负 = 扣减）
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+/* ---------------- 运营商逐单对账 + 预存款台账（第十批） ---------------- */
+
+export const carrierReconImports = pgTable('carrier_recon_imports', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  month: varchar('month', { length: 16 }).notNull(), // 账期 YYYY-MM
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  fileName: varchar('file_name', { length: 255 }).notNull().default(''),
+  totalRows: integer('total_rows').default(0).notNull(),
+  matchedRows: integer('matched_rows').default(0).notNull(),
+  unmatchedRows: integer('unmatched_rows').default(0).notNull(), // 导入了但系统无此单
+  createdAt: createdAt(),
+});
+
+export const carrierReconLines = pgTable('carrier_recon_lines', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  importId: uuid('import_id').notNull().references(() => carrierReconImports.id),
+  rawOrderNo: varchar('raw_order_no', { length: 128 }).notNull().default(''), // 账单里的单号原文
+  actualCommission: numeric('actual_commission', { precision: 12, scale: 2 }).default('0').notNull(), // 元
+  matchedOrderId: uuid('matched_order_id'), // 匹配到的 carrier_orders.id；空 = 无此单
+  status: varchar('status', { length: 32 }).default('no_order').notNull(), // matched | no_order
+  note: text('note').notNull().default(''),
+  createdAt: createdAt(),
+});
+
+export const carrierPrepaidFlows = pgTable('carrier_prepaid_flows', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  operatorName: varchar('operator_name', { length: 255 }).notNull().default(''),
+  storeId: uuid('store_id').notNull(),
+  kind: varchar('kind', { length: 16 }).notNull(), // recharge 充值 | deduct 扣减
+  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(), // 元（正数）
   note: text('note').notNull().default(''),
   createdAt: createdAt(),
 });

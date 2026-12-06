@@ -24,6 +24,9 @@ import {
   carrierOrders,
   carrierPlans,
   carrierPlanUsers,
+  carrierPrepaidFlows,
+  carrierReconImports,
+  carrierReconLines,
   carrierRewards,
   carrierRuleCategories,
   carrierSchemes,
@@ -103,6 +106,7 @@ function carrierOrderRow(
     worker_no: r.workerNo,
     amount_cents: yuan(r.amount),
     commission_cents: yuan(r.commission),
+    actual_commission_cents: r.actualCommission == null ? null : yuan(r.actualCommission),
     commission_rule_id: r.commissionRuleId,
     commission_paid: r.commissionPaid,
     scheme_id: r.schemeId,
@@ -157,6 +161,25 @@ function monthRangeMs(month: string): { from: number; to: number } {
 
 type CarrierTargetRow = typeof carrierTargets.$inferSelect;
 /** 达量任务在某月的达成数：按任务的门店/工号过滤当月已办理（未退款）业务单。 */
+/* ---------------- 预存款进度（第十批） ---------------- */
+
+async function prepaidProgress(tid: string, t: CarrierTargetRow) {
+  const { from, to } = monthRangeMs(t.month);
+  const flows = await db
+    .select()
+    .from(carrierPrepaidFlows)
+    .where(and(
+      eq(carrierPrepaidFlows.tenantId, tid),
+      eq(carrierPrepaidFlows.kind, 'deduct'),
+      sql`${carrierPrepaidFlows.createdAt} >= ${new Date(from)}`,
+      sql`${carrierPrepaidFlows.createdAt} < ${new Date(to)}`,
+    ));
+  const rows = flows.filter((f) => t.storeId == null || f.storeId === t.storeId);
+  const deductTotal = round2(rows.reduce((sum, f) => sum + num(f.amount), 0));
+  const reached = num(t.targetAmount) > 0 && deductTotal >= num(t.targetAmount);
+  return { deductTotal, flowCount: rows.length, reached };
+}
+
 function targetProgress(t: CarrierTargetRow, monthOrders: CarrierOrderRow[]) {
   const rows = monthOrders.filter(
     (o) => (t.storeId == null || o.storeId === t.storeId) && (t.workerNo === '' || o.workerNo === t.workerNo),
@@ -1027,21 +1050,27 @@ carrierRouter.get(
           ),
         );
       const p = targetProgress(t, monthOrders);
+      const pp = t.metric === 'prepaid_deduct' ? await prepaidProgress(tid, t) : null;
       out.push({
         id: t.id,
         month: t.month,
         store_id: t.storeId,
         store_name: t.storeId ? names.get(t.storeId) ?? '' : '',
         worker_no: t.workerNo,
+        metric: t.metric,
         target_count: t.targetCount,
         target_amount_cents: yuan(t.targetAmount),
         reward_cents: yuan(t.reward),
         note: t.note,
-        achieved_count: p.achievedCount,
-        achieved_amount_cents: p.achievedAmount,
+        achieved_count: pp ? pp.flowCount : p.achievedCount,
+        achieved_amount_cents: pp ? pp.deductTotal : p.achievedAmount,
         count_pct: p.countPct,
-        amount_pct: p.amountPct,
-        reached: p.reached,
+        amount_pct: pp
+          ? num(t.targetAmount) > 0
+            ? Math.min(100, Math.round((pp.deductTotal / num(t.targetAmount)) * 100))
+            : 0
+          : p.amountPct,
+        reached: pp ? pp.reached : p.reached,
       });
     }
     return res.json({ targets: out });
@@ -1064,11 +1093,15 @@ carrierRouter.post(
     const reward = yuan(b.rewardYuan);
     if (targetAmount < 0 || targetAmount > 100000000) fail('目标金额不正确');
     if (reward < 0 || reward > 10000000) fail('达量奖励不正确');
-    if (targetCount <= 0 && targetAmount <= 0) fail('目标单量和目标金额至少设一个');
+    const metric = ['count', 'amount', 'prepaid_deduct'].includes(s(b.metric, 32)) ? s(b.metric, 32) : 'count';
+    if (metric === 'prepaid_deduct') {
+      if (targetAmount <= 0) fail('预存款扣减额指标必须设置目标扣减额');
+    } else if (targetCount <= 0 && targetAmount <= 0) fail('目标单量和目标金额至少设一个');
     const vals = {
       month,
       storeId,
       workerNo: s(b.workerNo, 30),
+      metric,
       targetCount,
       targetAmount: String(targetAmount),
       reward: String(reward),
@@ -1117,6 +1150,23 @@ carrierRouter.post(
     let created = 0;
     for (const t of targets) {
       if (have.has(t.id) || num(t.reward) <= 0) continue;
+      if (t.metric === 'prepaid_deduct') {
+        const pp = await prepaidProgress(tid, t);
+        if (!pp.reached) continue;
+        await db.insert(carrierRewards).values({
+          tenantId: tid,
+          targetId: t.id,
+          month: t.month,
+          storeId: t.storeId,
+          workerNo: t.workerNo,
+          achievedCount: pp.flowCount,
+          achievedAmount: String(pp.deductTotal),
+          reward: String(yuan(t.reward)),
+          status: 'pending',
+        });
+        created++;
+        continue;
+      }
       const p = targetProgress(t, monthOrders);
       if (!p.reached) continue;
       await db.insert(carrierRewards).values({
@@ -1433,11 +1483,15 @@ carrierRouter.post(
         sql`${carrierOrders.createdAt} >= ${new Date(from)}`,
         sql`${carrierOrders.createdAt} < ${new Date(to)}`,
       ));
-    const byStore = new Map<string, { sum: number; count: number }>();
+    const byStore = new Map<string, { sum: number; count: number; actual: number; hasActual: boolean }>();
     for (const o of monthOrders) {
-      const g = byStore.get(o.storeId) ?? { sum: 0, count: 0 };
+      const g = byStore.get(o.storeId) ?? { sum: 0, count: 0, actual: 0, hasActual: false };
       g.sum = round2(g.sum + yuan(o.commission));
       g.count += 1;
+      if (o.actualCommission != null) {
+        g.actual = round2(g.actual + yuan(o.actualCommission));
+        g.hasActual = true;
+      }
       byStore.set(o.storeId, g);
     }
     const cfgRows = await db
@@ -1488,6 +1542,8 @@ carrierRouter.post(
         }
       }
       const estAmount = estRate == null ? null : round2(g.sum * (1 - estRate / 100));
+      // 第十批衔接：该月+门店+运营商已有逐单实际佣金时，自动汇总带入实际核发（仍可人工改）。
+      const actualCommission = g.hasActual ? g.actual : null;
       await db.insert(carrierSettlements).values({
         tenantId: tid,
         operatorName,
@@ -1497,11 +1553,12 @@ carrierRouter.post(
         calcCommission: String(g.sum),
         estRatePct: estRate == null ? null : String(estRate),
         estAmount: estAmount == null ? null : String(estAmount),
+        actualCommission: actualCommission == null ? null : String(actualCommission),
         rentSubsidy: String(rent),
         rentRuleId,
-        expectedAmount: String(rent),
+        expectedAmount: String(round2((actualCommission ?? 0) + rent)),
         status: 'pending',
-        note: '',
+        note: actualCommission != null ? '实际核发由逐单对账自动汇总，可人工调整' : '',
       });
       created += 1;
     }
@@ -1578,5 +1635,275 @@ carrierRouter.post(
       await tx.update(carrierSettlements).set({ expectedAmount: String(expected) }).where(eq(carrierSettlements.id, id));
     });
     return res.json({ ok: true, id });
+  }),
+);
+
+/* ---------------- 逐单对账（第十批） ---------------- */
+
+carrierRouter.post(
+  '/import-carrier-recon',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const month = s(b.month, 16);
+    if (!MONTH_RE.test(month)) fail('账期格式应为 YYYY-MM');
+    const operatorName = s(b.operatorName, 30);
+    const rowsIn: any[] = Array.isArray(b.rows) ? b.rows : [];
+    if (!rowsIn.length) fail('没有可导入的数据行');
+    if (rowsIn.length > 5000) fail('一次最多导入 5000 行');
+    const parsed: { orderNo: string; actual: number }[] = [];
+    for (let i = 0; i < rowsIn.length; i++) {
+      const r = rowsIn[i] || {};
+      const orderNo = s(r.orderNo ?? r.order_no ?? r['业务单号'] ?? r['订单号'], 128);
+      const actual = num(r.actualCommission ?? r.actual_commission ?? r['实际佣金']);
+      if (!orderNo) fail(`第 ${i + 1} 行缺少业务单号/订单号`);
+      if (!Number.isFinite(actual) || actual < 0) fail(`第 ${i + 1} 行实际佣金不正确`);
+      parsed.push({ orderNo, actual: round2(actual) });
+    }
+    const result = await db.transaction(async (tx) => {
+      const [imp] = await tx
+        .insert(carrierReconImports)
+        .values({
+          tenantId: tid,
+          month,
+          operatorName,
+          fileName: s(b.fileName, 120),
+          totalRows: parsed.length,
+          matchedRows: 0,
+          unmatchedRows: 0,
+        })
+        .returning();
+      let matched = 0;
+      let unmatched = 0;
+      for (const p of parsed) {
+        const conds: any[] = [eq(carrierOrders.tenantId, tid), eq(carrierOrders.orderNo, p.orderNo)];
+        if (operatorName) conds.push(eq(carrierOrders.operatorName, operatorName));
+        const found = await tx.select().from(carrierOrders).where(and(...conds)).limit(1);
+        if (found.length) {
+          await tx
+            .update(carrierOrders)
+            .set({ actualCommission: String(p.actual) })
+            .where(eq(carrierOrders.id, found[0].id));
+          await tx.insert(carrierReconLines).values({
+            tenantId: tid,
+            importId: imp.id,
+            rawOrderNo: p.orderNo,
+            actualCommission: String(p.actual),
+            matchedOrderId: found[0].id,
+            status: 'matched',
+          });
+          matched += 1;
+        } else {
+          await tx.insert(carrierReconLines).values({
+            tenantId: tid,
+            importId: imp.id,
+            rawOrderNo: p.orderNo,
+            actualCommission: String(p.actual),
+            matchedOrderId: null,
+            status: 'no_order',
+          });
+          unmatched += 1;
+        }
+      }
+      await tx
+        .update(carrierReconImports)
+        .set({ matchedRows: matched, unmatchedRows: unmatched })
+        .where(eq(carrierReconImports.id, imp.id));
+      return { import_id: imp.id, total: parsed.length, matched, unmatched };
+    });
+    return res.json(result);
+  }),
+);
+
+carrierRouter.get(
+  '/list-carrier-recon',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const month = s(req.query.month, 7);
+    if (!MONTH_RE.test(month)) fail('账期格式应为 YYYY-MM');
+    const operatorName = s(req.query.operatorName, 30);
+    const { from, to } = monthRangeMs(month);
+    const conds: any[] = [
+      eq(carrierOrders.tenantId, tid),
+      sql`${carrierOrders.createdAt} >= ${new Date(from)}`,
+      sql`${carrierOrders.createdAt} < ${new Date(to)}`,
+    ];
+    if (operatorName) conds.push(eq(carrierOrders.operatorName, operatorName));
+    const orderRows = await db.select().from(carrierOrders).where(and(...conds)).orderBy(desc(carrierOrders.createdAt));
+    const names = await storeNameMap(tid);
+    const ordersOut = orderRows.map((o) => {
+      const est = yuan(o.commission);
+      const act = o.actualCommission == null ? null : yuan(o.actualCommission);
+      const diff = act == null ? null : round2(act - est);
+      return {
+        id: o.id,
+        order_no: o.orderNo,
+        operator_name: o.operatorName,
+        store_name: names.get(o.storeId) ?? '',
+        customer_name: o.customerName,
+        status: o.status,
+        est_commission: est,
+        actual_commission: act,
+        diff,
+        diff_rate_pct: act == null || est === 0 ? null : round2(((act - est) / est) * 100),
+        match_status: act == null ? '未匹配' : '已匹配',
+      };
+    });
+    const lineRows = await db
+      .select()
+      .from(carrierReconLines)
+      .where(and(eq(carrierReconLines.tenantId, tid), eq(carrierReconLines.status, 'no_order')))
+      .orderBy(desc(carrierReconLines.createdAt))
+      .limit(500);
+    const imports = await db
+      .select()
+      .from(carrierReconImports)
+      .where(and(eq(carrierReconImports.tenantId, tid), eq(carrierReconImports.month, month)))
+      .orderBy(desc(carrierReconImports.createdAt));
+    const impIds = new Set(imports.map((i) => i.id));
+    return res.json({
+      orders: ordersOut,
+      unmatched_lines: lineRows
+        .filter((l) => impIds.has(l.importId))
+        .map((l) => ({
+          id: l.id,
+          raw_order_no: l.rawOrderNo,
+          actual_commission: yuan(l.actualCommission),
+          created_at: iso(l.createdAt),
+        })),
+      imports: imports.map((i) => ({
+        id: i.id,
+        month: i.month,
+        operator_name: i.operatorName,
+        file_name: i.fileName,
+        total_rows: i.totalRows,
+        matched_rows: i.matchedRows,
+        unmatched_rows: i.unmatchedRows,
+        created_at: iso(i.createdAt),
+      })),
+    });
+  }),
+);
+
+carrierRouter.post(
+  '/link-carrier-recon-line',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const lineId = s(b.lineId, 64);
+    const orderId = s(b.orderId, 64);
+    if (!lineId || !orderId) fail('请选择未匹配行与要关联的业务单');
+    await db.transaction(async (tx) => {
+      const lines = await tx
+        .select()
+        .from(carrierReconLines)
+        .where(and(eq(carrierReconLines.id, lineId), eq(carrierReconLines.tenantId, tid)))
+        .limit(1);
+      if (!lines.length) fail('未匹配行不存在');
+      if (lines[0].status !== 'no_order') fail('该行已处理');
+      const ords = await tx
+        .select()
+        .from(carrierOrders)
+        .where(and(eq(carrierOrders.id, orderId), eq(carrierOrders.tenantId, tid)))
+        .limit(1);
+      if (!ords.length) fail('业务单不存在');
+      await tx
+        .update(carrierOrders)
+        .set({ actualCommission: String(yuan(lines[0].actualCommission)) })
+        .where(eq(carrierOrders.id, orderId));
+      await tx
+        .update(carrierReconLines)
+        .set({ status: 'matched', matchedOrderId: orderId, note: '人工关联' })
+        .where(eq(carrierReconLines.id, lineId));
+    });
+    return res.json({ ok: true });
+  }),
+);
+
+/* ---------------- 预存款台账（第十批） ---------------- */
+
+carrierRouter.get(
+  '/list-carrier-prepaid',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const flows = await db
+      .select()
+      .from(carrierPrepaidFlows)
+      .where(eq(carrierPrepaidFlows.tenantId, tid))
+      .orderBy(desc(carrierPrepaidFlows.createdAt))
+      .limit(500);
+    const names = await storeNameMap(tid);
+    const balMap = new Map<string, { operator_name: string; store_id: string; store_name: string; balance: number; total_recharge: number; total_deduct: number }>();
+    for (const f of [...flows].reverse()) {
+      const key = `${f.operatorName}|${f.storeId}`;
+      const g = balMap.get(key) ?? {
+        operator_name: f.operatorName,
+        store_id: f.storeId,
+        store_name: names.get(f.storeId) ?? '',
+        balance: 0,
+        total_recharge: 0,
+        total_deduct: 0,
+      };
+      if (f.kind === 'recharge') {
+        g.balance = round2(g.balance + num(f.amount));
+        g.total_recharge = round2(g.total_recharge + num(f.amount));
+      } else {
+        g.balance = round2(g.balance - num(f.amount));
+        g.total_deduct = round2(g.total_deduct + num(f.amount));
+      }
+      balMap.set(key, g);
+    }
+    return res.json({
+      balances: [...balMap.values()],
+      flows: flows.map((f) => ({
+        id: f.id,
+        operator_name: f.operatorName,
+        store_id: f.storeId,
+        store_name: names.get(f.storeId) ?? '',
+        kind: f.kind,
+        amount: yuan(f.amount),
+        note: f.note,
+        created_at: iso(f.createdAt),
+      })),
+    });
+  }),
+);
+
+carrierRouter.post(
+  '/add-carrier-prepaid-flow',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const b = req.body || {};
+    const operatorName = s(b.operatorName, 30);
+    if (!operatorName) fail('请选择运营商');
+    const storeId = qid(b.storeId);
+    if (!storeId) fail('请选择门店');
+    await requireStore(tid, storeId);
+    const kind = s(b.kind, 16);
+    if (kind !== 'recharge' && kind !== 'deduct') fail('流水类型不正确（充值/扣减）');
+    const amount = yuan(b.amountYuan);
+    if (!(amount > 0)) fail('金额必须大于 0');
+    if (kind === 'deduct') {
+      const flows = await db
+        .select()
+        .from(carrierPrepaidFlows)
+        .where(and(
+          eq(carrierPrepaidFlows.tenantId, tid),
+          eq(carrierPrepaidFlows.operatorName, operatorName),
+          eq(carrierPrepaidFlows.storeId, storeId),
+        ));
+      const balance = round2(flows.reduce((sum, f) => sum + (f.kind === 'recharge' ? num(f.amount) : -num(f.amount)), 0));
+      if (amount > balance) fail(`预存款余额不足：当前余额 ${balance} 元，本次扣减 ${amount} 元`);
+    }
+    const [row] = await db
+      .insert(carrierPrepaidFlows)
+      .values({ tenantId: tid, operatorName, storeId, kind, amount: String(amount), note: s(b.note, 200) })
+      .returning();
+    return res.json({ ok: true, id: row.id });
   }),
 );

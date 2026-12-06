@@ -1,8 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { apiRaw, fmtMoney } from '../api';
 import { Modal, useToast } from '../components/ui';
 import {
-  arrOf, num, qs, str, SubTabs, Stats, Tag, Tbl, todayStr, UploadPendingNote, yuanOf, type R,
+  arrOf, num, qs, str, SubTabs, Stats, Tag, Tbl, todayStr, yuanOf, type R,
 } from './modShared';
 
 function errMsg(e: unknown): string {

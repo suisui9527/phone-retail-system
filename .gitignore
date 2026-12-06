@@ -17,3 +17,6 @@ server/dist/
 Thumbs.db
 .idea/
 .vscode/
+
+# Uploaded files (server-local storage, never deploy/overwrite)
+uploads/
