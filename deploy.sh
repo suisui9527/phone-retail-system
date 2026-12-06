@@ -159,6 +159,7 @@ drizzle/0015_rent_rule_threshold_metric.sql
 drizzle/0016_batch16_coupon_product_restriction.sql
 drizzle/0017_batch17_store_avg_costs.sql
 drizzle/0018_batch18_cost_adjustments.sql
+drizzle/0019_batch19_serial_biz_status.sql
 drizzle/meta/0002_snapshot.json
 drizzle/meta/0003_snapshot.json
 drizzle/meta/0004_snapshot.json
@@ -176,6 +177,7 @@ drizzle/meta/0015_snapshot.json
 drizzle/meta/0016_snapshot.json
 drizzle/meta/0017_snapshot.json
 drizzle/meta/0018_snapshot.json
+drizzle/meta/0019_snapshot.json
 drizzle/meta/_journal.json
 package-lock.json
 package.json

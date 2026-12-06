@@ -658,6 +658,10 @@ export const api = {
     ),
   serialTrace: (serial: string) =>
     get<SerialTraceResult>(`/api/inventory/serial-trace?serial=${encodeURIComponent(serial)}`),
+  serialsByStatus: (status: string, storeId = '') =>
+    get<{ serials: Record<string, unknown>[] }>(
+      `/api/inventory/serials-by-status?status=${encodeURIComponent(status)}${storeId ? `&storeId=${encodeURIComponent(storeId)}` : ''}`,
+    ),
   checkSerials: (serials: string[]) =>
     post<{ existing: { serial: string; status: string }[] }>('/api/inventory/check-serials', { serials }),
 

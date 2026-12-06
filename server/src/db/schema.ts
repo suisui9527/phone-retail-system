@@ -173,13 +173,31 @@ export const serials = pgTable(
     storeId: uuid('store_id').notNull().references(() => stores.id),
     productId: uuid('product_id').notNull().references(() => products.id),
     serial: varchar('serial', { length: 255 }).notNull(),
-    status: varchar('status', { length: 32 }).default('in_stock').notNull(), // in_stock | sold
+    status: varchar('status', { length: 32 }).default('in_stock').notNull(), // in_stock | sold | missing | returned
+    // 业务状态细分（第十九批）：'' 无 | in_transit 在途（调拨/退库待确认） | returning 退货中（采购退货待确认）
+    // | aftersales 售后中（售后单未完结） | scrapped 已报损（盘点盘亏确认，与 status=missing 同步置位）。
+    // status 仍是库存账面状态（不改既有口径），biz_status 是叠加的业务态；有效状态标签见 common.serialStatusLabel。
+    bizStatus: varchar('biz_status', { length: 32 }).default('').notNull(),
     orderId: uuid('order_id'),
     purchaseId: uuid('purchase_id'),
     createdAt: createdAt(),
   },
   (t) => [unique('serials_tenant_serial_unique').on(t.tenantId, t.serial)],
 );
+
+/* 串码状态变更事件（第十九批）：biz_status 每次变更留一条，串码轨迹页合并展示。 */
+export const serialStatusEvents = pgTable('serial_status_events', {
+  id: id(),
+  tenantId: tenantId().references(() => tenants.id),
+  serialId: uuid('serial_id'),
+  serial: varchar('serial', { length: 255 }).notNull(),
+  fromLabel: varchar('from_label', { length: 32 }).default('').notNull(),
+  toLabel: varchar('to_label', { length: 32 }).default('').notNull(),
+  sourceType: varchar('source_type', { length: 32 }).default('').notNull(), // transfer|return_order|purchase_return|stocktake|aftersales
+  sourceId: uuid('source_id'),
+  remark: text('remark'),
+  createdAt: createdAt(),
+});
 
 export const purchases = pgTable('purchases', {
   id: id(),

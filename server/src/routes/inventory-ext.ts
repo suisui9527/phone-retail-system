@@ -27,13 +27,14 @@ import {
   safetyStockConfigs,
   safetyStockHistory,
   serials,
+  serialStatusEvents,
   stock,
   stockMovements,
   stores,
   tenantSettings,
   transferOrders,
 } from '../db/schema';
-import { fail, postFlow, tenant, wrap } from './common';
+import { fail, postFlow, serialStatusLabel, tenant, wrap } from './common';
 
 export const inventoryExtRouter = express.Router();
 inventoryExtRouter.use(requireAuth);
@@ -111,11 +112,50 @@ inventoryExtRouter.get(
     for (const m of marks) markBySerial.set(m.serialId, m.ruleId);
     const units = rows.map((r) => ({
       id: r.id, serial: r.serial, imei: r.serial, status: r.status,
+      biz_status: r.bizStatus ?? '', status_label: serialStatusLabel(r.status, r.bizStatus ?? ''),
       priority: markBySerial.has(r.id), priority_rule_id: markBySerial.get(r.id) ?? null,
       age_days: ageDaysOf(r.createdAt), created_at: iso(r.createdAt),
     }));
     units.sort((a, b) => Number(b.priority) - Number(a.priority) || b.age_days - a.age_days);
     return res.json({ imeis: units.map((u) => u.serial), units });
+  }),
+);
+
+/* ---------------- 按业务状态查串码（第十九批） ----------------
+ * status 入参为有效状态标签（在库/在途/退货中/售后中/已报损/已售出/已退供应商），
+ * 服务端按 serialStatusLabel 的映射反查 status/biz_status 组合；storeId 可选。 */
+inventoryExtRouter.get(
+  '/inventory/serials-by-status',
+  wrap(async (req, res) => {
+    const tid = tenant(req, res);
+    if (!tid) return;
+    const label = s(req.query.status);
+    const conds: any[] = [eq(serials.tenantId, tid)];
+    if (req.query.storeId) {
+      await needStore(tid, req.query.storeId);
+      conds.push(eq(serials.storeId, String(req.query.storeId)));
+    }
+    if (label === '在库') conds.push(eq(serials.status, 'in_stock'), eq(serials.bizStatus, ''));
+    else if (label === '在途') conds.push(eq(serials.bizStatus, 'in_transit'));
+    else if (label === '退货中') conds.push(eq(serials.bizStatus, 'returning'));
+    else if (label === '售后中') conds.push(eq(serials.bizStatus, 'aftersales'));
+    else if (label === '已报损') conds.push(or(eq(serials.bizStatus, 'scrapped'), eq(serials.status, 'missing'))!);
+    else if (label === '已售出') conds.push(eq(serials.status, 'sold'));
+    else if (label === '已退供应商') conds.push(eq(serials.status, 'returned'));
+    else if (label) fail(`不支持的状态筛选：${label}`);
+    const rows = await db.select().from(serials).where(and(...conds)).orderBy(desc(serials.createdAt)).limit(500);
+    const names = await storeNames(tid);
+    const prodMap = new Map((await db.select().from(products).where(eq(products.tenantId, tid))).map((p) => [p.id, p.name]));
+    return res.json({
+      serials: rows.map((r) => ({
+        id: r.id, serial: r.serial,
+        product_id: r.productId, product_name: prodMap.get(r.productId) ?? '',
+        store_id: r.storeId, store_name: names.get(r.storeId) ?? '',
+        status: r.status, biz_status: r.bizStatus ?? '',
+        status_label: serialStatusLabel(r.status, r.bizStatus ?? ''),
+        age_days: ageDaysOf(r.createdAt), created_at: iso(r.createdAt),
+      })),
+    });
   }),
 );
 
@@ -276,6 +316,23 @@ inventoryExtRouter.get(
       });
     }
 
+    // 业务状态变更事件（第十九批）：在途/退货中/售后中/已报损等状态流转并入轨迹
+    const statusEvents = await db
+      .select()
+      .from(serialStatusEvents)
+      .where(and(eq(serialStatusEvents.tenantId, tid), eq(serialStatusEvents.serial, serial)))
+      .orderBy(asc(serialStatusEvents.createdAt));
+    for (const se of statusEvents) {
+      events.push({
+        time: iso(se.createdAt),
+        ts: se.createdAt ? new Date(se.createdAt).getTime() : 0,
+        type: 'status',
+        store_name: '',
+        ref_label: '',
+        remark: [`状态变更：${se.fromLabel || '—'} → ${se.toLabel || '—'}`, se.remark ?? ''].filter(Boolean).join(' · '),
+      });
+    }
+
     events.sort((a, b) => a.ts - b.ts);
 
     return res.json({
@@ -287,7 +344,8 @@ inventoryExtRouter.get(
         store_id: rec.storeId,
         store_name: names.get(rec.storeId) ?? '',
         status: rec.status,
-        status_label: rec.status === 'sold' ? '已售出' : '在库',
+        biz_status: rec.bizStatus ?? '',
+        status_label: serialStatusLabel(rec.status, rec.bizStatus ?? ''),
         created_at: iso(rec.createdAt),
         purchase_id: rec.purchaseId ?? null,
         purchase_supplier: purchase ? purchase.supplier ?? '' : null,
@@ -930,7 +988,7 @@ async function traceSummary(tid: string, serial: string, names: Map<string, stri
     product_name: prodRows.length ? prodRows[0].name : '',
     store_name: names.get(rec.storeId) ?? '',
     status: rec.status,
-    status_label: rec.status === 'sold' ? '已售出' : rec.status === 'missing' ? '盘点缺失' : '在库',
+    status_label: serialStatusLabel(rec.status, rec.bizStatus ?? ''),
     created_at: iso(rec.createdAt),
     purchase_supplier: purchaseSupplier,
     purchase_at: purchaseAt,

@@ -46,6 +46,7 @@ import {
   num,
   postFlow,
   round2,
+  setSerialBizStatus,
   sql,
   tenant,
   wrap,
@@ -362,6 +363,10 @@ aftersalesRouter.post('/create-after-sales-order', wrap(async (req, res) => {
     exchangeDiff: String(yuan(b.exchangeDiffYuan)),
     status: 'pending_check', note: s(b.note),
   }).returning();
+  // 接件未完结期间串码置「售后中」（第十九批；串码未在本系统建档时自动跳过）
+  if (row.imei) {
+    await setSerialBizStatus(db, tid, row.imei, 'aftersales', { sourceType: 'aftersales', sourceId: row.id, remark: `售后单 ${row.orderNo} 接件` });
+  }
   return res.status(201).json({ id: row.id, order_no: row.orderNo, suggested_refund_cents: suggestedRefund });
 }));
 
@@ -419,6 +424,17 @@ aftersalesRouter.post('/set-after-sales-status', wrap(async (req, res) => {
       }
     } else {
       await tx.update(asOrders).set({ status }).where(eq(asOrders.id, order.id));
+    }
+    // 售后完结/取消后清除「售后中」（第十九批）：同一串码还有其他未完结售后单时保持
+    if ((status === 'done' || status === 'cancelled') && order.imei) {
+      const others = await tx
+        .select()
+        .from(asOrders)
+        .where(and(eq(asOrders.tenantId, tid), eq(asOrders.imei, order.imei)));
+      const stillOpen = others.some((o) => o.id !== order.id && o.status !== 'done' && o.status !== 'cancelled');
+      if (!stillOpen) {
+        await setSerialBizStatus(tx, tid, order.imei, '', { sourceType: 'aftersales', sourceId: order.id, remark: `售后单 ${order.orderNo} ${status === 'done' ? '已完成' : '已取消'}` });
+      }
     }
   });
   return res.json({ ok: true });

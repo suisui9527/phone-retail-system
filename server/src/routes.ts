@@ -55,6 +55,7 @@ import {
   returnOrders,
   roles,
   serials,
+  serialStatusEvents,
   stocktakeItems,
   stocktakeOrders,
   staff,
@@ -73,6 +74,7 @@ import {
   fail,
   normalizeSerial,
   postFlow,
+  setSerialBizStatus,
   writeOpLog,
 } from './routes/common';
 import {
@@ -2027,6 +2029,12 @@ router.post(
         note: remark || '',
       })
       .returning();
+    // 待确认期间串码置「在途」（第十九批）：账面仍在调出店，业务态锁定待确认
+    if (pr[0].serialManaged) {
+      for (const s of ss) {
+        await setSerialBizStatus(db, tid, s, 'in_transit', { sourceType: 'transfer', sourceId: row.id, remark: `调拨单 ${no} 待确认` });
+      }
+    }
     const [out] = await transferOrderOutList(tid, [row], req);
     return res.status(201).json({ ok: true, transfer_order: out });
   }),
@@ -2099,6 +2107,9 @@ router.post(
         .update(transferOrders)
         .set({ status: 'confirmed', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
         .where(eq(transferOrders.id, o.id));
+      for (const s of serialList) {
+        await setSerialBizStatus(tx, tid, s, '', { sourceType: 'transfer', sourceId: o.id, remark: `调拨单 ${o.transferNo} 已确认到店` });
+      }
     });
     return res.json({ ok: true });
   }),
@@ -2118,6 +2129,9 @@ router.post(
       .update(transferOrders)
       .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
       .where(eq(transferOrders.id, o.id));
+    for (const s of parseSerialList(o.serials)) {
+      await setSerialBizStatus(db, tid, s, '', { sourceType: 'transfer', sourceId: o.id, remark: `调拨单 ${o.transferNo} 已驳回` });
+    }
     return res.json({ ok: true });
   }),
 );
@@ -2136,6 +2150,9 @@ router.post(
       .update(transferOrders)
       .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
       .where(eq(transferOrders.id, o.id));
+    for (const s of parseSerialList(o.serials)) {
+      await setSerialBizStatus(db, tid, s, '', { sourceType: 'transfer', sourceId: o.id, remark: `调拨单 ${o.transferNo} 已撤销` });
+    }
     return res.json({ ok: true });
   }),
 );
@@ -2232,6 +2249,11 @@ router.post(
         note: remark || '',
       })
       .returning();
+    if (pr[0].serialManaged) {
+      for (const s of ss) {
+        await setSerialBizStatus(db, tid, s, 'in_transit', { sourceType: 'return_order', sourceId: row.id, remark: `退库单 ${no} 待确认` });
+      }
+    }
     const [out] = await returnOrderOutList(tid, [row], req);
     return res.status(201).json({ ok: true, return_order: out });
   }),
@@ -2296,6 +2318,9 @@ router.post(
         .update(returnOrders)
         .set({ status: 'confirmed', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
         .where(eq(returnOrders.id, o.id));
+      for (const s of serialList) {
+        await setSerialBizStatus(tx, tid, s, '', { sourceType: 'return_order', sourceId: o.id, remark: `退库单 ${o.returnNo} 已确认入总仓` });
+      }
     });
     return res.json({ ok: true });
   }),
@@ -2315,6 +2340,9 @@ router.post(
       .update(returnOrders)
       .set({ status: 'rejected', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
       .where(eq(returnOrders.id, o.id));
+    for (const s of parseSerialList(o.serials)) {
+      await setSerialBizStatus(db, tid, s, '', { sourceType: 'return_order', sourceId: o.id, remark: `退库单 ${o.returnNo} 已驳回` });
+    }
     return res.json({ ok: true });
   }),
 );
@@ -2333,6 +2361,9 @@ router.post(
       .update(returnOrders)
       .set({ status: 'cancelled', confirmedBy: req.user!.accountId, confirmedAt: new Date() })
       .where(eq(returnOrders.id, o.id));
+    for (const s of parseSerialList(o.serials)) {
+      await setSerialBizStatus(db, tid, s, '', { sourceType: 'return_order', sourceId: o.id, remark: `退库单 ${o.returnNo} 已撤销` });
+    }
     return res.json({ ok: true });
   }),
 );
@@ -2485,6 +2516,9 @@ router.post(
           costPrice: String(it.costPrice),
           serials: JSON.stringify(it.serials),
         });
+        for (const s of it.serials) {
+          await setSerialBizStatus(tx, tid, s, 'returning', { sourceType: 'purchase_return', sourceId: r.id, remark: `采购退货单 ${no} 待确认` });
+        }
       }
       return r;
     });
@@ -2532,7 +2566,13 @@ router.post(
               .where(and(eq(serials.tenantId, tid), eq(serials.serial, s), eq(serials.status, 'in_stock'), eq(serials.storeId, doc.storeId)))
               .limit(1);
             if (!row.length) throw Object.assign(new Error(`串号 ${s} 已不在出库门店库存中，无法执行退货`), { status: 400 });
-            await tx.update(serials).set({ status: 'returned' }).where(eq(serials.id, row[0].id));
+            await tx.update(serials).set({ status: 'returned', bizStatus: '' }).where(eq(serials.id, row[0].id));
+            await tx.insert(serialStatusEvents).values({
+              tenantId: tid, serialId: row[0].id, serial: s,
+              fromLabel: '退货中', toLabel: '已退供应商',
+              sourceType: 'purchase_return', sourceId: doc.id,
+              remark: `采购退货单 ${doc.returnNo} 已执行，退回供应商`,
+            });
             await tx.insert(stockMovements).values({ tenantId: tid, storeId: doc.storeId, productId: it.productId, type: 'purchase_return', qtyChange: -1, serial: s, refId: doc.id, remark: `退供应商${doc.supplier ? `：${doc.supplier}` : ''}` });
           }
           await adjustStock(tx, tid, doc.storeId, it.productId, -ss.length);
@@ -2578,6 +2618,12 @@ router.post(
     if (!rows.length) return err(res, 404, '采购退货单不存在');
     if (rows[0].status !== 'pending') return err(res, 400, '只有待确认的采购退货单可以撤销');
     await db.update(purchaseReturns).set({ status: 'cancelled' }).where(eq(purchaseReturns.id, rows[0].id));
+    const cancelItems = await db.select().from(purchaseReturnItems).where(eq(purchaseReturnItems.returnId, rows[0].id));
+    for (const it of cancelItems) {
+      for (const s of parseSerialList(it.serials)) {
+        await setSerialBizStatus(db, tid, s, '', { sourceType: 'purchase_return', sourceId: rows[0].id, remark: `采购退货单 ${rows[0].returnNo} 已撤销` });
+      }
+    }
     return res.json({ ok: true });
   }),
 );
@@ -2810,8 +2856,15 @@ router.post(
           for (const ms of missing) {
             await tx
               .update(serials)
-              .set({ status: 'missing' })
+              .set({ status: 'missing', bizStatus: 'scrapped' })
               .where(and(eq(serials.tenantId, tid), eq(serials.serial, ms)));
+            const msRow = await tx.select().from(serials).where(and(eq(serials.tenantId, tid), eq(serials.serial, ms))).limit(1);
+            await tx.insert(serialStatusEvents).values({
+              tenantId: tid, serialId: msRow.length ? msRow[0].id : null, serial: ms,
+              fromLabel: '在库', toLabel: '已报损',
+              sourceType: 'stocktake', sourceId: o.id,
+              remark: `盘点单 ${o.stocktakeNo} 确认盘亏`,
+            });
             await tx.insert(stockMovements).values({
               tenantId: tid, storeId: o.storeId, productId: it.productId, type: 'stocktake',
               qtyChange: -1, serial: ms, refId: o.id, remark: `盘点缺失 ${o.stocktakeNo}`,

@@ -8,7 +8,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import express, { Request, Response } from 'express';
 import { err, num, requireTenant, round2 } from '../auth';
 import { db } from '../db';
-import { opLogs, serials, stores } from '../db/schema';
+import { opLogs, serials, serialStatusEvents, stores } from '../db/schema';
 
 export { and, desc, eq, gte, inArray, lte, sql };
 export { db, err, num, round2 };
@@ -346,6 +346,54 @@ export async function ensureDefaultAccount(tx: any, tenantId: string): Promise<{
     .returning();
   if (!created) fail('默认资金账户创建失败，请重试');
   return { id: created.id };
+}
+
+/* ---------------- 串码业务状态（第十九批） ---------------- */
+
+/** 串码有效状态标签：账面 status + 业务态 biz_status 合成（映射关系以此为准）。
+ *  已报损：biz=scrapped 或 status=missing（盘点盘亏）；已退供应商：status=returned；
+ *  售后中：biz=aftersales（在库/已售均可）；在途：biz=in_transit（调拨/退库待确认）；
+ *  退货中：biz=returning（采购退货待确认）；已售出：status=sold；在库：其余。 */
+export function serialStatusLabel(status: string, bizStatus: string): string {
+  if (bizStatus === 'scrapped' || status === 'missing') return '已报损';
+  if (status === 'returned') return '已退供应商';
+  if (bizStatus === 'aftersales') return '售后中';
+  if (bizStatus === 'in_transit') return '在途';
+  if (bizStatus === 'returning') return '退货中';
+  if (status === 'sold') return '已售出';
+  return '在库';
+}
+
+/** 置串码业务状态：与现值不同才更新 serials.biz_status 并写一条状态事件（串码轨迹可查）。
+ *  q 可为 db 或事务；找不到串码档案时静默跳过（售后单的串码可能未在本系统建档）。 */
+export async function setSerialBizStatus(
+  q: any,
+  tid: string,
+  serialText: string,
+  next: string,
+  opts: { sourceType?: string; sourceId?: string | null; remark?: string | null } = {},
+): Promise<void> {
+  if (!serialText) return;
+  const rows = await q
+    .select()
+    .from(serials)
+    .where(and(eq(serials.tenantId, tid), eq(serials.serial, serialText)))
+    .limit(1);
+  if (!rows.length) return;
+  const rec = rows[0];
+  const cur = rec.bizStatus ?? '';
+  if (cur === next) return;
+  await q.update(serials).set({ bizStatus: next }).where(eq(serials.id, rec.id));
+  await q.insert(serialStatusEvents).values({
+    tenantId: tid,
+    serialId: rec.id,
+    serial: rec.serial,
+    fromLabel: serialStatusLabel(rec.status, cur),
+    toLabel: serialStatusLabel(rec.status, next),
+    sourceType: opts.sourceType ?? '',
+    sourceId: opts.sourceId ?? null,
+    remark: opts.remark ?? null,
+  });
 }
 
 /* ---------------- 操作日志（第十一批） ---------------- */

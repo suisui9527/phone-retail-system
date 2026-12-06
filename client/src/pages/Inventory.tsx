@@ -1902,6 +1902,26 @@ function SerialTraceTab() {
   const [error, setError] = useState('');
   const [result, setResult] = useState<SerialTraceResult | null>(null);
   const [batch, setBatch] = useState<Record<string, unknown>[] | null>(null);
+  const [statusFilter, setStatusFilter] = useState('');
+  const [statusRows, setStatusRows] = useState<Record<string, unknown>[] | null>(null);
+  const [statusLoading, setStatusLoading] = useState(false);
+
+  const queryByStatus = async (label: string) => {
+    setStatusFilter(label);
+    if (!label) {
+      setStatusRows(null);
+      return;
+    }
+    setStatusLoading(true);
+    try {
+      const r = await api.serialsByStatus(label);
+      setStatusRows(r.serials || []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '按状态查询失败');
+    } finally {
+      setStatusLoading(false);
+    }
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1948,7 +1968,37 @@ function SerialTraceTab() {
         <button className="btn btn-red" type="submit" disabled={loading}>
           {loading ? '查询中…' : '查询'}
         </button>
+        <select className="input" value={statusFilter} onChange={(e) => void queryByStatus(e.target.value)} title="按业务状态筛选串码">
+          <option value="">按状态筛选串码…</option>
+          {['在库', '在途', '退货中', '售后中', '已报损', '已售出', '已退供应商'].map((x) => (
+            <option key={x} value={x}>{x}</option>
+          ))}
+        </select>
       </form>
+
+      {statusRows && (
+        <div className="table-wrap" style={{ marginBottom: 12 }}>
+          <table className="tbl">
+            <thead>
+              <tr><th>串码</th><th>商品</th><th>门店</th><th>状态</th><th>库龄（天）</th></tr>
+            </thead>
+            <tbody>
+              {statusRows.map((r) => (
+                <tr key={String(r.id)}>
+                  <td className="bold">{String(r.serial || '')}</td>
+                  <td>{String(r.product_name || '')}</td>
+                  <td>{String(r.store_name || '')}</td>
+                  <td>{String(r.status_label || '')}</td>
+                  <td>{String(r.age_days ?? '')}</td>
+                </tr>
+              ))}
+              {!statusRows.length && (
+                <tr><td colSpan={5}>{statusLoading ? '查询中…' : `没有「${statusFilter}」状态的串码`}</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {error && <div className="error-box">{error}</div>}
       {!error && !result && !batch && !loading && <Empty text="输入任意一台机的串码，就能看到它从入库到售出、售后的全程轨迹；批量粘贴多个串码可一次看摘要。" />}
