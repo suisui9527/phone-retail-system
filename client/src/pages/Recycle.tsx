@@ -9,6 +9,13 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : '操作失败';
 }
 
+/** 全系统统一串码校验：去空白后恰好 15 位纯数字；合格返回空串，不合格返回中文提示（指明串码）。 */
+function serialError(raw: string): string {
+  const v = raw.replace(/\s+/g, '');
+  if (!v) return '请填写串号 IMEI';
+  return /^\d{15}$/.test(v) ? '' : `串码 ${v} 不合格：手机串码必须是 15 位纯数字`;
+}
+
 const ORDER_STATUS: Record<string, string> = {
   pending: '待检测', recycled: '已回收', cancelled: '已取消', resold: '已转售',
 };
@@ -171,6 +178,11 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
       setError('请填写品牌与型号');
       return;
     }
+    const se = serialError(imei);
+    if (se) {
+      setError(se);
+      return;
+    }
     const n = Number(price);
     if (!Number.isFinite(n) || n <= 0) {
       setError('请输入大于 0 的回收价');
@@ -180,7 +192,7 @@ function OrderForm(props: { storeId: string; onClose: () => void; onSaved: () =>
     setError('');
     try {
       await apiRaw.post('/api/recycle/create-recycle-order', {
-        storeId, brand: brand.trim(), model: model.trim(), imei: imei.trim() || undefined,
+        storeId, brand: brand.trim(), model: model.trim(), imei: imei.replace(/\s+/g, ''),
         grade: grade.trim() || undefined, priceYuan: n,
         customerName: customerName.trim() || undefined, customerPhone: customerPhone.trim() || undefined,
         note: note.trim() || undefined,
@@ -775,6 +787,11 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
       setError('请填写旧机型号与串号');
       return;
     }
+    const se = serialError(oldImei);
+    if (se) {
+      setError(se.replace('串号', '旧机串号'));
+      return;
+    }
     if (!Number.isFinite(t) || t < 0) {
       setError('请输入旧机抵扣额');
       return;
@@ -784,7 +801,7 @@ function TradeInForm(props: { storeId: string; onClose: () => void; onSaved: () 
     try {
       await apiRaw.post('/api/recycle/create-trade-in-order', {
         storeId, payMethod, oldBrand: oldBrand.trim() || undefined, oldModel: oldModel.trim(),
-        oldImei: oldImei.trim(), tradeInYuan: t,
+        oldImei: oldImei.replace(/\s+/g, ''), tradeInYuan: t,
         customerName: customerName.trim() || undefined,
         items: [{ productId, qty: 1, price: p }],
       });
@@ -961,12 +978,17 @@ function PurchaseForm(props: { storeId: string; onClose: () => void; onSaved: ()
       setError('请填写品牌、型号、串号与单台收购价');
       return;
     }
+    const se = serialError(imei);
+    if (se) {
+      setError(se);
+      return;
+    }
     setBusy(true);
     setError('');
     try {
       await apiRaw.post('/api/recycle/create-recycle-purchase', {
         storeId, supplier: supplier.trim(),
-        items: [{ brand: brand.trim(), model: model.trim(), imei: imei.trim(), priceYuan: n }],
+        items: [{ brand: brand.trim(), model: model.trim(), imei: imei.replace(/\s+/g, ''), priceYuan: n }],
         ...(paid ? { paidYuan: Number(paid) } : {}),
       });
       props.onSaved();

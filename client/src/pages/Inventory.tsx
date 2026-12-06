@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import api, {
   asArray,
   fmtMoney,
+  type AuthUser,
   type Movement,
   type Product,
   type Purchase,
@@ -52,7 +53,7 @@ export default function InventoryPage(props: {
 
       {tab === 'stock' && <StockTab storeId={storeId} concreteStoreId={concreteStoreId} toast={toast} />}
       {tab === 'purchase' && (
-        <PurchaseTab storeId={concreteStoreId} storeName={concreteStore?.name || ''} toast={toast} />
+        <PurchaseTab storeId={concreteStoreId} stores={stores} toast={toast} />
       )}
       {tab === 'transfer' && (
         <TransferTab stores={stores} fromStoreId={concreteStoreId} toast={toast} />
@@ -207,18 +208,71 @@ interface PurchaseRow {
   serials: string[];
 }
 
-function PurchaseTab(props: { storeId: string; storeName: string; toast: (m: string) => void }) {
+function PurchaseTab(props: { storeId: string; stores: Store[]; toast: (m: string) => void }) {
   const [mode, setMode] = useState<'normal' | 'batch'>('normal');
+  const [auth, setAuth] = useState<AuthUser | null>(null);
+  const [selStoreId, setSelStoreId] = useState(props.storeId);
+  const touchedRef = useRef(false);
+
+  useEffect(() => {
+    api
+      .authState()
+      .then((s) => setAuth(s.user || null))
+      .catch(() => setAuth(null));
+  }, []);
+
+  // 可选门店范围：商户管理员 = 全部门店；门店账号 = 本店 + 额外授权门店（第七批字段，未下发时只有本店）
+  const options = useMemo(() => {
+    if (auth?.role === 'store_admin') {
+      const extra = ((auth as unknown as { extraStoreIds?: string[] }).extraStoreIds || []) as string[];
+      const allowed = new Set<string>([auth.storeId || '', ...extra].filter(Boolean));
+      const scoped = props.stores.filter((s) => allowed.has(s.id));
+      if (scoped.length) return scoped;
+      return props.stores.filter((s) => s.id === props.storeId);
+    }
+    return props.stores;
+  }, [auth, props.stores, props.storeId]);
+
+  // 默认跟随页面顶部门店切换器；用户在表单里手动改选后不再被切换器覆盖
+  useEffect(() => {
+    if (touchedRef.current) return;
+    if (options.some((o) => o.id === props.storeId)) setSelStoreId(props.storeId);
+    else if (options.length) setSelStoreId(options[0].id);
+  }, [options, props.storeId]);
+
+  const selStore = options.find((s) => s.id === selStoreId) || props.stores.find((s) => s.id === selStoreId);
+  const effectiveStoreId = selStore?.id || selStoreId;
+
   return (
     <div>
+      <div className="form-grid" style={{ marginBottom: 12 }}>
+        <div className="field">
+          <label htmlFor="pur-store">入库门店（本单落库门店，可逐单改选）</label>
+          <select
+            id="pur-store"
+            className="select"
+            value={effectiveStoreId}
+            onChange={(e) => {
+              touchedRef.current = true;
+              setSelStoreId(e.target.value);
+            }}
+          >
+            {options.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
       <div className="tabs" style={{ marginBottom: 14 }}>
         <button type="button" className={mode === 'normal' ? 'active' : ''} onClick={() => setMode('normal')}>普通入库</button>
         <button type="button" className={mode === 'batch' ? 'active' : ''} onClick={() => setMode('batch')}>批量入库</button>
       </div>
       {mode === 'normal' ? (
-        <NormalPurchaseTab storeId={props.storeId} storeName={props.storeName} toast={props.toast} />
+        <NormalPurchaseTab storeId={effectiveStoreId} storeName={selStore?.name || ''} toast={props.toast} />
       ) : (
-        <BatchPurchase storeId={props.storeId} storeName={props.storeName} toast={props.toast} />
+        <BatchPurchase storeId={effectiveStoreId} storeName={selStore?.name || ''} toast={props.toast} />
       )}
     </div>
   );

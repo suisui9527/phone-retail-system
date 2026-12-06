@@ -225,9 +225,10 @@ recycleRouter.post('/create-recycle-order', wrap(async (req, res) => {
   const storeId = s(b.storeId);
   await requireStore(tid, storeId);
   const model = s(b.model);
-  const imei = s(b.imei);
+  const imei = normalizeSerial(b.imei);
   if (!model) return err(res, 400, '请填写型号');
   if (!imei) return err(res, 400, '请填写串号 IMEI');
+  assertSerialFormat([imei]); // 全系统统一：串码恰好 15 位纯数字（回收新录入同样受管）
   const price = yuan(b.priceYuan);
   if (price < 0) return err(res, 400, '回收价不正确');
   await assertImeiNotInRecycleStock(tid, imei);
@@ -642,13 +643,15 @@ recycleRouter.post('/create-recycle-purchase', wrap(async (req, res) => {
   await requireStore(tid, storeId);
   const items: any[] = Array.isArray(b.items) ? b.items : [];
   if (!items.length) return err(res, 400, '采购单至少要有一台机器');
-  const imeis = items.map((i) => s(i.imei));
+  const imeis = items.map((i) => normalizeSerial(i.imei));
+  if (imeis.some((v) => !v)) return err(res, 400, '请填写串号 IMEI');
+  assertSerialFormat(imeis); // 全系统统一：串码恰好 15 位纯数字
   if (new Set(imeis).size !== imeis.length) return err(res, 400, '采购单里的串号有重复');
-  for (const it of items) {
+  for (let idx = 0; idx < items.length; idx++) {
+    const it = items[idx];
     if (!s(it.model)) return err(res, 400, '请填写型号');
-    if (!s(it.imei)) return err(res, 400, '请填写串号 IMEI');
     if (yuan(it.priceYuan) < 0) return err(res, 400, '收购价不正确');
-    await assertImeiNotInRecycleStock(tid, s(it.imei));
+    await assertImeiNotInRecycleStock(tid, imeis[idx]);
   }
   const totalCost = round2(items.reduce((a, i) => a + yuan(i.priceYuan), 0));
   const paid = b.paidYuan == null ? totalCost : Math.min(yuan(b.paidYuan), totalCost);
@@ -660,11 +663,12 @@ recycleRouter.post('/create-recycle-purchase', wrap(async (req, res) => {
       dueDate: s(b.dueDate), note: s(b.note),
     }).returning();
     if (!purchase) fail('回收采购失败，请重试', 500);
-    for (const item of items) {
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
       const price = yuan(item.priceYuan);
       const [order] = await tx.insert(recycleOrders).values({
         tenantId: tid, storeId, orderNo: docNo('HS'),
-        brand: s(item.brand), model: s(item.model), imei: s(item.imei), grade: s(item.grade),
+        brand: s(item.brand), model: s(item.model), imei: imeis[idx], grade: s(item.grade),
         inspection: '[]', price: String(price),
         customerName: s(b.supplier), customerPhone: '',
         accountId: b.accountId ? s(b.accountId) : null,
@@ -673,7 +677,7 @@ recycleRouter.post('/create-recycle-purchase', wrap(async (req, res) => {
       if (!order) fail('回收采购失败，请重试', 500);
       await tx.insert(recycleStock).values({
         tenantId: tid, storeId, recycleOrderId: order.id,
-        brand: s(item.brand), model: s(item.model), imei: s(item.imei), grade: s(item.grade),
+        brand: s(item.brand), model: s(item.model), imei: imeis[idx], grade: s(item.grade),
         cost: String(price), value: String(price), status: 'in_stock',
       });
     }
@@ -825,9 +829,10 @@ recycleRouter.post('/create-trade-in-order', wrap(async (req, res) => {
   const items: any[] = Array.isArray(b.items) ? b.items : [];
   if (!items.length) return err(res, 400, '请先选新机');
   const oldModel = s(b.oldModel);
-  const oldImei = s(b.oldImei);
+  const oldImei = normalizeSerial(b.oldImei);
   if (!oldModel) return err(res, 400, '请填写旧机型号');
   if (!oldImei) return err(res, 400, '请填写旧机串号');
+  assertSerialFormat([oldImei]); // 全系统统一：串码恰好 15 位纯数字（旧机进入回收库存同样受管）
   const tradeInYuan = yuan(b.tradeInYuan);
   if (tradeInYuan < 0) return err(res, 400, '旧机抵扣金额不正确');
   await assertImeiNotInRecycleStock(tid, oldImei);
