@@ -58,6 +58,7 @@ import {
   stocktakeOrders,
   staff,
   stock,
+  storeAvgCosts,
   stockMovements,
   stores,
   tenants,
@@ -1352,9 +1353,59 @@ async function adjustStock(tx: any, tid: string, storeId: string, productId: str
   return next;
 }
 
+/* 移动加权平均成本（第十七批）：门店级，维护在 store_avg_costs。
+ * 带成本入库后调用（须在 adjustStock 之后，库存数已是入库后数量）：
+ *   新均价 = (旧均价×旧库存 + 入库单价×入库数量) ÷ 入库后库存；旧库存 ≤ 0 时直接取入库单价。
+ * 无均价行时以商品当前成本价作为旧均价兜底（存量已由迁移 0017 播种，正常不触发）。
+ * 出库类变动（销售、采购退货、盘亏）不改均价；调拨入库按调出店均价加权（见 executeTransfer）；
+ * 销售退货回库按退回行结转成本加权（见退货接口）；盘盈按当前均价入账（均价不变）。 */
+async function bumpAvgCost(tx: any, tid: string, storeId: string, productId: string, qtyIn: number, unitCost: number) {
+  if (!Number.isFinite(qtyIn) || qtyIn <= 0) return;
+  const st = await tx
+    .select()
+    .from(stock)
+    .where(and(eq(stock.storeId, storeId), eq(stock.productId, productId)))
+    .limit(1);
+  const newQty = st.length ? st[0].qty : qtyIn;
+  const oldQty = newQty - qtyIn;
+  const rows = await tx
+    .select()
+    .from(storeAvgCosts)
+    .where(and(eq(storeAvgCosts.storeId, storeId), eq(storeAvgCosts.productId, productId)))
+    .limit(1);
+  let oldAvg: number;
+  if (rows.length) {
+    oldAvg = num(rows[0].avgCost);
+  } else {
+    const prod = await tx.select().from(products).where(eq(products.id, productId)).limit(1);
+    oldAvg = num(prod[0]?.costPrice);
+  }
+  const next = oldQty <= 0 ? round4(unitCost) : round4((oldAvg * oldQty + unitCost * qtyIn) / newQty);
+  if (rows.length) {
+    await tx.update(storeAvgCosts).set({ avgCost: String(next), updatedAt: new Date() }).where(eq(storeAvgCosts.id, rows[0].id));
+  } else {
+    await tx.insert(storeAvgCosts).values({ tenantId: tid, storeId, productId, avgCost: String(next) });
+  }
+}
+
+/** 读门店移动加权平均成本；无记录返回 null（调用方走原回退链）。 */
+async function getAvgCost(tx: any, storeId: string, productId: string): Promise<number | null> {
+  const rows = await tx
+    .select()
+    .from(storeAvgCosts)
+    .where(and(eq(storeAvgCosts.storeId, storeId), eq(storeAvgCosts.productId, productId)))
+    .limit(1);
+  return rows.length ? num(rows[0].avgCost) : null;
+}
+
+function round4(n: number): number {
+  return Math.round((n + Number.EPSILON) * 10000) / 10000;
+}
+
 /* 成本结转（第五批）：算一行商品的实际成本合计（元）。
- * 串码机逐台取该串码入库批次（purchase_items）的成本；非串码机取该商品最近入库批次成本
- * （同店优先，其次全商户最近一批）；查不到采购记录时回退商品当前成本价。
+ * 串码机逐台取该串码入库批次（purchase_items）的成本；非串码机第十七批起改取门店
+ * 移动加权平均成本（store_avg_costs），无均价记录时回退最近入库批次成本
+ * （同店优先，其次全商户最近一批），再查不到回退商品当前成本价。
  * 结账时写入 order_items.cost_total 快照，报表毛利读快照，不再用当前价回算历史。 */
 async function lineCostSnapshot(
   tx: any,
@@ -1387,6 +1438,8 @@ async function lineCostSnapshot(
     }
     return sum;
   }
+  const avg = await getAvgCost(tx, storeId, productId);
+  if (avg != null) return round2(avg * qty);
   const latestBatch = async (sameStore: boolean): Promise<number | null> => {
     const conds = [eq(purchases.tenantId, tid), eq(purchaseItems.productId, productId)];
     if (sameStore) conds.push(eq(purchases.storeId, storeId));
@@ -1514,6 +1567,7 @@ async function executePurchaseInbound(tx: any, tid: string, pur: any, items: any
       serials: JSON.stringify(ss),
     });
     await adjustStock(tx, tid, pur.storeId, it.productId, it.qty);
+    await bumpAvgCost(tx, tid, pur.storeId, it.productId, it.qty, num(it.costPrice));
     for (const s of ss) {
       await tx.insert(serials).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, serial: s, status: 'in_stock', purchaseId: pur.id });
       await tx.insert(stockMovements).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, type: 'purchase', qtyChange: 1, serial: s, refId: pur.id, remark: null });
@@ -1638,6 +1692,7 @@ router.post(
       for (const it of items) {
         const ss: string[] = Array.isArray(it.serials) ? it.serials : [];
         await adjustStock(tx, tid, pur.storeId, it.productId, it.qty);
+        await bumpAvgCost(tx, tid, pur.storeId, it.productId, it.qty, num(it.costPrice));
         for (const s of ss) {
           await tx.insert(serials).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, serial: s, status: 'in_stock', purchaseId: pur.id });
           await tx.insert(stockMovements).values({ tenantId: tid, storeId: pur.storeId, productId: it.productId, type: 'purchase', qtyChange: 1, serial: s, refId: pur.id, remark: null });
@@ -1852,6 +1907,11 @@ async function executeTransfer(
     await adjustStock(tx, tid, o.toStoreId, o.productId, o.qty);
     await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.fromStoreId, productId: o.productId, type: 'transfer_out', qtyChange: -o.qty, serial: null, refId: o.refId, remark: null });
     await tx.insert(stockMovements).values({ tenantId: tid, storeId: o.toStoreId, productId: o.productId, type: 'transfer_in', qtyChange: o.qty, serial: null, refId: o.refId, remark: null });
+  }
+  // 调入店均价按调出店均价加权（第十七批）：全商户成本池不因调拨失真；调出店均价不变。
+  const srcAvg = await getAvgCost(tx, o.fromStoreId, o.productId);
+  if (srcAvg != null) {
+    await bumpAvgCost(tx, tid, o.toStoreId, o.productId, o.serialManaged ? o.serialList.length : o.qty, srcAvg);
   }
 }
 
@@ -3459,6 +3519,10 @@ router.post(
           assessCostTotal: String(retAssess),
         });
         await adjustStock(tx, tid, o.storeId, l.item.productId, l.qty);
+        // 退货回库按退回行结转成本加权回均价（第十七批，仅非串码行）
+        if (!l.serials.length && l.qty > 0) {
+          await bumpAvgCost(tx, tid, o.storeId, l.item.productId, l.qty, round4(retCost / l.qty));
+        }
         if (l.serials.length) {
           for (const s of l.serials) {
             await tx

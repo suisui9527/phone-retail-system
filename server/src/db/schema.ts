@@ -124,6 +124,23 @@ export const stock = pgTable(
   (t) => [unique('stock_store_product_unique').on(t.storeId, t.productId)],
 );
 
+/* 门店级移动加权平均成本（第十七批）：非串码商品按门店维护。
+ * 采购入库时按 (旧均价×旧库存 + 入库单价×入库数量) ÷ 入库后库存 更新；
+ * 结账成本快照的非串码行改取此均价（串码行仍逐台取入库批次成本）。
+ * 迁移 0017 用「同店最近批次 → 全商户最近批次 → 商品成本价」给存量库存播种。 */
+export const storeAvgCosts = pgTable(
+  'store_avg_costs',
+  {
+    id: id(),
+    tenantId: tenantId().references(() => tenants.id),
+    storeId: uuid('store_id').notNull().references(() => stores.id),
+    productId: uuid('product_id').notNull().references(() => products.id),
+    avgCost: numeric('avg_cost', { precision: 14, scale: 4 }).default('0').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [unique('store_avg_costs_store_product_unique').on(t.storeId, t.productId)],
+);
+
 export const serials = pgTable(
   'serials',
   {

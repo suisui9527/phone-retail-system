@@ -119,6 +119,13 @@
       "when": 1796554328641,
       "tag": "0016_batch16_coupon_product_restriction",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796554968584,
+      "tag": "0017_batch17_store_avg_costs",
+      "breakpoints": true
     }
   ],
   "version": "7"

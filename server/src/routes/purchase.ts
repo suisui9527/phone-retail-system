@@ -28,6 +28,7 @@ import {
   serials,
   stock,
   stockMovements,
+  storeAvgCosts,
   stores,
 } from '../db/schema';
 import {
@@ -118,6 +119,47 @@ async function adjustStock(tx: any, tid: string, storeId: string, productId: str
     tenantId: tid, storeId, productId, type, qtyChange: delta,
     serial: null, refId, remark,
   });
+}
+
+/* 移动加权平均成本（第十七批，与 routes.ts 同口径）：带成本入库后调用（库存已是入库后数量），
+ * 新均价 = (旧均价×旧库存 + 入库单价×入库数量) ÷ 入库后库存；旧库存 ≤ 0 取入库单价。 */
+async function bumpAvgCost(tx: any, tid: string, storeId: string, productId: string, qtyIn: number, unitCost: number) {
+  if (!Number.isFinite(qtyIn) || qtyIn <= 0) return;
+  const st = await tx
+    .select()
+    .from(stock)
+    .where(and(eq(stock.tenantId, tid), eq(stock.storeId, storeId), eq(stock.productId, productId)))
+    .limit(1);
+  const newQty = st.length ? st[0].qty : qtyIn;
+  const oldQty = newQty - qtyIn;
+  const rows = await tx
+    .select()
+    .from(storeAvgCosts)
+    .where(and(eq(storeAvgCosts.storeId, storeId), eq(storeAvgCosts.productId, productId)))
+    .limit(1);
+  let oldAvg: number;
+  if (rows.length) {
+    oldAvg = num(rows[0].avgCost);
+  } else {
+    const prod = await tx.select().from(products).where(eq(products.id, productId)).limit(1);
+    oldAvg = num(prod[0]?.costPrice);
+  }
+  const r4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
+  const next = oldQty <= 0 ? r4(unitCost) : r4((oldAvg * oldQty + unitCost * qtyIn) / newQty);
+  if (rows.length) {
+    await tx.update(storeAvgCosts).set({ avgCost: String(next), updatedAt: new Date() }).where(eq(storeAvgCosts.id, rows[0].id));
+  } else {
+    await tx.insert(storeAvgCosts).values({ tenantId: tid, storeId, productId, avgCost: String(next) });
+  }
+}
+
+async function getAvgCost(tx: any, storeId: string, productId: string): Promise<number | null> {
+  const rows = await tx
+    .select()
+    .from(storeAvgCosts)
+    .where(and(eq(storeAvgCosts.storeId, storeId), eq(storeAvgCosts.productId, productId)))
+    .limit(1);
+  return rows.length ? num(rows[0].avgCost) : null;
 }
 
 function policyRow(r: any, counts: Map<string, number>) {
@@ -918,6 +960,7 @@ purchaseRouter.post(
         )[0];
         await tx.insert(purchaseItems).values({ purchaseId: pur.id, productId: prod.id, qty: remaining, costPrice: moneyStr(cost) });
         await adjustStock(tx, tid, prep.storeId, prod.id, remaining, 'purchase', pur.id, `待备货采购入库 ${pur.id}`);
+        await bumpAvgCost(tx, tid, prep.storeId, prod.id, remaining, cost);
         if (prod.serialManaged) {
           for (const imei of imeis) {
             await tx.insert(serials).values({
@@ -1003,6 +1046,9 @@ purchaseRouter.post(
         }
         await adjustStock(tx, tid, fromStoreId!, prod.id, -moveQty, 'transfer_out', prep.id, `待备货调拨出库 → ${prep.storeId}`);
         await adjustStock(tx, tid, prep.storeId, prod.id, moveQty, 'transfer_in', prep.id, `待备货调拨入库 ← ${fromStoreId}`);
+        // 调入店均价按调出店均价加权（第十七批，与调拨确认流同口径）
+        const srcAvg = await getAvgCost(tx, fromStoreId!, prod.id);
+        if (srcAvg != null) await bumpAvgCost(tx, tid, prep.storeId, prod.id, moveQty, srcAvg);
         const processed = prep.processedQty + moveQty;
         await tx
           .update(purPrepareItems)
